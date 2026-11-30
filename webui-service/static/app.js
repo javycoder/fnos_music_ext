@@ -630,6 +630,10 @@ async function loadStatus(timeoutMs = 0) {
         const why = String(s.detail || "").trim();
         return `<span class="state-line"><span class="dot err"></span>${escapeHtml(PROC_LABEL[name])}：不可达${why ? "（" + escapeHtml(why) + "）" : ""}</span>`;
       }
+      // musicdl 进程在跑不代表搜得到歌：搜索健康为 warn 时改黄点并写明原因（#157）。
+      if (name === "musicdl" && s.search && s.search.level === "warn") {
+        return `<span class="state-line"><span class="dot warn"></span>${escapeHtml(PROC_LABEL[name])}：${escapeHtml(String(s.search.note || "搜索异常"))}</span>`;
+      }
       return `<span class="state-line"><span class="dot ok"></span>${escapeHtml(PROC_LABEL[name])}：正常</span>`;
     }).join("");
     lxRuntimeSnapshot = st.lx_source || null;

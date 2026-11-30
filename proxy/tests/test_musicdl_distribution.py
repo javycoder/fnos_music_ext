@@ -112,8 +112,14 @@ def test_worker_spawn_uses_current_interpreter_and_sibling_script(monkeypatch):
 
 
 def test_worker_protocol_runs_from_distributed_files_without_network(tmp_path):
-    """Run the real worker with a fake provider core, including noisy fd output."""
-    shutil.copyfile(SERVICE / "worker.py", tmp_path / "worker.py")
+    """Run the real worker with a fake provider core, including noisy fd output.
+
+    worker 与它顶层导入的同目录模块必须一起复制：分发镜像里 hardening.py
+    与 worker.py 同目录，缺了它 worker 连启动握手都到不了（#157 起 worker
+    用 hardening.sanitize_diag 收敛诊断）。
+    """
+    for name in ("worker.py", "hardening.py"):
+        shutil.copyfile(SERVICE / name, tmp_path / name)
     (tmp_path / "search_core.py").write_text(textwrap.dedent('''\
         import os
         print("fake library import chatter", flush=True)
@@ -137,8 +143,13 @@ def test_worker_protocol_runs_from_distributed_files_without_network(tmp_path):
     assert result.returncode == 0, result.stderr
     import json
     messages = [json.loads(line) for line in result.stdout.splitlines()]
-    assert [message["type"] for message in messages] == ["ready", "error", "entry", "result"]
-    assert messages[-1] == {"type": "result", "count": 1, "partial": False}
+    # #157 起 worker 进入阶段时会多发一条 stage 消息：这里喂了两个任务（一个失败、
+    # 一个空），所以每个任务各有一条 stage；result 仍携带 count/partial，诊断为空对象。
+    assert [message["type"] for message in messages] == [
+        "ready", "stage", "error", "stage", "entry", "result"]
+    assert messages[1] == {"type": "stage", "stage": "search"}
+    assert messages[3] == {"type": "stage", "stage": "search"}
+    assert messages[-1] == {"type": "result", "count": 1, "partial": False, "diag": {}}
     assert "fake library import chatter" in result.stderr
     assert "fake native library chatter" in result.stderr
     assert "synthetic-private-detail" not in result.stdout

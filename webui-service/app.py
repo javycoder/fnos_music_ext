@@ -1655,6 +1655,61 @@ async def _layered_health(request: Request, provider: str,
     return result
 
 
+# musicdl 概览行的搜索健康：进程 RUNNING 且 /healthz 应答，只说明服务活着；
+# #157 现场搜索始终 0 条、概览却全绿，缺的就是「搜索本身跑没跑成」这一层。
+# 展示名对应 musicdl-service/PLATFORMS.md 的精选平台与网易云；未列出的平台显示短名。
+_MUSICDL_SOURCE_LABELS = {
+    "kuwo": "酷我", "kugou": "酷狗", "migu": "咪咕", "qq": "QQ", "qianqian": "千千",
+    "bilibili": "哔哩哔哩", "netease": "网易云", "soda": "汽水",
+}
+# 空结果卡在哪一步（取值来自 musicdl /healthz 的 search.sources[*].detail）
+_MUSICDL_EMPTY_DETAIL = {
+    "library_empty": "接口未返回可播放歌曲",
+    "filtered": "候选歌曲均被筛选规则排除",
+    "probe_failed": "候选歌曲均未通过播放检查",
+}
+
+
+def _musicdl_search_view(search: dict) -> dict:
+    """把 musicdl /healthz 的 search 摘要转成概览用的展示等级与中文说明。
+
+    等级只有三种：warn（最近一次搜索超时、失败、熔断或无结果）、ok（搜到过歌且
+    无异常）、idle（启动后还没搜索过，或老版本服务没有这个字段）。空结果不是
+    平台故障，文案只陈述「这次没结果」。字段类型不符一律按未知处理，
+    不让状态接口报错。
+    """
+    if not isinstance(search, dict):
+        return {"level": "idle", "note": ""}
+    sources = search.get("sources") if isinstance(search.get("sources"), dict) else {}
+    problems, empties, oks = [], [], []
+    for short, info in sources.items():
+        if not isinstance(info, dict):
+            continue
+        label = _MUSICDL_SOURCE_LABELS.get(short, str(short))
+        state = str(info.get("state") or "idle")
+        if state == "ok":
+            count = info.get("last_count")
+            oks.append(f"{label} {count if type(count) is int else 0} 首")
+        elif state == "empty":
+            reason = _MUSICDL_EMPTY_DETAIL.get(str(info.get("detail") or ""), "")
+            empties.append(label + ("：" + reason if reason else ""))
+        elif state == "timeout":
+            problems.append(f"{label} 搜索超时")
+        elif state == "startup_timeout":
+            problems.append(f"{label} 启动超时（进程没在预算内就绪）")
+        elif state == "error":
+            problems.append(f"{label} 搜索失败")
+        elif state == "breaker_open":
+            problems.append(f"{label} 熔断中（冷却后自动重试）")
+    if problems:
+        return {"level": "warn", "note": "最近一次搜索异常：" + "、".join(problems)}
+    if empties:
+        return {"level": "warn", "note": "最近一次搜索无结果：" + "、".join(empties)}
+    if oks:
+        return {"level": "ok", "note": "搜索正常：" + "、".join(oks)}
+    return {"level": "idle", "note": ""}
+
+
 @app.get("/api/status")
 async def api_status(request: Request):
     values = read_env()
@@ -1692,6 +1747,9 @@ async def api_status(request: Request):
         ok = probe["ok"]
         services[name] = {"reachable": ok,
                           "detail": data if ok else probe.get("detail", "")}
+        if name == "musicdl" and ok:
+            # 搜索健康只陈述各平台最近一次搜索的客观结局，供概览行展示（#157）。
+            services[name]["search"] = _musicdl_search_view(data.get("search"))
         if name == "lxmusic":
             if isinstance(data.get("user_source"), dict):
                 lx_snapshot = data["user_source"]

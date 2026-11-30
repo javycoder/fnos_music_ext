@@ -4230,6 +4230,45 @@ test("按用户保存：本次启动没有改名时不显示改名提示", async
   assert.strictEqual(els.get("#user-storage-stale").innerHTML, "");
 });
 
+test("loadStatus：musicdl 可达但搜索健康为 warn 时，概览改黄点并写明原因", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t",
+    current_provider: "musicdl",
+    processes: { musicdl: { state: "RUNNING" }, webui: { state: "RUNNING" } },
+    services: { musicdl: { reachable: true, detail: {}, search: {
+      level: "warn", note: "最近一次搜索异常：咪咕 搜索超时 <script>alert(1)</script>",
+    } } },
+    lx_source: null,
+    previews: {},
+  });
+  await global.loadStatus();
+  const svcHtml = els.get("#ov-services").innerHTML;
+  assert.ok(svcHtml.includes("dot warn"), "搜索异常应显示黄点");
+  assert.ok(svcHtml.includes("咪咕 搜索超时"), "应写明是哪个平台、什么原因");
+  assert.ok(!svcHtml.includes("：正常"), "搜索异常时不应仍显示正常");
+  assert.ok(!svcHtml.includes("<script>"), "搜索健康文案必须 HTML 转义");
+});
+
+test("loadStatus：musicdl 搜索健康为 ok、idle 或字段缺失时，保持原有绿色「正常」", async () => {
+  const base = {
+    version: "t", current_provider: "musicdl",
+    processes: { musicdl: { state: "RUNNING" }, webui: { state: "RUNNING" } },
+    lx_source: null, previews: {},
+  };
+  for (const search of [undefined, { level: "ok", note: "搜索正常：酷我 5 首" }, { level: "idle", note: "" }]) {
+    reset();
+    const musicdl = { reachable: true, detail: {} };
+    if (search) musicdl.search = search;
+    enqueue("/app/fnmusic-ext/api/status", { ...base, services: { musicdl } });
+    await global.loadStatus();
+    const svcHtml = els.get("#ov-services").innerHTML;
+    assert.strictEqual(
+      svcHtml, '<span class="state-line"><span class="dot ok"></span>musicdl：正常</span>');
+    assert.ok(!svcHtml.includes("dot warn"), "非 warn 等级不得出现黄点");
+  }
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;
