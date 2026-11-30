@@ -2345,33 +2345,163 @@ def download_cover_bytes(url: str) -> "tuple[bytes, str] | None":
         return None
 
 
+# 取图诊断限频：同一个“桶”在间隔内只写一条 [diag] 日志，默认 10 分钟；取图失败按
+# 图片主机 60 秒一条。日志只记主机名、原因、耗时与状态码，不记完整封面地址
+# （封面地址常带签名参数）。
+_DIAG_RATE: dict[str, float] = {}
+_DIAG_RATE_S = 600.0
+_DIAG_RATE_MAX = 4096
+_COVER_FETCH_DIAG_INTERVAL_S = 60.0
+# 单张封面直出耗时达到这个毫秒数就记一条“取图慢”诊断。
+_COVER_FETCH_SLOW_MS = 1500
+
+
+def _diag_due(bucket: str, interval_s: float | None = None) -> bool:
+    """限频判断：同一桶距上次记录不足 interval_s 秒返回 False，否则记下时间并返回 True。"""
+    now = time.monotonic()
+    last = _DIAG_RATE.get(bucket)
+    if last is not None and now - last < (_DIAG_RATE_S if interval_s is None else interval_s):
+        return False
+    if len(_DIAG_RATE) >= _DIAG_RATE_MAX:
+        _DIAG_RATE.clear()
+    _DIAG_RATE[bucket] = now
+    return True
+
+
+def _cover_host(url: str) -> str:
+    """封面地址里的主机名（不含路径与查询串），供诊断日志使用。"""
+    try:
+        return (urlsplit(str(url or "")).hostname or "")[:80]
+    except ValueError:
+        return ""
+
+
+def _exc_chain(exc: BaseException) -> str:
+    """异常链上的类型名（外层>内层，最多 4 个），不输出异常文本。"""
+    names: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen and len(names) < 4:
+        seen.add(id(current))
+        names.append(type(current).__name__)
+        current = current.__cause__ or current.__context__
+    return ">".join(names)
+
+
+class _CoverTrace:
+    """记录一次取图各阶段的耗时（httpx 官方 trace 扩展，不修改任何库代码）。
+
+    关注三个阶段的完整事件名：connection.connect_tcp.started 是建连，
+    connection.start_tls.started 是 TLS 握手，http11.receive_response_headers.started
+    是等待源站首字节。另外记下实际连到的地址族（ipv4/ipv6/代理），用来判断是否
+    走了 IPv6 或系统代理。"""
+
+    # 事件名 → 诊断里用的短名
+    STAGES = {
+        "connection.connect_tcp.started": "tcp",
+        "connection.start_tls.started": "tls",
+        "http11.receive_response_headers.started": "ttfb",
+    }
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.marks: list[tuple[str, float]] = []
+        self.addr = ""
+        self._pending_addr = ""
+
+    async def __call__(self, name: str, info: dict) -> None:
+        # 建连完成才认定地址族：没连上（DNS 失败、建连超时）时地址不可信。
+        if name == "connection.connect_tcp.complete":
+            self.addr = self._pending_addr
+            return
+        stage = self.STAGES.get(name)
+        if stage is None:
+            return
+        if stage == "tcp":
+            # 走系统代理时这里连的是代理地址（通常是本机回环地址），据此标记走了代理。
+            host = str((info or {}).get("host") or "")
+            port = (info or {}).get("port")
+            if host in ("127.0.0.1", "localhost", "::1") and port:
+                self._pending_addr = "proxy"
+            elif ":" in host:
+                self._pending_addr = "ipv6"
+            else:
+                self._pending_addr = "ipv4"
+        self.marks.append((stage, time.monotonic()))
+
+    def summary(self) -> str:
+        """各阶段耗时及地址族，例如 ipv4 tcp=1200 ttfb=2000。
+
+        地址族为空表示没有建立连接（DNS 失败或建连超时），记为 unreached。"""
+        spent: list[str] = []
+        last = self.started
+        for stage, at in self.marks:
+            spent.append(f"{stage}={round((at - last) * 1000)}")
+            last = at
+        return " ".join([self.addr or "unreached", *spent])
+
+
+def _diag_cover_fetch_failure(url: str, reason: str, ms: int, status: int = 0,
+                              exc: BaseException | None = None, trace: str = "") -> None:
+    """记录一次取图失败：主机、原因、耗时与状态码；同一图片主机 60 秒内只记一条。"""
+    host = _cover_host(url)
+    if not _diag_due(f"cover_fetch:{host}", _COVER_FETCH_DIAG_INTERVAL_S):
+        return
+    fields: dict = {"host": host or "-", "reason": reason, "ms": ms}
+    if status:
+        fields["status"] = status
+    if exc is not None:
+        fields["exc"] = _exc_chain(exc)
+    if trace:
+        fields["net"] = trace
+    fn_diag(logger, "cover_fetch_fail", **fields)
+
+
 _COVER_FETCH_ASYNC_TRANSPORT: "httpx.AsyncBaseTransport | None" = None
 
 
 async def _fetch_cover_bytes_async(url: str) -> "tuple[bytes, str] | None":
-    """异步下载封面图字节（代理直出用，issue #48）。失败/非图片一律 None。"""
+    """异步下载封面图字节（代理直出用，issue #48）。失败/非图片一律 None。
+
+    每个失败出口都写 cover_fetch_fail 诊断（主机名 + 原因 + 耗时 + 网络阶段），
+    用来区分 DNS 或建连失败、TLS 握手失败、等待源站首字节超时、源站拒绝
+    （403 等）、空响应与拿到非图片内容。"""
+    started = time.monotonic()
     url = str(url or "").strip()
     if not url.startswith(("http://", "https://")):
+        _diag_cover_fetch_failure(url, "non_http_url", 0)
         return None
     if _KW_TEXT_COVER_HOST in url:
         return None
+    trace = _CoverTrace()
     try:
         kwargs: dict = {"timeout": 8.0, "follow_redirects": True}
         if _COVER_FETCH_ASYNC_TRANSPORT is not None:
             kwargs["transport"] = _COVER_FETCH_ASYNC_TRANSPORT
         async with httpx.AsyncClient(**kwargs) as client:
-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"},
+                                 extensions={"trace": trace})
+        ms = int((time.monotonic() - started) * 1000)
         if r.status_code != 200:
+            _diag_cover_fetch_failure(url, "http_status", ms, status=r.status_code, trace=trace.summary())
             return None
         data = r.content or b""
-        if not data or len(data) > _COVER_FETCH_MAX_BYTES:
+        if not data:
+            _diag_cover_fetch_failure(url, "empty_body", ms, trace=trace.summary())
+            return None
+        if len(data) > _COVER_FETCH_MAX_BYTES:
+            _diag_cover_fetch_failure(url, "oversize", ms)
             return None
         mime = _sniff_image_mime(data)
         if not mime:
+            _diag_cover_fetch_failure(url, "non_image", ms, trace=trace.summary())
             return None
         return data, mime
     except Exception as e:
+        # 诊断：只记异常类型链（如 ReadTimeout>ReadError），不记可能带签名参数的地址。
         logger.debug("cover proxy fetch failed for %s: %s", url, type(e).__name__)
+        _diag_cover_fetch_failure(url, "exception", int((time.monotonic() - started) * 1000),
+                                  exc=e, trace=trace.summary())
         return None
 
 
@@ -12524,9 +12654,16 @@ async def _online_cover_delivery(cover: str, guid: str = "") -> Response | None:
         if guid:
             _cover_guid_url_remember(guid, cover)
         return RedirectResponse(cover, status_code=302)
+    started = time.monotonic()
     resp = await _proxied_cover_response(cover)
     if resp is not None and guid:
         await asyncio.to_thread(_cover_guid_url_persist, guid, cover)
+        # 诊断：单张封面直出耗时达到 1.5 秒记一条（同一图片主机 10 分钟一条），
+        # 用来区分“取图慢”和“取不到”。
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        host = _cover_host(cover)
+        if elapsed_ms >= _COVER_FETCH_SLOW_MS and _diag_due(f"cover_slow:{host}"):
+            fn_diag(logger, "cover_fetch_slow", host=host or "-", ms=elapsed_ms)
     return resp
 
 
@@ -12638,8 +12775,110 @@ async def _official_album_cover_ref(request: Request, album_guid: str) -> str:
         return ""
 
 
+async def _public_playlist_cover_url(request: Request, guid: str, entry: "dict | None") -> str:
+    """公共歌单的封面直链：摘要自带的优先；洛雪榜单摘要不带封面，现场解析。"""
+    own = pubpl.cover_url_for(guid)
+    if own:
+        return own
+    if not pubpl.is_lx_chart(entry):
+        return ""
+    resolved = await pubpl.resolve_chart_cover(request.app.state, guid, entry)
+    if not resolved and _diag_due(f"chart_cover_unresolved:{guid}"):
+        fn_diag(logger, "chart_cover_unresolved", guid=guid,
+                tracks=len(pubpl.cached_tracks(guid) or []))
+    return resolved
+
+
+# 歌单封面候选取图的总预算与错峰间隔：首个候选立即开始；它迟迟不出结果时每隔
+# 1.5 秒再启动下一个候选（最多 3 个），谁先取到图谁胜出，其余任务立即取消。
+_PLAYLIST_COVER_DEADLINE_S = 5.0
+_PLAYLIST_COVER_HEDGE_S = 1.5
+
+
+async def _playlist_cover_candidate(request: Request, kind: str, value: str) -> "tuple[Response | None, str]":
+    """尝试一个歌单封面候选，返回 (响应, 胜出的封面直链)；失败返回 (None, "")。
+
+    kind="url"：代理下载封面图。kind="local"：官方本地封面文件；找不到时先归位到
+    专辑封面资源，仍找不到再透传官方封面接口。
+    """
+    try:
+        if kind == "url":
+            response = await _proxied_cover_response(value)
+            return response, (value if response is not None else "")
+        size = request.query_params.get("size")
+        response = _official_cover_file_response(value, size)
+        if response is None:
+            # 裸曲目 guid（无内嵌图回落形态）：归位到专辑封面资源再试。
+            # 归位成功后续透传官方也用带前缀引用（官方按前缀定位资源）。
+            healed = await _album_cover_heal_ref(request, value)
+            if healed:
+                value = healed
+                response = _official_cover_file_response(value, size)
+        if response is None:
+            params = {"coverId": value}
+            if size:
+                params["size"] = size
+            fetched = await get_upstream_client(request.app).get(
+                "/music/api/v1/static/cover", params=params,
+                headers=copy_incoming_headers(request),
+            )
+            mime = _sniff_image_mime(fetched.content)
+            if fetched.status_code == 200 and mime:
+                response = Response(content=fetched.content, media_type=mime)
+        return response, ""
+    except Exception as exc:  # noqa: BLE001
+        # 单个候选失败不影响其他候选，由竞速循环继续尝试下一个。
+        logger.debug("playlist cover candidate failed (%s): %s", kind, type(exc).__name__)
+        return None, ""
+
+
+async def _race_playlist_cover_candidates(request: Request, candidates: list) -> "tuple[Response | None, str, int]":
+    """错峰竞速取歌单封面，返回 (响应, 胜出的封面直链, 已启动的候选数)。
+
+    首个候选立即开始；它 1.5 秒内没有结果就再启动下一个；总预算 5 秒。先取到图
+    的候选胜出，其余任务立即取消。全部失败返回 (None, "", 已启动的候选数)。
+    """
+    started = time.monotonic()
+    pending: set[asyncio.Task] = set()
+    next_index = 0
+    last_start = started
+    try:
+        while True:
+            now = time.monotonic()
+            remaining = _PLAYLIST_COVER_DEADLINE_S - (now - started)
+            if remaining <= 0:
+                return None, "", next_index
+            # 没有在途候选（首个，或上一个已快速失败）立即启动下一个；
+            # 在途候选超过错峰间隔仍无结果时，并行再启动一个。
+            due = not pending or (now - last_start >= _PLAYLIST_COVER_HEDGE_S)
+            if next_index < len(candidates) and due:
+                kind, value = candidates[next_index]
+                pending.add(asyncio.create_task(_playlist_cover_candidate(request, kind, value)))
+                next_index += 1
+                last_start = time.monotonic()
+                continue
+            if not pending:
+                return None, "", next_index
+            if next_index < len(candidates):
+                wait_s = min(remaining, _PLAYLIST_COVER_HEDGE_S - (now - last_start))
+            else:
+                wait_s = remaining
+            done, pending = await asyncio.wait(
+                pending, timeout=max(wait_s, 0.0), return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in done:
+                response, winner = task.result()
+                if response is not None:
+                    return response, winner, next_index
+    finally:
+        # 已有胜出者、总预算用完或请求被取消：取消其余在途候选。
+        for task in pending:
+            task.cancel()
+
+
 async def _playlist_cover_response(request: Request, guid: str, tracks: list,
                                    cover_url: str = "") -> Response:
+    started = time.monotonic()
     candidates = []
     seen = set()
     for track in ([{"cover_url": cover_url}] if cover_url else []) + list(tracks):
@@ -12657,45 +12896,23 @@ async def _playlist_cover_response(request: Request, guid: str, tracks: list,
             candidates.append(key)
         if len(candidates) == 3:
             break
-    deadline = time.monotonic() + 5.0
-    for index, (kind, value) in enumerate(candidates):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            async with asyncio.timeout(remaining / (len(candidates) - index)):
-                if kind == "url":
-                    response = await _proxied_cover_response(value)
-                else:
-                    size = request.query_params.get("size")
-                    response = _official_cover_file_response(value, size)
-                    if response is None:
-                        # 裸曲目 guid（无内嵌图回落形态）：归位到专辑封面资源再试。
-                        # 归位成功后续透传官方也用带前缀引用（官方按前缀定位资源）。
-                        healed = await _album_cover_heal_ref(request, value)
-                        if healed:
-                            value = healed
-                            response = _official_cover_file_response(value, size)
-                    if response is None:
-                        params = {"coverId": value}
-                        if size:
-                            params["size"] = size
-                        fetched = await get_upstream_client(request.app).get(
-                            "/music/api/v1/static/cover", params=params,
-                            headers=copy_incoming_headers(request),
-                        )
-                        mime = _sniff_image_mime(fetched.content)
-                        if fetched.status_code == 200 and mime:
-                            response = Response(content=fetched.content, media_type=mime)
-                if response is not None:
-                    return response
-        except (TimeoutError, httpx.HTTPError):
-            pass
-    if guid not in _COVER_UNRESOLVED_SEEN:
-        if len(_COVER_UNRESOLVED_SEEN) >= 2048:
-            _COVER_UNRESOLVED_SEEN.clear()
-        _COVER_UNRESOLVED_SEEN.add(guid)
-        fn_diag(logger, "playlist_cover_placeholder", guid=guid, candidates=len(candidates))
+    response, winner, started_count = await _race_playlist_cover_candidates(request, candidates)
+    if response is not None:
+        # 公共歌单：胜出的封面直链留存下来，下次不必再从曲目缓存里找。
+        if winner and pubpl.is_public_playlist_guid(guid):
+            pubpl.remember_cover_url(guid, winner)
+        if _diag_due(f"playlist_cover_ok:{guid}"):
+            # host=local 表示取到的是官方本地封面文件，不是网络图片。
+            fn_diag(logger, "playlist_cover_result", guid=guid, result="ok",
+                    host=_cover_host(winner) or "local",
+                    ms=int((time.monotonic() - started) * 1000), tried=started_count)
+        return response
+    # 占位图诊断按歌单每 10 分钟重记一次：同一歌单反复落占位图时能看到最新一次的
+    # 候选数量与耗时，而不是进程生命周期内只出现一次。
+    if _diag_due(f"playlist_cover_placeholder:{guid}"):
+        fn_diag(logger, "playlist_cover_placeholder", guid=guid, candidates=len(candidates),
+                own_cover=bool(cover_url), tracks=len(tracks),
+                ms=int((time.monotonic() - started) * 1000))
     return _placeholder_cover_response(guid)
 
 
@@ -12752,7 +12969,8 @@ async def static_cover(request: Request, subpath: str = ""):
         if not _public_playlist_allowed(user_guid, entry):
             return Response(status_code=404, headers={"Cache-Control": "private, no-store"})
         response = await _playlist_cover_response(
-            request, guid, pubpl.cached_tracks(guid) or [], pubpl.cover_url_for(guid))
+            request, guid, pubpl.cached_tracks(guid) or [],
+            await _public_playlist_cover_url(request, guid, entry))
         response.headers["Cache-Control"] = "private, no-store"
         return response
     # 网易账号歌单封面：登记的封面直链同源直出（兼容重启后反查表未重建的裸假 id）

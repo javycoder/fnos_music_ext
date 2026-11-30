@@ -518,3 +518,16 @@ def test_file_io_failures_are_nonfatal_and_do_not_print_secret_records(log_dir, 
         logger.info("still alive")
     finally:
         handler.close()
+
+
+def test_env_snapshot_reports_outbound_proxy_and_ca_names_only(log_dir, monkeypatch):
+    """出网代理与证书覆盖变量只记变量名（值里可能有账号密码或证书路径）；IPv6 地址数可见。"""
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret-pass@127.0.0.1:7890")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setenv("SSL_CERT_FILE", "/etc/ssl/private-ca.pem")
+    for context in ("host", "container"):
+        text = "\n".join(fnlog.env_snapshot_lines(context))
+        assert "[env] outbound_proxy=HTTPS_PROXY" in text
+        assert "[env] ca_override=SSL_CERT_FILE" in text
+        assert "[env] ipv6_global=" in text
+        assert "secret-pass" not in text and "7890" not in text and "/etc/ssl" not in text

@@ -2517,8 +2517,24 @@ async def public_playlist_tracks(
     source: str = Query(...),
     kind: str = Query("playlist", pattern="^(playlist|chart)$"),
 ):
-    async with asyncio.timeout(60):
-        return await _public_playlist_tracks(playlist_id, source, kind)
+    started = time.monotonic()
+    result = "error"
+    tracks = 0
+    try:
+        async with asyncio.timeout(60):
+            payload = await _public_playlist_tracks(playlist_id, source, kind)
+        result = "ok"
+        tracks = len(payload.get("data") or [])
+        return payload
+    except ValueError:
+        # 来源不支持：保持原有 400 口径（全局 ValueError 处理器）。
+        result = "bad_request"
+        raise
+    finally:
+        # 诊断：曲目请求的来源、类型、耗时与结果，供代理侧排查榜单加载慢或失败。
+        fn_diag(logger, "public_tracks", source=source, kind=kind,
+                id=urllib.parse.unquote(playlist_id)[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result, tracks=tracks)
 
 
 async def _public_playlist_tracks(playlist_id: str, source: str, kind: str):
@@ -2578,8 +2594,68 @@ async def _public_playlist_tracks(playlist_id: str, source: str, kind: str):
     return {"ok": True, "data": items[:1000], "total": len(items), "truncated": truncated}
 
 
-@app.get("/api/v1/public-playlists/{playlist_id}")
-async def public_playlist(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+# 公共榜单封面：lxserver 的榜单列表接口只返回 id/name/bangid，榜单摘要本身没有
+# 封面地址。封面改为取榜单第一页里第一首带专辑封面的歌曲，结果缓存 30 分钟。
+# 失败后该平台进入 120 秒冷却，冷却期内的封面请求不再访问 lxserver，
+# 避免 lxserver 不可用时反复占用该平台的请求锁。
+_CHART_COVER_TTL_S = 30 * 60.0
+_CHART_COVER_COOLDOWN_S = 120.0
+_CHART_COVER_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_CHART_COVER_COOLDOWN: dict[str, float] = {}
+
+
+async def chart_cover(source: str, board_id: str) -> str:
+    """榜单封面地址：榜单第一页里第一首带专辑封面的歌曲封面，没有则返回空串。
+
+    上游失败时抛出异常，并让该平台进入冷却。"""
+    key = (source, board_id)
+    hit = _CHART_COVER_CACHE.get(key)
+    if hit and time.monotonic() < hit[1]:
+        return hit[0]
+    if time.monotonic() < _CHART_COVER_COOLDOWN.get(source, 0.0):
+        return ""
+    try:
+        async with asyncio.timeout(20):
+            rows = await LXSERVER.get_leaderboard_list(source, board_id, page=1, strict=True)
+    except Exception:
+        _CHART_COVER_COOLDOWN[source] = time.monotonic() + _CHART_COVER_COOLDOWN_S
+        raise
+    cover = ""
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and str(row.get("cover_url") or "").strip():
+            cover = str(row["cover_url"]).strip()
+            break
+    _CHART_COVER_CACHE[key] = (cover, time.monotonic() + _CHART_COVER_TTL_S)
+    return cover
+
+
+@app.get("/api/v1/public-playlists/{playlist_id}/cover")
+async def public_playlist_cover(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+    """公共歌单封面地址。榜单返回第一首带封面歌曲的专辑图；普通歌单的封面随摘要
+    下发，这里返回空地址。上游失败返回 502，不回显上游正文。"""
+    started = time.monotonic()
+    raw_id = urllib.parse.unquote(playlist_id)
+    src = _public_source(source)
+    result = "not_chart"
+    error = ""
+    try:
+        if kind == "chart":
+            cover = await chart_cover(src, raw_id)
+            result = "hit" if cover else "empty"
+            return {"ok": True, "data": {"cover_url": cover}}
+        return {"ok": True, "data": {"cover_url": ""}}
+    except Exception as exc:
+        result = "error"
+        error = type(exc).__name__
+        return JSONResponse(status_code=502, content={"ok": False, "error": "chart cover unavailable"})
+    finally:
+        # 诊断：封面请求的来源、榜单 id、耗时与结果，供代理侧排查榜单封面取不到的原因。
+        fn_diag(logger, "public_cover", source=src, kind=kind, id=raw_id[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result, exc=error or "-")
+
+
+async def _public_playlist_summary(playlist_id: str, source: str, kind: str) -> dict:
+    """公共歌单摘要：榜单取榜单列表里的条目，普通歌单取歌单详情。"""
     src = _public_source(source)
     raw_id = urllib.parse.unquote(playlist_id)
     if kind == "chart":
@@ -2597,6 +2673,25 @@ async def public_playlist(playlist_id: str, source: str = Query(...), kind: str 
     if not summary["name"]:
         summary["name"] = raw_id
     return {"ok": True, "data": summary}
+
+
+@app.get("/api/v1/public-playlists/{playlist_id}")
+async def public_playlist(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+    started = time.monotonic()
+    result = "error"
+    try:
+        payload = await _public_playlist_summary(playlist_id, source, kind)
+        result = "ok"
+        return payload
+    except ValueError:
+        # 来源不支持或榜单 id 不在榜单列表里：保持原有 400 口径（全局 ValueError 处理器）。
+        result = "bad_request"
+        raise
+    finally:
+        # 诊断：摘要请求的来源、类型、耗时与结果，供代理侧排查卡片缺失或加载慢。
+        fn_diag(logger, "public_summary", source=source, kind=kind,
+                id=urllib.parse.unquote(playlist_id)[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result)
 
 
 def _meta_query(title: str, artist: str, album: str, duration: float, cover: str) -> dict:

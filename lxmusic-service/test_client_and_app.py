@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import httpx
@@ -874,6 +875,87 @@ def test_public_chart_stops_when_platform_repeats_page(test_app_client, fake_lx)
     result = test_app_client.get("/api/v1/public-playlists/3779629/tracks", params={"source": "wy", "kind": "chart"}).json()
     assert result["total"] == 1 and result["truncated"] is False
     assert calls == [1, 2]
+
+
+def _clear_chart_cover_caches(monkeypatch):
+    """榜单封面的缓存与冷却按用例隔离。"""
+    monkeypatch.setattr(lxapp, "_CHART_COVER_CACHE", {})
+    monkeypatch.setattr(lxapp, "_CHART_COVER_COOLDOWN", {})
+
+
+@pytest.fixture
+def summary_capable_lx(fake_lx):
+    """替身客户端补上摘要归一方法；洛雪榜单列表返回两个榜单。"""
+    def normalize(row, source, kind="playlist"):
+        return {"id": str(row.get("bangid") or row.get("id") or ""), "kind": kind, "source": source,
+                "name": row.get("name") or "", "cover_url": "", "track_count": 0,
+                "author": "", "description": "", "updated_at": 0}
+
+    fake_lx.normalize_public_playlist = normalize
+    async def boards(source="kg"):
+        return [
+            {"id": "kg__8888", "name": "TOP500", "bangid": "8888"},
+            {"id": "kg__6666", "name": "飙升榜", "bangid": "6666"},
+        ]
+
+    fake_lx.get_leaderboard_boards = boards
+    return fake_lx
+
+
+def test_public_chart_cover_returns_first_track_cover_and_caches(test_app_client, fake_lx, monkeypatch):
+    """榜单封面取第一页第一首带封面的歌曲；同榜再次请求命中缓存，不再访问 lxserver。"""
+    _clear_chart_cover_caches(monkeypatch)
+    calls = []
+
+    async def first_page(source, board_id, page=1, *, strict=False):
+        calls.append((source, board_id, page, strict))
+        return [{"id": "lx:kg:1", "cover_url": ""}, {"id": "lx:kg:2", "cover_url": "http://img.test/kg2.jpg"}]
+
+    fake_lx.get_leaderboard_list = first_page
+    url = "/api/v1/public-playlists/8888/cover"
+    first = test_app_client.get(url, params={"source": "kg", "kind": "chart"})
+    again = test_app_client.get(url, params={"source": "kg", "kind": "chart"})
+    assert first.status_code == 200
+    assert first.json() == {"ok": True, "data": {"cover_url": "http://img.test/kg2.jpg"}}
+    assert again.json()["data"]["cover_url"] == "http://img.test/kg2.jpg"
+    assert calls == [("kg", "8888", 1, True)]
+
+
+def test_public_chart_cover_failure_cools_down_whole_source(test_app_client, fake_lx, monkeypatch):
+    """上游失败返回 502（不回显上游正文）；冷却期内同平台的其他榜单直接返回空地址。"""
+    _clear_chart_cover_caches(monkeypatch)
+    calls = []
+
+    async def broken(source, board_id, page=1, *, strict=False):
+        calls.append(board_id)
+        raise RuntimeError("lxserver leaderboard list error 500")
+
+    fake_lx.get_leaderboard_list = broken
+    first = test_app_client.get("/api/v1/public-playlists/8888/cover", params={"source": "kg", "kind": "chart"})
+    second = test_app_client.get("/api/v1/public-playlists/6666/cover", params={"source": "kg", "kind": "chart"})
+    assert first.status_code == 502
+    assert first.json() == {"ok": False, "error": "chart cover unavailable"}
+    assert second.status_code == 200 and second.json() == {"ok": True, "data": {"cover_url": ""}}
+    assert calls == ["8888"]
+
+
+def test_public_playlist_requests_emit_diag(summary_capable_lx, test_app_client, monkeypatch, caplog):
+    """公共歌单的摘要、曲目、封面请求各记一条诊断：来源、类型、耗时与结果。"""
+    _clear_chart_cover_caches(monkeypatch)
+
+    async def first_page(source, board_id, page=1, *, strict=False):
+        return [{"id": "lx:kg:1", "cover_url": "http://img.test/kg1.jpg"}] if page == 1 else []
+
+    summary_capable_lx.get_leaderboard_list = first_page
+    params = {"source": "kg", "kind": "chart"}
+    with caplog.at_level(logging.INFO, logger="fnmusic.lxmusic"):
+        assert test_app_client.get("/api/v1/public-playlists/8888", params=params).status_code == 200
+        assert test_app_client.get("/api/v1/public-playlists/8888/tracks", params=params).status_code == 200
+        assert test_app_client.get("/api/v1/public-playlists/8888/cover", params=params).status_code == 200
+    events = [r.message for r in caplog.records if r.message.startswith("[diag] public_")]
+    assert any(m.startswith("[diag] public_summary source=kg kind=chart") and "result=ok" in m for m in events)
+    assert any(m.startswith("[diag] public_tracks source=kg kind=chart") and "result=ok tracks=1" in m for m in events)
+    assert any(m.startswith("[diag] public_cover source=kg") and "result=hit" in m for m in events)
 
 
 def test_same_source_discovery_requests_are_serialized():
