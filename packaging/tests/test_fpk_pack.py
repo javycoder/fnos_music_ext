@@ -261,12 +261,15 @@ class TestPayload:
             "online_favorites/user.json", "cache/track.mp3",
             "sources-data/session.json", "play_history/user.json",
             "recommend_cache/user.json", "public_playlists_cache/list.json",
+            # README 截图只用于仓库主页，不随包分发
+            "preview_image/fnmusic_preview.png", "nested/preview_image/shot.png",
         )
         retained = (
             "lxmusic-service/verify_source.py", "lxmusic-service/source_runtime.py",
             "lxmusic-service/managed_client.py", "lxmusic-service/source_worker.cjs",
             "lxmusic-service/lx_vm_bridge.cjs", "container/lxserver.version",
             "proxy/app.py", "webui-service/static/app.js", ".env.example",
+            "README.md",
             "webui-service/static/wechat.png", "webui-service/static/alipay.png",
             "container/config.json",
         )

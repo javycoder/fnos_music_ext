@@ -10,6 +10,11 @@ build-on-NAS path (``ensure_image_current``).
 Exit codes: 0 = bundle ready/loaded; 2 = bundle unusable (missing, corrupt,
 architecture mismatch) so the shell caller may fall back to a local build
 unless the operator forced bundle mode.
+
+Archive compression: the shipped archive is ``.tar.xz`` (layers stored as
+uncompressed tars so xz can compress the whole stream); ``.tar.gz`` bundles
+from older packages keep working. Decompression happens on the install host:
+system ``xz`` when available, otherwise the Python ``lzma`` module.
 """
 from __future__ import annotations
 
@@ -23,8 +28,10 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
+from typing import BinaryIO
 
 SCHEMA = 1
 DEFAULT_TAG = "fnmusic-sources:latest"
@@ -172,20 +179,78 @@ def _identity_matches(local: dict | None, manifest: dict, *, expected_id: str) -
     return local.get("os") == "linux" and local.get("arch") == manifest["arch"]
 
 
-def load_archive(docker: list[str], archive: Path) -> None:
-    """gzip -dc archive | docker load (explicit two-process pipe, no shell)."""
-    if not archive.name.endswith(".tar.gz"):
-        raise BundleError(f"仅支持 .tar.gz 归档，当前: {archive.name}")
-    decompressor = subprocess.Popen(["gzip", "-dc", str(archive)],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert decompressor.stdout is not None
-    loader = subprocess.run(docker + ["load"], stdin=decompressor.stdout,
+def decompress_command(archive: Path) -> list[str] | None:
+    """归档对应的解压命令行；``.tar.xz`` 且系统没有 xz 时返回 None（改走 Python lzma）。"""
+    suffix = "".join(archive.suffixes[-2:]).lower()
+    if suffix == ".tar.gz":
+        return ["gzip", "-dc", str(archive)]
+    if suffix == ".tar.xz":
+        return ["xz", "-dc", str(archive)] if shutil.which("xz") else None
+    raise BundleError(f"仅支持 .tar.xz / .tar.gz 归档，当前: {archive.name}")
+
+
+def _load_from_stream(docker: list[str], stream: BinaryIO) -> None:
+    """把已解压的 tar 流喂给 docker load；失败时带出 docker 输出的最后一行。"""
+    loader = subprocess.run(docker + ["load"], stdin=stream,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    decompressor.stdout.close()
-    decompressor.wait()
-    if decompressor.returncode != 0 or loader.returncode != 0:
-        detail = (loader.stdout or "") + (decompressor.stderr.read() if decompressor.stderr else "")
-        raise BundleError(f"docker load 失败: {detail.strip().splitlines()[-1:] or '未知错误'}")
+    if loader.returncode != 0:
+        detail = (loader.stdout or "").strip().splitlines()
+        raise BundleError(f"docker load 失败: {detail[-1:] or '未知错误'}")
+
+
+def _load_with_lzma(docker: list[str], archive: Path) -> None:
+    """无系统 xz 时的回退：Python lzma 流式解压，由线程喂给 docker load。"""
+    try:
+        import lzma
+    except ImportError as exc:
+        raise BundleError(
+            "系统缺少 xz 命令且 Python 无 lzma 模块，无法导入 .tar.xz 镜像归档；"
+            "请安装 xz-utils，或设置 FNMUSIC_IMAGE_BUNDLE=0 改为现场构建") from exc
+    with lzma.LZMAFile(archive, "rb") as source:
+        loader = subprocess.Popen(docker + ["load"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert loader.stdin is not None and loader.stdout is not None
+        pump_error: list[str] = []
+
+        def pump() -> None:
+            try:
+                shutil.copyfileobj(source, loader.stdin, length=4 * 1024 * 1024)
+            except (OSError, EOFError, lzma.LZMAError) as exc:
+                pump_error.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                try:
+                    loader.stdin.close()
+                except OSError:
+                    pass
+
+        worker = threading.Thread(target=pump, name="image-bundle-lzma", daemon=True)
+        worker.start()
+        output = loader.stdout.read()
+        loader.wait()
+        worker.join(timeout=30)
+    if loader.returncode != 0 or pump_error:
+        lines = output.decode(errors="replace").strip().splitlines()
+        raise BundleError(f"docker load 失败: {(lines[-1:] or pump_error) or '未知错误'}")
+
+
+def load_archive(docker: list[str], archive: Path) -> None:
+    """解压 archive | docker load（显式管道，无 shell）。按后缀分派解压器。"""
+    command = decompress_command(archive)
+    if command is None:
+        _load_with_lzma(docker, archive)
+        return
+    decompressor = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert decompressor.stdout is not None
+    try:
+        _load_from_stream(docker, decompressor.stdout)
+    finally:
+        decompressor.stdout.close()
+        decompressor.wait()
+        stderr = decompressor.stderr.read() if decompressor.stderr else b""
+    if decompressor.returncode != 0:
+        lines = stderr.decode(errors="replace").strip().splitlines()
+        raise BundleError(f"{command[0]} 解压失败 (rc={decompressor.returncode}): "
+                          f"{lines[-1:] or '未知错误'}")
 
 
 def reexport_config_digest(docker: list[str], ref: str, bundle_dir: Path) -> dict:
