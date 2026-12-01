@@ -243,7 +243,7 @@ chmod +x install.sh extend.sh restore.sh proxy/run_proxy.sh
 ./install.sh --deploy native --non-interactive --sources netease --webui --extend
 ```
 
-native 模式会探测 Node.js、ffmpeg / ffprobe 等依赖；洛雪 v2.2.0 要求 **Node.js 22.13.0 或更高版本**，低于该版本会拒绝启动源进程。补装及降级行为见安装指南。切换部署形态、跨目录接管（`--adopt`）和旧版本迁移应先阅读指南，**不要从多个目录同时接管同一个官方 Socket**。
+native 模式会探测 Node.js、ffmpeg / ffprobe 等依赖；洛雪 v2.2.1 要求 **Node.js 22.13.0 或更高版本**，低于该版本会拒绝启动源进程。补装及降级行为见安装指南。切换部署形态、跨目录接管（`--adopt`）和旧版本迁移应先阅读指南，**不要从多个目录同时接管同一个官方 Socket**。
 
 </details>
 

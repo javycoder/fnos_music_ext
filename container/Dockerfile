@@ -21,7 +21,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /srv
 
-# lxserver v2.2.0 要求 Node >=22.13.0；Debian trixie 自带的 20.x 不够，
+# lxserver v2.2.1 要求 Node >=22.13.0；Debian trixie 自带的 20.x 不够，
 # 因此从官方发行包安装固定版本，并在同层立即校验完整版本号。
 # ffmpeg（musicdl 转封装）/ supervisor 仍走发行版包。
 # apt 源默认国内镜像（与 pip 同策略，APT_MIRROR 可覆盖），仅在本构建层内临时替换。

@@ -1,4 +1,4 @@
-"""Worker protocol and real v2.2.0 source execution tests.
+"""Worker protocol and real v2.2.1 source execution tests.
 
 Real upstream tests are opt-in through FNMUSIC_TEST_LXSERVER_DIR so ordinary
 offline pytest runs do not depend on a downloaded release artifact.
@@ -286,7 +286,7 @@ globalThis.lx.send('inited', {sources: {kw: {qualitys: ['128k']}}});
 def real_lxserver_dir():
     path = _real_lxserver_dir()
     if path is None:
-        pytest.skip("set FNMUSIC_TEST_LXSERVER_DIR to a real lxserver v2.2.0 tree")
+        pytest.skip("set FNMUSIC_TEST_LXSERVER_DIR to a real lxserver v2.2.1 tree")
     return path
 
 

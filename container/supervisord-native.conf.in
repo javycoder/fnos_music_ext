@@ -74,7 +74,10 @@ stdout_logfile_backups=3
 redirect_stderr=true
 ; 共享元数据服务使用独立 DATA_PATH；用户源仍由 lxmusic 进程的
 ; LXSERVER_DATA_DIR=@DATA@/lxserver 接管，避免上游扫描用户脚本目录。
-environment=DATA_PATH="@DATA@/lxserver-meta",CONFIG_PATH="@DATA@/lxserver/config.js",PORT="8005",BIND_IP="127.0.0.1"
+; lxserver v2.2.1 起自带应用内更新：原生部署会被上游判定为可覆盖更新，
+; 且本进程以 root 运行。LX_DOCKER=1 让上游按容器模式拒绝下载与覆盖
+; （上游仅更新模块读取此变量）；版本统一由 container/lxserver.version 锁定。
+environment=DATA_PATH="@DATA@/lxserver-meta",CONFIG_PATH="@DATA@/lxserver/config.js",PORT="8005",BIND_IP="127.0.0.1",LX_DOCKER="1"
 
 [program:lxmusic]
 directory=@REPO@/lxmusic-service

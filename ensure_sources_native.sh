@@ -202,7 +202,7 @@ if ! choose_node_bin; then
     log_warn "未探测到 Node >=22.13.0，尝试 sudo apt-get 安装..."
     apt_install_packages nodejs || true
     if ! choose_node_bin; then
-        log_err "缺少可用的 Node >=22.13.0：lxserver v2.2.0 无法运行。"
+        log_err "缺少可用的 Node >=22.13.0：lxserver v2.2.1 无法运行。"
         log_err "请安装 22.13.0 或更高版本（飞牛应用中心 nodejs_v22 需确认版本），"
         log_err "或设置 FNMUSIC_NODE_BIN 指向合规的 node 可执行文件后重跑。"
         exit 1
