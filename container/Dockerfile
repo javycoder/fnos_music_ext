@@ -29,8 +29,9 @@ COPY container/ffmpeg.version /srv/ffmpeg.version
 # musicdl 依赖 nodejs-wheel 所带的 Node 同版（lxserver v2.2.1 要求 >=22.13.0）：
 # pip 层先卸载 nodejs-wheel，官方 Node 最后安装，运行时只剩这一个 Node，
 # 版本与升级前实际运行的一致。
-# ffmpeg 只用于 musicdl 解码探针：改用锁定 sha256 的静态单文件，不装 Debian ffmpeg
-# （它会连带 LLVM/Mesa，压缩后多占 100MB 以上）；所有下载源都失败才回退发行版包。
+# ffmpeg 只用于 musicdl 解码探针：改用锁定 sha256 的静态单文件（ffmpeg-static b6.1.1，
+# 内含 FFmpeg 7.0.2），不装 Debian ffmpeg（它会连带 LLVM/Mesa，压缩后多占 100MB 以上）；
+# 所有下载源都失败才回退发行版包。
 # supervisor 仍走发行版包。
 # apt 源默认国内镜像（与 pip 同策略，APT_MIRROR 可覆盖），仅在本构建层内临时替换。
 # 构建容器无法复用"指向本机"的宿主 DNS（Docker 会剔除 127.x 并回退 8.8.8.8，国内不可达），
@@ -109,11 +110,14 @@ RUN set -eu; \
         mkdir -p /usr/local/share/licenses/ffmpeg-static; \
         mv /tmp/ffmpeg.LICENSE /usr/local/share/licenses/ffmpeg-static/LICENSE; \
         rm -f /tmp/ffmpeg.gz /srv/ffmpeg.version; \
+        /usr/local/bin/ffmpeg -version | head -n 1 | grep -q "^ffmpeg version ${FFMPEG_VERSION}" \
+            || { echo "ERROR: 静态 ffmpeg 版本与锁定值 ${FFMPEG_VERSION} 不符" >&2; exit 1; }; \
         /usr/local/bin/ffmpeg -version | head -n 1; \
     else \
         echo "[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败，回退 Debian ffmpeg 包（镜像会增大约 120MB）" >&2; \
         rm -f /srv/ffmpeg.version; \
         apt-get install -y --no-install-recommends ffmpeg; \
+        ffmpeg -version | head -n 1; \
     fi; \
     if [ -n "${APT_MIRROR}" ]; then swap_apt_host "${APT_MIRROR}" 'http://deb.debian.org'; fi; \
     rm -rf /var/lib/apt/lists/*

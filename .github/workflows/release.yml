@@ -114,8 +114,14 @@ jobs:
           if [ "${FPK_VARIANT}" = "generic" ]; then
             test ! -e packaging/fpk/.build/fpk/app/repo/assets/image
             test ! -e packaging/fpk/.build/fpk/app/repo/assets/proxy-wheels
+            # README 截图只用于仓库主页，任何包型都不随包分发
+            test ! -e packaging/fpk/.build/fpk/app/repo/preview_image
           else
             test -s packaging/fpk/.build/fpk/app/repo/assets/image/manifest.json
+            # 镜像归档为重排后的 xz 流；用安装端同一套校验核对实际交付的归档
+            test -s packaging/fpk/.build/fpk/app/repo/assets/image/fnmusic-sources-image.tar.xz
+            python3 proxy/image_bundle.py check \
+              --bundle-dir packaging/fpk/.build/fpk/app/repo/assets/image --arch "${FPK_IMAGE_ARCH}"
             test -s packaging/fpk/.build/fpk/app/repo/assets/proxy-wheels/manifest.json
             python3 proxy/wheelhouse.py check \
               --manifest packaging/fpk/.build/fpk/app/repo/assets/proxy-wheels/manifest.json \

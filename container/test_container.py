@@ -362,6 +362,53 @@ def test_compose_build_args_mirror_passthrough():
     assert not build.get("entitlements")
 
 
+def _version_file(path):
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key and not key.startswith("#"):
+            values[key.strip()] = value.strip()
+    return values
+
+
+def test_dockerfile_slimming_contract():
+    """镜像瘦身契约：静态 ffmpeg 逐架构锁定、去重 Node/PyAV、官方 Node 最后安装。"""
+    text = (CONTAINER_DIR / "Dockerfile").read_text(encoding="utf-8")
+    lock = _version_file(CONTAINER_DIR / "ffmpeg.version")
+    # 锁定文件：tag + 两架构 gzip 包 sha256 + 许可文本 sha256，均为完整十六进制
+    assert lock["FFMPEG_TAG"], "ffmpeg.version 缺少 FFMPEG_TAG"
+    for key in ("FFMPEG_SHA256_X64", "FFMPEG_SHA256_ARM64", "FFMPEG_LICENSE_SHA256"):
+        assert len(lock[key]) == 64 and all(c in "0123456789abcdef" for c in lock[key]), key
+    assert lock["FFMPEG_SHA256_X64"] != lock["FFMPEG_SHA256_ARM64"]
+    # 发行包标签不是 FFmpeg 版本号：锁定文件单独给出二进制的真实版本，构建时断言首行
+    assert re.fullmatch(r"\d+\.\d+\.\d+", lock["FFMPEG_VERSION"]), lock.get("FFMPEG_VERSION")
+    assert 'grep -q "^ffmpeg version ${FFMPEG_VERSION}"' in text
+    # apt 主安装行不再带 Debian ffmpeg；静态包按锁定文件逐架构校验，失败才回退 apt
+    assert "COPY container/ffmpeg.version /srv/ffmpeg.version" in text
+    assert "apt-get install -y --no-install-recommends supervisor ca-certificates unzip curl xz-utils;" in text
+    assert "apt-get install -y --no-install-recommends ffmpeg supervisor" not in text
+    assert ". /srv/ffmpeg.version;" in text
+    assert '"${FFMPEG_SHA256_X64}"' in text and '"${FFMPEG_SHA256_ARM64}"' in text
+    assert '"${FFMPEG_LICENSE_SHA256}"' in text
+    assert "eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}" in text
+    assert "/usr/local/bin/ffmpeg" in text
+    # 下载链全部失败时的唯一回退：发行版 ffmpeg，回退前给出醒目 WARN
+    fallback = text.index("apt-get install -y --no-install-recommends ffmpeg;")
+    assert text.rfind("[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败", 0, fallback) != -1
+    # 去重：pip 层安装后卸载 av / nodejs-wheel 三件套并断言不在
+    assert "pip uninstall -y av nodejs-wheel nodejs-wheel-binaries" in text
+    assert 'u.find_spec(n) is not None' in text
+    # 官方 Node：锁定 24.19.0，必须在卸载 nodejs-wheel 之后安装（卸载会删掉被覆盖的 node）
+    assert "ARG NODE_VERSION=v24.19.0" in text
+    pip_uninstall = text.index("pip uninstall -y av nodejs-wheel nodejs-wheel-binaries")
+    node_install = text.index('node_file="node-${NODE_VERSION}-linux-${node_arch}.tar.xz"')
+    assert pip_uninstall < node_install
+    assert text.count("process.version !== want") == 1
+    # /usr/local/bin/node 必须是官方 ELF 二进制，而不是 pip 启动器脚本
+    assert '"7f454c46"' in text
+    assert text.index('"7f454c46"') > text.index('tar -xJf "/tmp/${node_file}"')
+
+
 def test_dockerfile_assembly():
     text = (CONTAINER_DIR / "Dockerfile").read_text(encoding="utf-8")
     # 单镜像运行时：python + node(lx 沙箱) + ffmpeg(musicdl 试听) + supervisor

@@ -10,7 +10,9 @@ docker 调用全部桩化（monkeypatch），不触碰宿主 Docker、网络与�
 """
 import hashlib
 import importlib.util
+import io
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -279,6 +281,180 @@ def test_ensure_arch_mismatch_guarded(tmp_path, monkeypatch):
     with pytest.raises(ib.BundleError, match="架构"):
         ib.ensure(bundle, docker_cmd="docker")
     ib.ensure(bundle, docker_cmd="docker", allow_mismatch=True)  # 显式放行
+
+
+# ---------------------------------------------------------- .tar.xz 归档导入
+
+def _xz_archive(path: Path, payload: bytes) -> Path:
+    import lzma
+    with lzma.LZMAFile(path, "wb", format=lzma.FORMAT_XZ, preset=1) as handle:
+        handle.write(payload)
+    return path
+
+
+def write_xz_bundle(tmp_path: Path) -> Path:
+    bundle = tmp_path / "assets" / "image"
+    bundle.mkdir(parents=True)
+    archive = _xz_archive(bundle / "fnmusic-sources-image.tar.xz", b"docker-save-tar-bytes")
+    manifest = {
+        "schema": 1,
+        "app": "fnmusic-ext",
+        "arch": "amd64",
+        "image_tag": "fnmusic-sources:latest",
+        "image_id": "sha256:" + "a" * 64,
+        "rootfs_diff_ids": ["sha256:" + "b" * 64],
+        "archive": archive.name,
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "archive_bytes": archive.stat().st_size,
+    }
+    (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return bundle
+
+
+def test_check_accepts_tar_xz_bundle(tmp_path):
+    manifest, archive = ib.check(write_xz_bundle(tmp_path))
+    assert manifest["archive"] == "fnmusic-sources-image.tar.xz"
+    assert archive.name == "fnmusic-sources-image.tar.xz"
+
+
+def test_decompress_command_dispatch(monkeypatch):
+    monkeypatch.setattr(ib.shutil, "which", lambda name: "/usr/bin/xz")
+    assert ib.decompress_command(Path("a.tar.gz")) == ["gzip", "-dc", "a.tar.gz"]
+    assert ib.decompress_command(Path("a.tar.xz")) == ["xz", "-dc", "a.tar.xz"]
+    # 没有 xz 命令：返回 None，由 load_archive 改走 Python lzma
+    monkeypatch.setattr(ib.shutil, "which", lambda name: None)
+    assert ib.decompress_command(Path("a.tar.xz")) is None
+    assert ib.decompress_command(Path("a.tar.gz")) == ["gzip", "-dc", "a.tar.gz"]
+    with pytest.raises(ib.BundleError, match="仅支持"):
+        ib.decompress_command(Path("a.tar.zst"))
+
+
+class _Sink:
+    """docker load 的 stdin 替身：只收集字节。"""
+
+    def __init__(self, sink: bytearray) -> None:
+        self._sink = sink
+
+    def write(self, data) -> int:
+        self._sink += data
+        return len(data)
+
+    def close(self) -> None:
+        pass
+
+
+def test_load_archive_xz_uses_system_xz(monkeypatch, tmp_path):
+    archive = _xz_archive(tmp_path / "fnmusic-sources-image.tar.xz", b"ignored")
+    seen = {}
+
+    class FakeDecompressor:
+        def __init__(self, cmd, **_kwargs):
+            seen["cmd"] = cmd
+            self.returncode = 0
+            self.stdout = io.BytesIO(b"plain-tar-stream")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self):
+            return 0
+
+    def fake_run(cmd, **kwargs):
+        seen["load"] = (cmd, kwargs["stdin"].read())
+        return subprocess.CompletedProcess(cmd, 0, stdout="Loaded image", stderr=None)
+
+    monkeypatch.setattr(ib.shutil, "which", lambda name: "/usr/bin/xz")
+    monkeypatch.setattr(ib.subprocess, "Popen", FakeDecompressor)
+    monkeypatch.setattr(ib.subprocess, "run", fake_run)
+    ib.load_archive(["docker"], archive)
+    assert seen["cmd"] == ["xz", "-dc", str(archive)]
+    assert seen["load"] == (["docker", "load"], b"plain-tar-stream")
+
+
+def test_load_archive_gzip_keeps_legacy_pipeline(monkeypatch, tmp_path):
+    seen = {}
+
+    class FakeDecompressor:
+        def __init__(self, cmd, **_kwargs):
+            seen["cmd"] = cmd
+            self.returncode = 0
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(ib.subprocess, "Popen", FakeDecompressor)
+    monkeypatch.setattr(ib.subprocess, "run",
+                        lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=None))
+    ib.load_archive(["docker"], tmp_path / "fnmusic-sources-image.tar.gz")
+    assert seen["cmd"] == ["gzip", "-dc", str(tmp_path / "fnmusic-sources-image.tar.gz")]
+
+
+def _fake_docker_load(received: bytearray, *, returncode=0, output=b"Loaded image"):
+    class FakeLoader:
+        def __init__(self, cmd, **kwargs):
+            assert cmd == ["docker", "load"] and kwargs["stdin"] is subprocess.PIPE
+            self.stdin = _Sink(received)
+            self.stdout = io.BytesIO(output)
+            self.returncode = None
+
+        def wait(self):
+            self.returncode = returncode
+            return returncode
+
+    return FakeLoader
+
+
+def test_load_archive_xz_without_xz_binary_pumps_python_lzma(monkeypatch, tmp_path):
+    """系统无 xz 命令：Python lzma 流式解压后原样喂给 docker load（跨越拷贝缓冲区）。"""
+    payload = bytes(range(256)) * 4000 + b"tail"
+    archive = _xz_archive(tmp_path / "fnmusic-sources-image.tar.xz", payload)
+    received = bytearray()
+    monkeypatch.setattr(ib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ib.subprocess, "Popen", _fake_docker_load(received))
+    ib.load_archive(["docker"], archive)
+    assert bytes(received) == payload
+
+
+def test_load_archive_reports_docker_failure(monkeypatch, tmp_path):
+    archive = _xz_archive(tmp_path / "fnmusic-sources-image.tar.xz", b"tar")
+    monkeypatch.setattr(ib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ib.subprocess, "Popen", _fake_docker_load(
+        bytearray(), returncode=1, output=b"Error processing tar: invalid tar header"))
+    with pytest.raises(ib.BundleError, match="docker load 失败:.*invalid tar header"):
+        ib.load_archive(["docker"], archive)
+
+
+def test_load_archive_reports_truncated_xz(monkeypatch, tmp_path):
+    """xz 流被截断：即使 docker 没报错也必须按解压失败处理，不能记成导入成功。"""
+    whole = _xz_archive(tmp_path / "whole.xz", b"z" * 300000).read_bytes()
+    archive = tmp_path / "fnmusic-sources-image.tar.xz"
+    archive.write_bytes(whole[: int(len(whole) * 0.6)])
+    monkeypatch.setattr(ib.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ib.subprocess, "Popen", _fake_docker_load(bytearray()))
+    with pytest.raises(ib.BundleError, match="docker load 失败"):
+        ib.load_archive(["docker"], archive)
+
+
+def test_load_archive_rejects_unknown_suffix(tmp_path):
+    with pytest.raises(ib.BundleError, match="仅支持"):
+        ib.load_archive(["docker"], tmp_path / "image.tar.zst")
+
+
+def test_ensure_loads_tar_xz_bundle(tmp_path, monkeypatch):
+    bundle = write_xz_bundle(tmp_path)
+    monkeypatch.setattr(ib, "host_arch", lambda: "amd64")
+    state = {"n": 0}
+
+    def fake_inspect(docker, ref):
+        state["n"] += 1
+        return {**matching_local(), "diff_ids": ["sha256:" + "b" * 64]} if state["n"] >= 3 else None
+
+    loads = []
+    monkeypatch.setattr(ib, "inspect_image", fake_inspect)
+    monkeypatch.setattr(ib, "load_archive", lambda docker, archive: loads.append(archive.name))
+    manifest = ib.ensure(bundle, docker_cmd="docker")
+    assert loads == ["fnmusic-sources-image.tar.xz"]
+    assert manifest["archive"] == "fnmusic-sources-image.tar.xz"
 
 
 # ------------------------------------------------- 安装入口接线（防回归）
