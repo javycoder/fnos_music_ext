@@ -3602,8 +3602,31 @@ async function lxAfterUpload(r) {
   if (scriptName && $("#lx-name") && !$("#lx-name").value.trim()) {
     $("#lx-name").value = scriptName;
   }
-  $("#lx-upload-note").textContent = scriptName ? `已上传：${scriptName}` : "已上传";
   syncLxAddButton();
+  if (d.replaced) {
+    // 同名源已在后端就地更新为新版本（URL 不变）；按后台运行状态与列表状态提示下一步，不改配置不标脏
+    const item = lxSourceList.find((entry) => entry.url === (d.url || ""));
+    const from = d.previous_version ? `v${d.previous_version}` : "旧版本";
+    const to = d.meta && d.meta.version ? `v${d.meta.version}` : "新版本";
+    // running：替换前该源在后台是启用的，新版本已是当前运行进程；否则要保存后才启用
+    let next;
+    if (!item) {
+      next = d.running
+        ? "，新版本已在后台生效；它不在当前列表里，点「添加」重新加入，否则保存后会被停用"
+        : "，请点「添加」加入列表后保存启用";
+    } else if (d.running) {
+      next = item.active ? "，新版本已生效"
+        : "，新版本已在后台生效；它在列表里是未激活状态，要继续使用请点「激活」再保存";
+    } else {
+      next = item.active ? "，点「保存」后启用新版本（没有保存按钮时，先把「激活」关掉再打开）"
+        : "，该源当前未启用，点「激活」并保存后生效";
+    }
+    $("#lx-upload-note").textContent = `已替换同名源：${scriptName}（${from} → ${to}）${next}`;
+    toast(`已用新版本替换「${scriptName}」（${from} → ${to}）`, "ok");
+    void loadStatus(); // 立即刷新运行快照，概览卡片同步显示新版本号
+    return;
+  }
+  $("#lx-upload-note").textContent = scriptName ? `已上传：${scriptName}` : "已上传";
   toast("脚本已上传，请点「测试」验证，确认可用后点「添加」加入列表", "ok");
 }
 

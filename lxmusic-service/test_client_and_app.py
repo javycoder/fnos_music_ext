@@ -1062,6 +1062,64 @@ def test_source_management_endpoints(test_app_client, fake_lx, tmp_path, monkeyp
     assert res.json()["ok"] is True
 
 
+def test_source_upload_replaces_same_name_source_and_reports_versions(
+    test_app_client, fake_lx, tmp_path, monkeypatch
+):
+    """同名源再次上传（issue #158）：面板路径要求就地更新，并回传新旧版本号。"""
+    source_dir = tmp_path / "lxserver"
+    monkeypatch.setattr(lxapp, "LXSERVER_DATA_DIR", source_dir.as_posix())
+    seen = []
+
+    async def replace(filename, script, *, replace_existing=False):
+        seen.append(replace_existing)
+        return {"id": "音源.js", "metadata": {"name": "音源", "version": "1.1.0"},
+                "replaced": True, "previousVersion": "1.0.0", "running": True}
+
+    fake_lx.upload_custom_source = replace
+    lxapp._CHAIN_HEALTH["stale"] = {"fails": 9}
+    res = test_app_client.post(
+        "/api/v1/source/upload",
+        json={"filename": "音源1.1 .js", "script": "/*!\n * @name 音源\n * @version 1.1.0\n */\n"},
+    )
+    assert res.status_code == 200
+    assert seen == [True]
+    data = res.json()["data"]
+    assert data["url"] == f"file://{source_dir.as_posix()}/users/source/_open/音源.js"
+    assert data["meta"]["version"] == "1.1.0"
+    assert data["replaced"] is True
+    assert data["previous_version"] == "1.0.0"
+    assert data["running"] is True
+    # 脚本已换，旧脚本累积的失败熔断状态随之作废
+    assert not lxapp._CHAIN_HEALTH
+
+
+def test_source_upload_without_replace_keeps_chain_health(test_app_client, fake_lx, tmp_path, monkeypatch):
+    source_dir = tmp_path / "lxserver"
+    monkeypatch.setattr(lxapp, "LXSERVER_DATA_DIR", source_dir.as_posix())
+    lxapp._CHAIN_HEALTH["kept"] = {"fails": 1}
+    res = test_app_client.post(
+        "/api/v1/source/upload",
+        json={"filename": "my_src.js", "script": "/*!\n * @name MyTest\n */\nconsole.log(1);"},
+    )
+    assert res.status_code == 200
+    assert "replaced" not in res.json()["data"]
+    assert "kept" in lxapp._CHAIN_HEALTH
+    lxapp._CHAIN_HEALTH.clear()
+
+
+def test_source_upload_replace_failure_says_original_is_kept(test_app_client, fake_lx):
+    async def fail(filename, script, *, replace_existing=False):
+        raise RuntimeError("替换同名源失败（source_process_stop_failed），已保留原版本")
+
+    fake_lx.upload_custom_source = fail
+    res = test_app_client.post(
+        "/api/v1/source/upload", json={"filename": "x.js", "script": "/* @name X */"})
+    assert res.status_code == 500
+    body = res.json()
+    assert body["ok"] is False and body["category"] == "download"
+    assert "已保留原版本" in body["error"]
+
+
 def test_source_set_activates_unknown_local_file_by_import(test_app_client, fake_lx, tmp_path):
     """旧数据卷路径（如 /data/lxmusic/uploads）不在 lxserver 列表时自动补导入再激活。"""
     script_path = tmp_path / "legacy_src.js"
@@ -1084,7 +1142,7 @@ def test_upload_classifies_lxserver_unreachable_as_service_error(test_app_client
     """连不上 lxserver 必须报服务不可用，而不是 download（换脚本无效，issue #78）。"""
     import httpx as _httpx
 
-    async def boom(filename, script_content):
+    async def boom(filename, script_content, **kwargs):
         raise _httpx.ConnectError("All connection attempts failed")
 
     fake_lx.upload_custom_source = boom
@@ -1100,7 +1158,7 @@ def test_upload_classifies_lxserver_unreachable_as_service_error(test_app_client
 def test_upload_keeps_download_category_for_real_failures(test_app_client, fake_lx):
     """lxserver 可达但拒绝上传（如脚本不合法）：仍按 download/脚本问题归类。"""
 
-    async def reject(filename, script_content):
+    async def reject(filename, script_content, **kwargs):
         raise RuntimeError("脚本内容不合法")
 
     fake_lx.upload_custom_source = reject
@@ -1108,6 +1166,7 @@ def test_upload_keeps_download_category_for_real_failures(test_app_client, fake_
                                json={"filename": "x.js", "script": "/* @name X */"})
     assert res.status_code == 500
     assert res.json()["category"] == "download"
+    assert "脚本内容不合法" in res.json()["error"]
 
 
 def test_source_set_classifies_lxserver_unreachable(test_app_client, fake_lx):

@@ -12,6 +12,7 @@ from source_runtime import (
     SourceNotFound,
     SourceProcessBusy,
     SourceProcessUnavailable,
+    SourceReplaceFailed,
     SourceResolveTimeout,
     SourceRuntimeError,
     SourceRuntimeManager,
@@ -60,7 +61,7 @@ class ManagedLxServerClient(LxServerClient):
             "description": str(record.get("description") or ""),
             "homepage": str(record.get("homepage") or ""),
         }
-        return {
+        payload = {
             "success": True,
             "id": str(record.get("id") or ""),
             "metadata": meta,
@@ -69,6 +70,12 @@ class ManagedLxServerClient(LxServerClient):
             "allowUnsafeVM": False,
             "requireUnsafe": False,
         }
+        # Only an in-place update (``upload_source(replace_existing=True)``) carries these.
+        if record.get("replaced"):
+            payload["replaced"] = True
+            payload["previousVersion"] = str(record.get("previousVersion") or "")
+            payload["running"] = bool(record.get("running"))
+        return payload
 
     @staticmethod
     def _translate_initialization_error(exc: BaseException) -> RuntimeError:
@@ -76,6 +83,8 @@ class ManagedLxServerClient(LxServerClient):
             return UnsafeVmRequired(
                 "脚本需要 lxserver 的不安全原生 VM 运行环境；本项目不自动授权、本次未做验证"
             )
+        if isinstance(exc, SourceReplaceFailed):
+            return RuntimeError(f"替换同名源失败（{exc.code}），已保留原版本")
         if isinstance(exc, SourceAlreadyExists):
             return RuntimeError("源已存在")
         if isinstance(exc, SourceNotFound):
@@ -113,7 +122,10 @@ class ManagedLxServerClient(LxServerClient):
         script_content: str,
         *,
         allow_unsafe_vm: bool = False,
+        replace_existing: bool = False,
     ) -> dict:
+        """``replace_existing`` updates a same-id source in place instead of
+        failing with "源已存在" when the uploaded script differs from the stored one."""
         if allow_unsafe_vm:
             raise UnsafeVmRequired("本项目不开启 lxserver 不安全 VM；本次未做验证")
         manager = self._require_manager()
@@ -122,6 +134,7 @@ class ManagedLxServerClient(LxServerClient):
                 filename,
                 script_content,
                 deadline=self._management_deadline(),
+                replace_existing=replace_existing,
             )
         except Exception as exc:
             if isinstance(exc, (UnsafeVmRequired, RuntimeError)) and not isinstance(exc, SourceRuntimeError):

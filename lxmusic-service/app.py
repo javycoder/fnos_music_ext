@@ -3165,14 +3165,17 @@ async def _find_lxserver_source(*, by_id: str = "", by_name: str = "", by_url: s
 async def source_upload(body: UploadBody):
     """落盘并导入上传的自定义源脚本。
 
-    lxserver 以脚本 @name 生成唯一 id 并落盘到 _open 目录；同一脚本重复上传时
-    lxserver 报"已存在"，此时复用已有源（多源列表场景下再次添加同名脚本是正常操作）。
+    lxserver 以脚本 @name 生成唯一 id 并落盘到 _open 目录。同 ID 已存在时：
+    内容相同则复用已有源（多源列表场景下再次添加同名脚本是正常操作）；内容不同
+    则就地更新为新版本（启用中的源随即切到新进程），响应带 replaced/previous_version。
+    不支持替换的客户端仍报"已存在"，此时回退复用已有源。
     """
     # 提取脚本头部元数据（lxserver 返回的 metadata 为准，此处作兜底与匹配用）
     name = _parse_script_head_meta(body.script).get("name") or body.filename
 
     try:
-        res = await LXSERVER.upload_custom_source(body.filename, body.script)
+        res = await LXSERVER.upload_custom_source(
+            body.filename, body.script, replace_existing=True)
     except Exception as exc:
         if isinstance(exc, UnsafeVmRequired):
             return _unsafe_vm_response(exc)
@@ -3215,19 +3218,26 @@ async def source_upload(body: UploadBody):
     source_id = str(res.get("id") or "") or name
     meta = res.get("metadata") or {}
     path = _lx_source_fs_path(source_id)
-    # 同名脚本重新上传可能被 lxserver 覆盖（换接口/密钥），已缓存直链不再可信
+    replaced = bool(res.get("replaced"))
+    # 同名脚本重新上传会覆盖旧内容（换接口/密钥），已缓存直链不再可信
     _url_cache_reset()
-    return {
-        "ok": True,
-        "data": {
-            "path": path,
-            "url": f"file://{path}",
-            "meta": {
-                "name": meta.get("name") or name,
-                "version": meta.get("version") or "1.0.0",
-            },
+    if replaced:
+        # 脚本已换，旧脚本累积的失败熔断状态不再适用
+        _CHAIN_HEALTH.clear()
+    data = {
+        "path": path,
+        "url": f"file://{path}",
+        "meta": {
+            "name": meta.get("name") or name,
+            "version": meta.get("version") or "1.0.0",
         },
     }
+    if replaced:
+        data["replaced"] = True
+        data["previous_version"] = str(res.get("previousVersion") or "")
+        # 替换前该源处于启用状态时，新脚本已成为当前运行进程
+        data["running"] = bool(res.get("running"))
+    return {"ok": True, "data": data}
 
 
 @app.post("/api/v1/source")

@@ -450,6 +450,106 @@ test("lxUploadScript→lxAfterUpload：上传成功后 file:// URL 填入输入�
   assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
 });
 
+test("lxAfterUpload：同名源被就地更新且已在列表并启用 → 提示已生效、刷新运行状态、不标脏（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  // 已保存过的列表项带稳定 id（否则状态轮询会补 id 并标脏，与本次改动无关）
+  vm.runInThisContext(`lxSourceList = [{ id: "音源.js", name: "音源", url: "${url}", active: true }]; lxSourceListDirty = false;`);
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: true },
+  });
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t", current_provider: "none", processes: {}, services: {},
+    lx_source: { state: "ready", sources: [{ id: "音源.js", name: "音源", version: "1.1.0", status: "success", url }] },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  assert.strictEqual(els.get("#lx-url").value, url);
+  assert.strictEqual(els.get("#lx-upload-note").textContent, "已替换同名源：音源（v1.0.0 → v1.1.0），新版本已生效");
+  // 立即刷新运行快照，概览里的版本号才会跟着变
+  assert.ok(fetchCalls.some((c) => c.path === "/app/fnmusic-ext/api/status"), "应立即刷新运行状态");
+  assert.strictEqual(vm.runInThisContext("lxRuntimeSnapshot.sources[0].version"), "1.1.0");
+  // URL 与启用态都没变，配置不需要保存
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceListDirty"), false);
+  vm.runInThisContext("lxSourceList = []; lxRuntimeSnapshot = null;");
+});
+
+test("lxAfterUpload：同名源被就地更新但不在列表 → 提示先添加再保存启用，不标脏", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  vm.runInThisContext("lxSourceList = []; lxSourceListDirty = false;");
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "2.0.0" }, replaced: true, previous_version: "" },
+  });
+  const r = await global.lxUploadScript("音源.js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  assert.strictEqual(els.get("#lx-url").value, url);
+  assert.strictEqual(els.get("#lx-upload-note").textContent, "已替换同名源：音源（旧版本 → v2.0.0），请点「添加」加入列表后保存启用");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceListDirty"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceList.length"), 0);
+});
+
+test("lxAfterUpload：同名源被就地更新、列表里勾了激活但后台未启用 → 提示保存后启用，不误报已生效（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  // 面板里刚点开「激活」还没保存：后台该源仍是停用状态，替换后不会自动运行
+  vm.runInThisContext(`lxSourceList = [{ id: "音源.js", name: "音源", url: "${url}", active: true }]; lxSourceListDirty = false;`);
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: false },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  const note = els.get("#lx-upload-note").textContent;
+  assert.ok(note.startsWith("已替换同名源：音源（v1.0.0 → v1.1.0），点「保存」后启用新版本"), note);
+  assert.ok(!note.includes("已生效"), note);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  vm.runInThisContext("lxSourceList = [];");
+});
+
+test("lxAfterUpload：同名源被就地更新、列表里未激活但后台仍在运行 → 提示保存会停用（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  vm.runInThisContext(`lxSourceList = [{ id: "音源.js", name: "音源", url: "${url}", active: false }]; lxSourceListDirty = false;`);
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: true },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  const note = els.get("#lx-upload-note").textContent;
+  assert.ok(note.includes("新版本已在后台生效"), note);
+  assert.ok(note.includes("点「激活」再保存"), note);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  vm.runInThisContext("lxSourceList = [];");
+});
+
+test("lxAfterUpload：同名源被就地更新且后台在运行、但已从面板列表移除 → 提示重新添加否则保存会停用（issue #158）", async () => {
+  reset();
+  const url = "file:///data/lxserver/users/source/_open/音源.js";
+  vm.runInThisContext("lxSourceList = []; lxSourceListDirty = false;");
+  enqueue("/app/fnmusic-ext/api/lx/upload", {
+    ok: true,
+    data: { url, meta: { name: "音源", version: "1.1.0" }, replaced: true, previous_version: "1.0.0", running: true },
+  });
+  const r = await global.lxUploadScript("音源1.1 .js", "/*stub*/");
+  await global.lxAfterUpload(r);
+  await tick(0);
+  const note = els.get("#lx-upload-note").textContent;
+  assert.ok(note.includes("不在当前列表里"), note);
+  assert.ok(note.includes("点「添加」重新加入"), note);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+  assert.strictEqual(vm.runInThisContext("lxSourceListDirty"), false);
+});
+
 test("洛雪源列表：旧数据（无 active 标记）按 LX_SOURCE_URL 推导激活态", async () => {
   reset();
   enqueue("/app/fnmusic-ext/api/config", {

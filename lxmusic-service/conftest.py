@@ -227,7 +227,9 @@ class FakeLxServerClient:
             info["rid"] = info["songmid"]
         return info
 
-    async def upload_custom_source(self, filename: str, script_content: str) -> dict:
+    async def upload_custom_source(self, filename: str, script_content: str,
+                                   *, replace_existing: bool = False) -> dict:
+        # 模拟 lxserver HTTP 契约：没有“同名更新”能力，同 ID 一律报“已存在”，由上层回退复用。
         self.upload_calls.append((filename, script_content))
         source_id = self._derive_source_id(filename, script_content)
         existing = next((s for s in self.sources if s["id"] == source_id), None)
