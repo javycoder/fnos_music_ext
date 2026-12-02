@@ -643,6 +643,7 @@ def run_search_task(task: dict, emit, on_stage=None) -> dict:
 
     if deadline is not None and time.monotonic() >= deadline:
         return {"count": 0, "partial": True, "diag": _diag(0, 0, 0, 0, 0)}
+    enter("search")
     try:
         songs = search_one_source(source, keyword, fetch_size)
     except SearchStageError:

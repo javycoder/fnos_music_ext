@@ -1005,7 +1005,7 @@ def test_run_search_task_reports_stage_counts(monkeypatch):
     diag = result["diag"]
     assert (diag["sdk_items"], diag["candidates"], diag["confirmed"]) == (4, 4, 4)
     assert diag["search_ms"] >= 0 and diag["probe_ms"] >= 0
-    assert stages == ["probe"]
+    assert stages == ["search", "probe"]
     assert len(probes) == 4
 
 
@@ -1068,7 +1068,7 @@ def test_worker_result_carries_whitelisted_diag(tmp_path, monkeypatch):
         "op": "search", "source": "KuwoMusicClient", "keyword": "fixture",
         "fetch_size": 1, "limit": 1, "song_id": None, "budget_s": 5.0,
     }))
-    assert [msg["stage"] for msg in lines if msg.get("type") == "stage"] == ["probe"]
+    assert [msg["stage"] for msg in lines if msg.get("type") == "stage"] == ["search", "probe"]
     results = [msg for msg in lines if msg.get("type") == "result"]
     assert len(results) == 1, lines
     diag = results[0]["diag"]
