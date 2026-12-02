@@ -66,6 +66,7 @@ def main() -> int:
                 stages.append(stage)
                 _emit(proto_fd, {"type": "stage", "stage": stage})
 
+            report_stage("search")
             if task.get("op") == "official_search":
                 # 官方聚合：一次库调用，无探活阶段；仍走同一 entry/error 协议。
                 result = search_core.run_official_search_task(

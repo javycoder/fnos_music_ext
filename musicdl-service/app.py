@@ -308,6 +308,7 @@ def _note_empty_source_result(source: str, breaker, adaptive) -> None:
 
 # 搜索健康：坑位最近一次结局 → 受控状态。cancelled 不是平台结论，不在其中。
 _SEARCH_ERROR_STATES = {"timeout": "timeout", "startup_timeout": "startup_timeout",
+                        "overall_deadline": "overall_deadline",
                         "worker_failed": "error", "task_failed": "error"}
 
 
@@ -367,7 +368,7 @@ def _official_source_entry(slot: dict, name: str, now: float) -> dict:
         state = "empty"
     entry = {"state": state, "last_count": count,
              "last_duration_ms": slot.get("last_duration_ms"),
-             "last_stage": "", "adaptive_timeout_s": None,
+             "last_stage": str(slot.get("last_stage") or ""), "adaptive_timeout_s": None,
              "last_age_s": int(max(0, now - finished)) if finished else None}
     if state == "empty":
         entry["detail"] = "library_empty" if counts.get("sdk_items", 0) == 0 else "filtered"
@@ -391,7 +392,7 @@ def _build_search_health(official: bool) -> dict:
     states = [entry["state"] for entry in sources.values()]
     if all(state == "idle" for state in states):
         overall = "unknown"
-    elif any(state in ("timeout", "startup_timeout", "error", "breaker_open") for state in states):
+    elif any(state in ("timeout", "startup_timeout", "overall_deadline", "error", "breaker_open") for state in states):
         overall = "degraded"
     elif "ok" not in states:
         overall = "empty"

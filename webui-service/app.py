@@ -1695,6 +1695,8 @@ def _musicdl_search_view(search: dict) -> dict:
             empties.append(label + ("：" + reason if reason else ""))
         elif state == "timeout":
             problems.append(f"{label} 搜索超时")
+        elif state == "overall_deadline":
+            problems.append(f"{label} 在本次搜索总时限内未完成")
         elif state == "startup_timeout":
             problems.append(f"{label} 启动超时（进程没在预算内就绪）")
         elif state == "error":

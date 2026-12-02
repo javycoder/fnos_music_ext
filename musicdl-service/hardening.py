@@ -47,8 +47,10 @@ _DIAG_SOURCE_COUNT_KEYS = ("sdk_items", "confirmed")
 _DIAG_MAX_SOURCE_NAME = 64
 # worker 允许上报的阶段名；其它取值按协议损坏处理
 WORKER_STAGES = frozenset({"search", "probe"})
+AGGREGATE_SEARCH_DEADLINE = object()
 # 坑位最近一次结局 → 对外的错误类别；complete 与 pending_probes 不是错误
 _LAST_ERROR_BY_REASON = {"timeout": "timeout", "startup_timeout": "startup_timeout",
+                         "overall_deadline": "overall_deadline",
                          "worker_failed": "worker_failed", "task_failed": "task_failed",
                          "complete": "", "pending_probes": ""}
 
@@ -380,16 +382,21 @@ class SourceBulkhead:
                 reason = "task_failed"
                 slot.stats["task_failed"] += 1
                 raise WorkerTaskError(str(exc)) from exc
-            reason = ("cancelled" if isinstance(exc, asyncio.CancelledError) else
-                      "timeout" if isinstance(exc, asyncio.TimeoutError) else "worker_failed")
+            if isinstance(exc, asyncio.CancelledError):
+                deadline_reached = bool(exc.args and exc.args[0] is AGGREGATE_SEARCH_DEADLINE)
+                reason = "overall_deadline" if deadline_reached else "cancelled"
+            else:
+                reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else "worker_failed"
             # #157：启动阶段（拉起进程 + 导入 musicdl）的超时不是平台接口故障，单独记原因
             # 与计数；仍按超时向调用方抛出，熔断与自适应计分保持不变。
             if reason == "timeout" and phase == "start":
                 reason = "startup_timeout"
             if reason == "startup_timeout":
                 slot.stats["startup_timeouts"] += 1
-            else:
-                slot.stats["timeouts" if reason == "timeout" else "crashed"] += 1
+            elif reason == "timeout":
+                slot.stats["timeouts"] += 1
+            elif reason == "worker_failed":
+                slot.stats["crashed"] += 1
             if slot.worker is not None:
                 await self._recycle(slot, slot.worker, reason)
             raise
@@ -397,7 +404,7 @@ class SourceBulkhead:
             # 测试替身可能没有 last_stage 属性，按「没有上报」处理
             stage = getattr(current, "last_stage", "") or ""
             if reason == "cancelled":
-                # 调用方放弃（整体截止、请求取消）不是平台结论：保留上一次结果，只记取消位置
+                # 调用方放弃不是平台结论：保留上一次结果，只记取消位置
                 slot.stats.update(last_cancel_phase=phase, last_cancel_stage=stage)
             else:
                 slot.stats.update(

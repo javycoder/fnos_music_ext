@@ -254,11 +254,13 @@ def test_source_stalled_beyond_deadline_is_skipped_not_failed(clean_state, monke
         ),
     )
     monkeypatch.setitem(app_module.CONF, "search_timeout", 1.0)
+    monkeypatch.setattr(app_module.ADAPTIVE, "timeout_for", lambda source: 6.0)
 
     with TestClient(app_module.app) as client:
         t0 = time.monotonic()
         resp = client.get("/search", params={"keyword": "grace", "limit": 5})
         elapsed = time.monotonic() - t0
+        search_health = client.get("/healthz").json()["search"]
 
     assert resp.status_code == 200
     data = resp.json()
@@ -266,6 +268,10 @@ def test_source_stalled_beyond_deadline_is_skipped_not_failed(clean_state, monke
     assert sum(1 for i in ids if i.startswith("kuwo:")) == 2
     assert "MiguMusicClient" in data["errors"]
     assert "skipped (deadline)" in data["errors"]["MiguMusicClient"]
+    assert search_health["state"] == "degraded"
+    assert search_health["sources"]["migu"]["state"] == "overall_deadline"
+    assert search_health["sources"]["kuwo"]["state"] == "ok"
+    assert app_module.SOURCE_WORKERS.stats()["sources"]["MiguMusicClient"]["crashed"] == 0
     # 整体截止本身不算该源故障
     assert app_module.SOURCE_BREAKER._failures.get("MiguMusicClient", 0) == 0
     assert "MiguMusicClient" not in app_module.ADAPTIVE.stats()

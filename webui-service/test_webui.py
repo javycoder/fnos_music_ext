@@ -1542,6 +1542,7 @@ def test_status_lxmusic_unreachable_exposes_health_detail(env_file, svctl, monke
     ({"kuwo": {"state": "empty", "detail": "filtered"}}, "warn", "酷我：候选歌曲均被筛选规则排除"),
     ({"kuwo": {"state": "empty", "detail": "probe_failed"}}, "warn", "酷我：候选歌曲均未通过播放检查"),
     ({"kuwo": {"state": "timeout"}}, "warn", "酷我 搜索超时"),
+    ({"kuwo": {"state": "overall_deadline"}}, "warn", "酷我 在本次搜索总时限内未完成"),
     ({"migu": {"state": "startup_timeout"}}, "warn", "咪咕 启动超时"),
     ({"kuwo": {"state": "error"}}, "warn", "酷我 搜索失败"),
     ({"kuwo": {"state": "breaker_open"}}, "warn", "酷我 熔断中"),

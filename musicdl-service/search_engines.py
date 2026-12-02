@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from hardening import SourceBusy, WorkerTaskError
+from hardening import AGGREGATE_SEARCH_DEADLINE, SourceBusy, WorkerTaskError
 
 
 OFFICIAL_WORKER_KEY = "official"
@@ -166,12 +166,14 @@ class LegacySearchEngine:
         pending = {asyncio.create_task(limited(s), name=s): s for s in active_src_list}
         overall = max(float(deps.CONF["search_timeout"]), 4.0)
         deadline = time.monotonic() + overall
+        deadline_reached = False
         try:
             # issue #116：只按整体截止收口，不再「凑够 N 条就砍掉其余源」或「有结果
             # 后再等固定几秒」——那正是勾选多站点却只剩约 10 首的原因。
             while pending:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    deadline_reached = True
                     break
                 done, _ = await asyncio.wait(
                     pending.keys(), timeout=remaining, return_when=asyncio.FIRST_COMPLETED
@@ -185,7 +187,7 @@ class LegacySearchEngine:
                         results.append((task.get_name(), [], f"{type(e).__name__}: {e}"))
         finally:
             for task in pending:
-                task.cancel()
+                task.cancel(AGGREGATE_SEARCH_DEADLINE if deadline_reached else None)
             if pending:
                 cleanup = asyncio.gather(*pending, return_exceptions=True)
                 interrupted = False
