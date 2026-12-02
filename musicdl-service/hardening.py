@@ -204,6 +204,7 @@ class _SubprocessWorker:
         超时抛 asyncio.TimeoutError；进程死亡/流损坏抛 WorkerDead；
         任务级失败（worker 仍健康，可复用）抛 WorkerTaskError。
         """
+        self.last_stage = ""
         if deadline - time.monotonic() <= 0:
             raise asyncio.TimeoutError("worker task budget already exhausted")
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")

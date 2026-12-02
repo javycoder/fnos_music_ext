@@ -323,6 +323,9 @@ def test_stage_and_count_diag_flow_through_parent(process_factory, caplog):
             assert stats["last_count"] == 0
             assert stats["startup_timeouts"] == 0
             assert pool.stats()["totals"]["startup_timeouts"] == 0
+            await pool.run("source", {"mode": "ok"}, timeout=STARTUP_TIMEOUT)
+            assert len(procs) == 1
+            assert pool.stats()["sources"]["source"]["last_stage"] == ""
             # 非法阶段名与非法诊断结构都按协议损坏处理，并给出可区分的原因
             with pytest.raises(WorkerDead, match="invalid worker stage"):
                 await pool.run("source", {"mode": "bad_stage"}, timeout=STARTUP_TIMEOUT)

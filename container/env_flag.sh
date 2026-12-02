@@ -5,6 +5,10 @@
 
 ENV_FILE="${FNMUSIC_ENV_FILE:-/repo/.env}"
 
+lxserver_admin_password() {
+    printf '%s' "${LXSERVER_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-123456}}"
+}
+
 env_flag() {
     _key="$1"
     _default="${2:-false}"

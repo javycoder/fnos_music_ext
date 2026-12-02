@@ -17,7 +17,9 @@ export_source_env
 # config.js 不可靠：上游保存设置时会按自己的键回写整份文件。
 # 管理密码以 .env 的 LXSERVER_ADMIN_PASSWORD 为准（默认 123456），与
 # healthcheck、lxmusic 服务三处共用；在管理页改的密码重启后会被这里覆盖。
-export ADMIN_PASSWORD="${LXSERVER_ADMIN_PASSWORD:-${ADMIN_PASSWORD:-123456}}"
+LXSERVER_ADMIN_PASSWORD="$(lxserver_admin_password)"
+ADMIN_PASSWORD="${LXSERVER_ADMIN_PASSWORD}"
+export LXSERVER_ADMIN_PASSWORD ADMIN_PASSWORD
 
 # 确保 lxserver 数据目录与初始配置就绪
 init_lxserver_config() {

@@ -515,10 +515,13 @@ def _cover_task(app_state, guid: str, entry: dict) -> asyncio.Task:
 
     async def run() -> str:
         try:
-            return await _fetch_chart_cover(app_state, guid, entry)
+            cover = await _fetch_chart_cover(app_state, guid, entry)
         except Exception as exc:
             logger.info("public chart cover failed (%s): %s", guid, exc)
-            return ""
+            cover = ""
+        if not cover:
+            _cover_fail_until[guid] = time.monotonic() + _FAIL_COOLDOWN_S
+        return cover
 
     task = asyncio.get_running_loop().create_task(run())
     _cover_tasks[guid] = task
@@ -546,12 +549,9 @@ async def resolve_chart_cover(app_state, guid: str, entry: "dict | None", *,
     if wait_s <= 0:
         return ""
     try:
-        cover = await asyncio.wait_for(asyncio.shield(task), wait_s)
+        return await asyncio.wait_for(asyncio.shield(task), wait_s)
     except TimeoutError:
         return ""
-    if not cover:
-        _cover_fail_until[guid] = time.monotonic() + _FAIL_COOLDOWN_S
-    return cover
 
 
 def _netease_item(row: dict) -> dict:

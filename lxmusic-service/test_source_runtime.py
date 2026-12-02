@@ -476,6 +476,25 @@ def test_replace_probe_failure_keeps_old_script_record_and_runtime(tmp_path, mon
     assert manager._runtimes == {"one.js": old} and old.stopped is False
 
 
+def test_replace_rejects_unreadable_original_before_starting_probe(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    script_path = manager.source_dir / "one.js"
+    original = b"\xff"
+    script_path.write_bytes(original)
+    records = _stored_records(manager)
+    calls = _stub_probe(monkeypatch, manager)
+
+    async def run():
+        with pytest.raises(sr.SourceInitializationFailed, match="source_file_unreadable"):
+            await manager.upload_source(
+                "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    asyncio.run(run())
+    assert calls == []
+    assert script_path.read_bytes() == original
+    assert _stored_records(manager) == records
+
+
 def test_replace_heals_record_whose_script_file_is_missing(tmp_path, monkeypatch):
     manager = _stored_manager(tmp_path, enabled=True)
     (manager.source_dir / "one.js").unlink()

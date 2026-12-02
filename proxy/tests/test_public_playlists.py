@@ -518,6 +518,20 @@ def test_chart_cover_resolve_failure_cools_down():
     assert calls["cover"] == 1
 
 
+def test_chart_cover_background_failure_cools_down():
+    calls = _lx_wire(lambda request: httpx.Response(502))
+    entry = LX_SELECTION[0]
+    guid = pubpl.playlist_guid(entry)
+
+    async def run():
+        assert await pubpl.resolve_chart_cover(app.state, guid, entry, wait_s=0) == ""
+        await pubpl._cover_tasks[guid]
+        assert await pubpl.resolve_chart_cover(app.state, guid, entry) == ""
+
+    asyncio.run(run())
+    assert calls["cover"] == 1
+
+
 def test_resolved_chart_cover_survives_summary_refresh():
     """解析到的榜单封面不被上游空封面冲掉，并写回已存在的摘要快照供重启后使用。"""
     entry = LX_SELECTION[0]

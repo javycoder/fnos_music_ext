@@ -827,14 +827,13 @@ class SourceRuntimeManager:
         )
 
     def _read_script_if_present(self, source_id: str) -> str | None:
-        """Current on-disk script; ``None`` when missing or unreadable. Unsafe paths still raise."""
-        path = self._source_path(source_id)
-        if not path.is_file():
-            return None
+        """Read the current script for rollback. Only a missing file has no prior content."""
         try:
             return self._read_script(source_id)
-        except SourceInitializationFailed:
-            return None
+        except SourceInitializationFailed as exc:
+            if exc.code == "source_file_missing":
+                return None
+            raise
 
     def _restore_script(self, source_id: str, old_script: str | None) -> None:
         try:
