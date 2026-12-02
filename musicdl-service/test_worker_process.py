@@ -163,13 +163,15 @@ def test_clean_reuse_partial_recycles_and_stderr_cannot_block(process_factory):
 
 
 @pytest.mark.parametrize("starting", [False, True])
-def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting):
+@pytest.mark.parametrize("overall_expired", [False, True])
+def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting, overall_expired):
     spawn, procs = process_factory
     if starting:
         monkeypatch.setenv("TEST_START_BLOCK", "1")
     async def main():
         entered = asyncio.Event()
         reaping = asyncio.Event()
+        deadline = asyncio.Event()
 
         async def observed_spawn(source, **kwargs):
             worker = await spawn(source, **kwargs)
@@ -192,11 +194,14 @@ def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting):
         pool = SourceBulkhead(["source"], spawn=observed_spawn, term_grace_s=.05)
         task = asyncio.create_task(pool.run("source", {"mode": "ignore"},
                                            timeout=STARTUP_TIMEOUT,
-                                           on_entry=lambda entry: entered.set()))
+                                           on_entry=lambda entry: entered.set(),
+                                           aggregate_deadline=deadline.is_set))
         try:
             # Either blocked in startup, or the child has installed SIG_IGN and
             # acknowledged execution. Do not guess that .05s was enough to exec.
             await asyncio.wait_for(entered.wait(), STARTUP_TIMEOUT)
+            if overall_expired:
+                deadline.set()
             task.cancel()
             await asyncio.wait_for(reaping.wait(), STARTUP_TIMEOUT)
             task.cancel()  # cleanup must survive repeated cancellation
@@ -204,6 +209,9 @@ def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting):
                 await task
             assert procs[0].returncode is not None
             assert not pool._slots["source"].busy
+            stats = pool.stats()["sources"]["source"]
+            assert stats["crashed"] == 0
+            assert stats["last_error"] == ("overall_deadline" if overall_expired else "")
         finally:
             await pool.aclose()
     asyncio.run(main())

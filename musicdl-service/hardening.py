@@ -47,7 +47,6 @@ _DIAG_SOURCE_COUNT_KEYS = ("sdk_items", "confirmed")
 _DIAG_MAX_SOURCE_NAME = 64
 # worker 允许上报的阶段名；其它取值按协议损坏处理
 WORKER_STAGES = frozenset({"search", "probe"})
-AGGREGATE_SEARCH_DEADLINE = object()
 # 坑位最近一次结局 → 对外的错误类别；complete 与 pending_probes 不是错误
 _LAST_ERROR_BY_REASON = {"timeout": "timeout", "startup_timeout": "startup_timeout",
                          "overall_deadline": "overall_deadline",
@@ -317,7 +316,8 @@ class SourceBulkhead:
         self._closed = False
         self._tasks = set()
 
-    async def run(self, source, payload: dict, *, timeout: float, on_entry=None) -> dict:
+    async def run(self, source, payload: dict, *, timeout: float, on_entry=None,
+                  aggregate_deadline: Callable[[], bool] | None = None) -> dict:
         slot = self._slots.get(source)
         if slot is None:
             raise ValueError(f"unknown source {source!r}")
@@ -383,7 +383,7 @@ class SourceBulkhead:
                 slot.stats["task_failed"] += 1
                 raise WorkerTaskError(str(exc)) from exc
             if isinstance(exc, asyncio.CancelledError):
-                deadline_reached = bool(exc.args and exc.args[0] is AGGREGATE_SEARCH_DEADLINE)
+                deadline_reached = aggregate_deadline is not None and aggregate_deadline()
                 reason = "overall_deadline" if deadline_reached else "cancelled"
             else:
                 reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else "worker_failed"
