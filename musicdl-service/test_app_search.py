@@ -103,6 +103,8 @@ class _MockWorker:
         loop = asyncio.get_running_loop()
         entries = []
         active = True
+        # 与真实 worker 一致：记录最后进入的阶段，供父进程在任务结束后读取
+        self.last_stage = ""
         def emit(entry):
             if active:
                 if not loop.is_closed():
@@ -118,7 +120,8 @@ class _MockWorker:
                         future.set_result(value)
             def execute():
                 try:
-                    value = search_core.run_search_task(payload, emit)
+                    value = search_core.run_search_task(
+                        payload, emit, on_stage=lambda stage: setattr(self, "last_stage", stage))
                 except BaseException as error:
                     if active and not loop.is_closed():
                         loop.call_soon_threadsafe(finish, None, error)
@@ -251,11 +254,13 @@ def test_source_stalled_beyond_deadline_is_skipped_not_failed(clean_state, monke
         ),
     )
     monkeypatch.setitem(app_module.CONF, "search_timeout", 1.0)
+    monkeypatch.setattr(app_module.ADAPTIVE, "timeout_for", lambda source: 6.0)
 
     with TestClient(app_module.app) as client:
         t0 = time.monotonic()
         resp = client.get("/search", params={"keyword": "grace", "limit": 5})
         elapsed = time.monotonic() - t0
+        search_health = client.get("/healthz").json()["search"]
 
     assert resp.status_code == 200
     data = resp.json()
@@ -263,6 +268,10 @@ def test_source_stalled_beyond_deadline_is_skipped_not_failed(clean_state, monke
     assert sum(1 for i in ids if i.startswith("kuwo:")) == 2
     assert "MiguMusicClient" in data["errors"]
     assert "skipped (deadline)" in data["errors"]["MiguMusicClient"]
+    assert search_health["state"] == "degraded"
+    assert search_health["sources"]["migu"]["state"] == "overall_deadline"
+    assert search_health["sources"]["kuwo"]["state"] == "ok"
+    assert app_module.SOURCE_WORKERS.stats()["sources"]["MiguMusicClient"]["crashed"] == 0
     # 整体截止本身不算该源故障
     assert app_module.SOURCE_BREAKER._failures.get("MiguMusicClient", 0) == 0
     assert "MiguMusicClient" not in app_module.ADAPTIVE.stats()
@@ -326,6 +335,131 @@ def test_healthz_reports_breaker_and_adaptive_state(clean_state):
     assert data["ok"] is True
     assert "breaker_open" in data
     assert "adaptive_timeouts" in data
+
+
+class _StatsPool:
+    """只提供 stats() 的坑位池替身：/healthz 的搜索摘要只读这一处。"""
+
+    def __init__(self, sources):
+        self._sources = sources
+
+    def stats(self):
+        return {"sources": self._sources, "totals": {}}
+
+
+def _healthz_payload(monkeypatch, pool=None):
+    """不经过 lifespan 直接请求 /healthz；pool 为 None 时沿用当前坑位池。"""
+    if pool is not None:
+        monkeypatch.setattr(app_module, "SOURCE_WORKERS", pool)
+    return TestClient(app_module.app).get("/healthz").json()
+
+
+def test_healthz_search_health_reports_last_outcome_per_source(clean_state, monkeypatch):
+    """#157：/healthz 要能看出每个平台最近一次搜索的结局，ok 仍恒为 True。"""
+    monkeypatch.setitem(app_module.CONF, "sources", ["KuwoMusicClient", "MiguMusicClient"])
+    pool = _StatsPool({"KuwoMusicClient": {
+        "admitted": 1, "ok": 1, "startup_timeouts": 0, "timeouts": 0, "last_error": "",
+        "last_count": 3, "last_finished_at": time.time(), "last_duration_ms": 1200,
+        "last_stage": "probe", "last_reason": "complete",
+        "last_diag": {"sdk_items": 10, "candidates": 6, "confirmed": 3,
+                      "search_ms": 800, "probe_ms": 400}}})
+    data = _healthz_payload(monkeypatch, pool)
+    assert data["ok"] is True
+    search = data["search"]
+    assert search["engine"] == "legacy"
+    assert search["state"] == "ok"
+    assert search["sources"]["kuwo"]["state"] == "ok"
+    assert search["sources"]["kuwo"]["last_count"] == 3
+    assert search["sources"]["kuwo"]["last_stage"] == "probe"
+    assert search["sources"]["kuwo"]["adaptive_timeout_s"] == 4.0
+    assert search["sources"]["migu"]["state"] == "idle"
+
+
+@pytest.mark.parametrize("outcome, state, detail, overall", [
+    ({"last_error": "timeout"}, "timeout", "", "degraded"),
+    ({"last_error": "startup_timeout"}, "startup_timeout", "", "degraded"),
+    ({"last_error": "worker_failed"}, "error", "", "degraded"),
+    ({"last_error": "task_failed"}, "error", "", "degraded"),
+    ({"last_error": "", "last_count": 0, "last_diag": {"sdk_items": 0}},
+     "empty", "library_empty", "empty"),
+    ({"last_error": "", "last_count": 0, "last_diag": {"sdk_items": 4, "candidates": 0}},
+     "empty", "filtered", "empty"),
+    ({"last_error": "", "last_count": 0,
+      "last_diag": {"sdk_items": 4, "candidates": 4, "confirmed": 0}},
+     "empty", "probe_failed", "empty"),
+])
+def test_healthz_search_health_maps_every_outcome(clean_state, monkeypatch, outcome, state, detail, overall):
+    """坑位的最近一次结论映射为受控状态；空结果要能说出卡在哪一步。"""
+    monkeypatch.setitem(app_module.CONF, "sources", ["KuwoMusicClient"])
+    slot = {"admitted": 1, "last_finished_at": time.time(), "last_count": None, "last_diag": {}}
+    slot.update(outcome)
+    search = _healthz_payload(monkeypatch, _StatsPool({"KuwoMusicClient": slot}))["search"]
+    got = search["sources"]["kuwo"]
+    assert got["state"] == state
+    assert got.get("detail", "") == detail
+    assert search["state"] == overall
+
+
+def test_healthz_search_health_reports_open_breaker(clean_state, monkeypatch):
+    """熔断打开优先于最近一次结论：此时搜索直接跳过这个平台。"""
+    monkeypatch.setitem(app_module.CONF, "sources", ["KuwoMusicClient"])
+    for _ in range(app_module.CONF["breaker_threshold"]):
+        app_module.SOURCE_BREAKER.record_failure("KuwoMusicClient")
+    slot = {"admitted": 1, "last_finished_at": time.time(), "last_error": "", "last_count": 5}
+    search = _healthz_payload(monkeypatch, _StatsPool({"KuwoMusicClient": slot}))["search"]
+    assert search["sources"]["kuwo"]["state"] == "breaker_open"
+    assert search["state"] == "degraded"
+
+
+def test_healthz_search_health_official_engine_reads_per_source_counts(clean_state, monkeypatch):
+    """官方聚合只有一个坑位：按平台计数取自最近一次的阶段诊断。"""
+    _select_official(monkeypatch)
+    monkeypatch.setitem(app_module.CONF, "sources", ["KuwoMusicClient", "MiguMusicClient"])
+    pool = _StatsPool({"official": {
+        "admitted": 1, "last_finished_at": time.time(), "last_error": "", "last_duration_ms": 900,
+        "last_diag": {"search_ms": 900, "probe_ms": 0, "sources": {
+            "KuwoMusicClient": {"sdk_items": 2, "confirmed": 2}}}}})
+    monkeypatch.setattr(app_module, "OFFICIAL_WORKERS", pool)
+    search = _healthz_payload(monkeypatch)["search"]
+    assert search["engine"] == "official"
+    assert search["state"] == "ok"
+    assert search["sources"]["kuwo"]["state"] == "ok"
+    assert search["sources"]["kuwo"]["last_count"] == 2
+    assert search["sources"]["kuwo"]["adaptive_timeout_s"] is None
+    assert search["sources"]["migu"]["state"] == "empty"
+    assert search["sources"]["migu"]["detail"] == "library_empty"
+
+
+def test_healthz_search_health_failure_never_breaks_liveness(clean_state, monkeypatch):
+    """摘要出错只按未知处理，/healthz 仍然 200 且 ok 为 True。
+
+    /healthz 的 workers 键也会读同一个坑位池，所以不能替换池本身，而是让
+    摘要构建函数抛错，单独验证 _search_health 的兜底分支。
+    """
+    def _boom(official):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(app_module, "_build_search_health", _boom)
+    data = TestClient(app_module.app).get("/healthz").json()
+    assert data["ok"] is True
+    assert data["search"]["state"] == "unknown"
+    assert data["search"]["sources"] == {}
+    assert data["search"]["engine"] in ("legacy", "official")
+
+
+def test_search_updates_search_health_from_real_task(clean_state, monkeypatch):
+    """跑一次真实的聚合任务（线程替身 worker）后，摘要能读到条数与阶段。"""
+    # plan 必须同时给 count 与 start：假工厂按 start + i 生成曲目序号
+    monkeypatch.setattr(search_core, "search_one_source",
+                        _fake_search_factory({}, {"MiguMusicClient": {"count": 2, "start": 1}}))
+    with TestClient(app_module.app) as client:
+        assert client.get("/search", params={"keyword": "k", "sources": "migu",
+                                             "limit": 5}).status_code == 200
+        search = client.get("/healthz").json()["search"]
+    assert search["sources"]["migu"]["state"] == "ok"
+    assert search["sources"]["migu"]["last_count"] == 2
+    assert search["sources"]["migu"]["last_stage"] == "probe"
+    assert search["sources"]["migu"]["last_age_s"] is not None
 
 
 def test_search_filters_unplayable_and_trial_and_404(clean_state, monkeypatch):
@@ -485,6 +619,9 @@ def test_musicdl_receives_supported_network_limits(clean_state, monkeypatch):
             captured.update(kwargs)
         def search(self, keyword):
             return {"KuwoMusicClient": []}
+    # #157：酷我的第三方兜底解析调用自带 timeout，真实环境不会注入；这里把判定结果
+    # 钉成「不冲突」，只为验证不冲突的平台仍收到完整的网络限制参数。
+    monkeypatch.setattr(search_core, "_TIMEOUT_CONFLICT_CACHE", {"KuwoMusicClient": False})
     monkeypatch.setattr(app_module.musicdl, "MusicClient", FakeClient)
     search_core.search_one_source("KuwoMusicClient", "offline", 10)
     assert captured["requests_overrides"] == {

@@ -85,6 +85,8 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 
 环境变量 `FNMUSIC_IMAGE_BUNDLE` 可控制镜像来源：`auto`（默认，有归档走离线、无归档回落现场构建）、`0`（强制现场构建）、`1`（强制离线，归档缺失或校验不符时明确失败，不静默降级）。
 
+预构建包内的应用镜像归档是 xz 压缩的（`fnmusic-sources-image.tar.xz`），安装时需要系统有 `xz` 命令或 Python 的 `lzma` 模块（fnOS 两者都自带）。两者都没有时安装会明确提示：可安装 `xz-utils`，或设置 `FNMUSIC_IMAGE_BUNDLE=0` 改为现场构建。
+
 > 曾用 git clone 脚本方式部署的用户：请先在原部署目录执行 `sudo ./restore.sh` 释放部署登记，再安装 fpk，否则安装会因部署冲突而中止（保护既有部署不被静默接管）。
 
 ### 方式 B：交互向导安装（脚本方式）
@@ -149,7 +151,7 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 
 - **Python 3.11+**（需包含 `venv`、`ensurepip`、`ssl`、`sqlite3`）：
   解释器探测按「显式配置 `FNMUSIC_PYTHON_BIN` → fnOS 应用中心 `python312`（`/var/apps/python312`）→ 系统 Python」优先级自动选择。已有正常且版本合格的虚拟环境继续复用。
-- **Node.js ≥ 20**（lxserver engines 契约要求）：
+- **Node.js ≥ 22.13.0**（lxserver engines 契约要求）：
   Node 运行时按「显式配置 `FNMUSIC_NODE_BIN` → fnOS 应用中心 `nodejs_v22`（`/var/apps/nodejs_v22`）→ 系统 Node」优先级选择；自动探测仍缺失时尝试 `sudo apt-get` 自动补装，仍不满足时给出应用中心安装指引。
 - **ffmpeg / ffprobe**：
   优先探测显式配置、系统 PATH 与 fnOS 核心媒体组件（`/usr/trim/lib/mediasrv/ffmpeg` 等）。缺失时尝试 `sudo apt-get` 自动补装；若环境仍缺少 ffmpeg，将安全降级运行：原文件播放与取流不受影响，标准音质转码与音频解码校验受限，musicdl 仍执行取流探针但不因缺少 ffmpeg 误判坏流或强转 MP3。

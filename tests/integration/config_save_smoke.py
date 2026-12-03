@@ -44,7 +44,7 @@ def real_services(work: Path):
     data.mkdir(parents=True, exist_ok=True)
     (data / "config.js").write_text(
         'module.exports = { bindIP: "127.0.0.1", port: 8005, '
-        '"frontend.password": "isolated-save-test", "player.enableAuth": false, '
+        '"admin.password": "isolated-save-test", "player.enableAuth": false, '
         '"system.allowUnsafeVM": false, "subsonic.enable": false, "webdav.enable": false };'
     )
     os.environ["LXSERVER_ADMIN_PASSWORD"] = "isolated-save-test"

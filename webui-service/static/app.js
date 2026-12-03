@@ -61,6 +61,11 @@ let publicSelection = [];
 let publicUsers = [];
 let publicUsersReady = false;
 let publicUsersSeq = 0;
+let musicUsersLoading = false;
+let musicUsersError = "";
+const NETEASE_RECIPIENTS_KEY = "FNMUSIC_NETEASE_PLAYLIST_USER_GUIDS";
+let neteaseRecipients = new Set();
+let neteaseRecipientsEdited = false;
 let publicUserGuid = "";
 let publicSelectionMap = {};
 const publicUserChanges = new Set();
@@ -625,6 +630,10 @@ async function loadStatus(timeoutMs = 0) {
         const why = String(s.detail || "").trim();
         return `<span class="state-line"><span class="dot err"></span>${escapeHtml(PROC_LABEL[name])}：不可达${why ? "（" + escapeHtml(why) + "）" : ""}</span>`;
       }
+      // musicdl 进程在跑不代表搜得到歌：搜索健康为 warn 时改黄点并写明原因（#157）。
+      if (name === "musicdl" && s.search && s.search.level === "warn") {
+        return `<span class="state-line"><span class="dot warn"></span>${escapeHtml(PROC_LABEL[name])}：${escapeHtml(String(s.search.note || "搜索异常"))}</span>`;
+      }
       return `<span class="state-line"><span class="dot ok"></span>${escapeHtml(PROC_LABEL[name])}：正常</span>`;
     }).join("");
     lxRuntimeSnapshot = st.lx_source || null;
@@ -689,7 +698,7 @@ async function loadConfig(timeoutMs = 0) {
   $("#webui-build-mismatch").hidden = !mismatch;
   applyConfigToForm();
   clearDirty();
-  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
+  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER || configSchema[NETEASE_RECIPIENTS_KEY]) {
     try { await loadMusicUsers(); } catch (err) { console.warn("加载歌单用户列表异常", err); }
   }
   try { await loadUserStorage(); } catch (err) { console.warn("加载用户目录异常", err); }
@@ -811,6 +820,9 @@ function applyConfigToForm() {
   webLimitEl.value = v.FNMUSIC_WEB_SEARCH_RESULT_LIMIT || "50";
   $("#netease-my-playlists").checked = v.FNMUSIC_NETEASE_MY_PLAYLISTS === "true";
   $("#netease-playlist-resident").checked = v.FNMUSIC_NETEASE_PLAYLIST_RESIDENT === "true";
+  neteaseRecipients = new Set(readNeteaseRecipients() || []);
+  neteaseRecipientsEdited = false;
+  renderNeteaseRecipients(provider);
   $("#lx-url").value = "";
   lxVerifiedUrl = null;
   $("#lx-resolver-timeout").value = v.LX_RESOLVER_TIMEOUT || "8.0";
@@ -942,6 +954,10 @@ function collectConfig() {
     values.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION = JSON.stringify(
       publicSelectionPayload(publicSelection)
     );
+  }
+  if (configSchema[NETEASE_RECIPIENTS_KEY] && publicUsersReady && !musicUsersLoading && neteaseRecipientsEdited
+      && neteaseRecipientsChanged()) {
+    values[NETEASE_RECIPIENTS_KEY] = JSON.stringify([...neteaseRecipients].sort());
   }
   Object.assign(values, userStorageConfigPatch());
   const dlDir = values.FNMUSIC_TEE_SAVE_DIR;
@@ -1155,6 +1171,7 @@ function syncProviderPanels(provider) {
   $("#panel-musicbox").hidden = provider !== "musicbox";
   $("#panel-musicdl").hidden = provider !== "musicdl";
   $("#panel-lxmusic").hidden = provider !== "lxmusic";
+  renderNeteaseRecipients(provider);
 }
 $$("input[name=provider]").forEach((el) =>
   el.addEventListener("change", async () => {
@@ -1453,6 +1470,85 @@ function stashPublicUser(changed = false) {
   if (changed) publicUserChanges.add(publicUserGuid);
 }
 
+function readNeteaseRecipients() {
+  try {
+    const value = JSON.parse(configValues[NETEASE_RECIPIENTS_KEY]);
+    return Array.isArray(value) && value.every((guid) =>
+      typeof guid === "string" && guid && guid === guid.trim() && guid !== "shared") ? value : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function neteaseRecipientsChanged() {
+  const previous = readNeteaseRecipients();
+  if (previous === null) return true;
+  const saved = new Set(previous);
+  return saved.size !== neteaseRecipients.size || [...neteaseRecipients].some((guid) => !saved.has(guid));
+}
+
+function neteaseRoster() {
+  return publicUsers.filter((user) =>
+    typeof user.guid === "string" && user.guid && user.guid === user.guid.trim() && user.guid !== "shared");
+}
+
+function renderNeteaseRecipients(provider) {
+  const card = $("#netease-playlists-card");
+  if (!card) return;
+  const resident = $("#netease-playlist-resident").checked;
+  const useNetease = provider === undefined ? !$("#panel-musicbox").hidden : provider === "musicbox";
+  card.hidden = !useNetease && !resident;
+  const panel = $("#netease-users-panel");
+  panel.hidden = !configSchema[NETEASE_RECIPIENTS_KEY] || !$("#netease-my-playlists").checked;
+  if (panel.hidden || card.hidden) return;
+  const pending = !Object.hasOwn(configPresence, NETEASE_RECIPIENTS_KEY)
+    && !configValues[NETEASE_RECIPIENTS_KEY];
+  const editable = publicUsersReady && !musicUsersLoading && !pending;
+  const users = publicUsersReady ? neteaseRoster() : [];
+  $("#netease-users-retry").disabled = musicUsersLoading;
+  $("#netease-users-select-all").disabled = !editable || !users.length;
+  $("#netease-users-clear").disabled = !editable || (!neteaseRecipients.size && readNeteaseRecipients() !== null);
+  $("#netease-users-note").textContent = musicUsersLoading ? "正在读取飞牛音乐用户…"
+    : musicUsersError || (pending ? "正在初始化接收名单，请稍后刷新管理台。"
+      : users.length ? "只向勾选的用户同步。以后新增的用户默认不勾选。"
+        : "没有有效的飞牛音乐用户。请先登录飞牛音乐，再刷新用户。");
+  $("#netease-users-list").replaceChildren(...users.map((user) => {
+    const row = document.createElement("label");
+    row.className = "public-item";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = neteaseRecipients.has(user.guid);
+    checkbox.disabled = !editable;
+    const name = document.createElement("span");
+    name.textContent = (user.name || user.guid) + (user.role === "admin" ? "（管理员）" : "");
+    checkbox.addEventListener("change", () => {
+      if (checkbox.disabled || musicUsersLoading || !publicUsersReady) return;
+      if (checkbox.checked) neteaseRecipients.add(user.guid);
+      else neteaseRecipients.delete(user.guid);
+      neteaseRecipientsEdited = true;
+      $("#netease-users-clear").disabled = !neteaseRecipients.size;
+      markDirty("网易账号歌单接收用户需保存后生效");
+    });
+    row.appendChild(checkbox);
+    row.appendChild(name);
+    return row;
+  }));
+}
+
+function setAllNeteaseRecipients(selectAll) {
+  if ($("#netease-users-panel").hidden || $("#netease-playlists-card").hidden) return;
+  const button = $(selectAll ? "#netease-users-select-all" : "#netease-users-clear");
+  if (button.disabled) return;
+  neteaseRecipients = new Set(selectAll ? neteaseRoster().map((user) => user.guid) : []);
+  neteaseRecipientsEdited = true;
+  renderNeteaseRecipients();
+  markDirty("网易账号歌单接收用户需保存后生效");
+}
+
+$("#netease-users-select-all").addEventListener("click", () => setAllNeteaseRecipients(true));
+$("#netease-users-clear").addEventListener("click", () => setAllNeteaseRecipients(false));
+$("#netease-users-retry").addEventListener("click", () => loadMusicUsers());
+
 function renderMusicUsers() {
   const panel = $("#public-users-panel");
   if (!panel) return;
@@ -1480,6 +1576,9 @@ function renderMusicUsers() {
 
 async function loadMusicUsers() {
   const seq = ++publicUsersSeq;
+  musicUsersLoading = true;
+  musicUsersError = "";
+  renderNeteaseRecipients();
   $("#public-users-retry").disabled = true;
   $("#public-users-note").textContent = "正在读取飞牛音乐用户…";
   try {
@@ -1508,13 +1607,16 @@ async function loadMusicUsers() {
       || String(exc && exc.message || "").includes("安全架构")
       || String(exc && exc.message || "").includes("管理员");
     if (isDirectRestricted) {
-      $("#public-users-note").textContent = "安全架构限制：直连模式不支持读取飞牛音乐用户，请在飞牛桌面内打开管理台。";
+      musicUsersError = "安全架构限制：直连模式不支持读取飞牛音乐用户，请在飞牛桌面内打开管理台。";
     } else {
-      $("#public-users-note").textContent = "读取用户失败：" + exc.message + "。请点击刷新用户重试。";
+      musicUsersError = "读取用户失败：" + exc.message + "。请点击刷新用户重试。";
     }
+    $("#public-users-note").textContent = musicUsersError;
   } finally {
     if (seq === publicUsersSeq) {
+      musicUsersLoading = false;
       $("#public-users-retry").disabled = false;
+      renderNeteaseRecipients();
       renderMusicUsers();
       renderPublicSelected();
       if (publicSelectionEditable()) void ensurePublicSelectionDetails();
@@ -2960,7 +3062,9 @@ $("#netease-playlist-resident").addEventListener("change", () => {
   if ($("#netease-playlist-resident").checked && !$("#netease-my-playlists").checked && !publicNeedsMusicbox) {
     $("#netease-my-playlists").checked = true;
   }
+  renderNeteaseRecipients();
 });
+$("#netease-my-playlists").addEventListener("change", () => renderNeteaseRecipients());
 
 /* -------------------------------------------------------------- lx 源测试 */
 function escapeHtml(str) {
@@ -3498,8 +3602,31 @@ async function lxAfterUpload(r) {
   if (scriptName && $("#lx-name") && !$("#lx-name").value.trim()) {
     $("#lx-name").value = scriptName;
   }
-  $("#lx-upload-note").textContent = scriptName ? `已上传：${scriptName}` : "已上传";
   syncLxAddButton();
+  if (d.replaced) {
+    // 同名源已在后端就地更新为新版本（URL 不变）；按后台运行状态与列表状态提示下一步，不改配置不标脏
+    const item = lxSourceList.find((entry) => entry.url === (d.url || ""));
+    const from = d.previous_version ? `v${d.previous_version}` : "旧版本";
+    const to = d.meta && d.meta.version ? `v${d.meta.version}` : "新版本";
+    // running：替换前该源在后台是启用的，新版本已是当前运行进程；否则要保存后才启用
+    let next;
+    if (!item) {
+      next = d.running
+        ? "，新版本已在后台生效；它不在当前列表里，点「添加」重新加入，否则保存后会被停用"
+        : "，请点「添加」加入列表后保存启用";
+    } else if (d.running) {
+      next = item.active ? "，新版本已生效"
+        : "，新版本已在后台生效；它在列表里是未激活状态，要继续使用请点「激活」再保存";
+    } else {
+      next = item.active ? "，点「保存」后启用新版本（没有保存按钮时，先把「激活」关掉再打开）"
+        : "，该源当前未启用，点「激活」并保存后生效";
+    }
+    $("#lx-upload-note").textContent = `已替换同名源：${scriptName}（${from} → ${to}）${next}`;
+    toast(`已用新版本替换「${scriptName}」（${from} → ${to}）`, "ok");
+    void loadStatus(); // 立即刷新运行快照，概览卡片同步显示新版本号
+    return;
+  }
+  $("#lx-upload-note").textContent = scriptName ? `已上传：${scriptName}` : "已上传";
   toast("脚本已上传，请点「测试」验证，确认可用后点「添加」加入列表", "ok");
 }
 
@@ -4492,6 +4619,34 @@ function scanStatusLine(user) {
   return `扫描失败：${text}${time}`;
 }
 
+// 升级后启动时自动改名的结果（#154）。本次启动没有改名、冲突或推迟时返回空串。
+// 路径来自服务端记录，按文本转义后再拼进页面。
+function renderUserDirMigration(migration) {
+  if (!migration || typeof migration !== "object") return "";
+  const migrated = Array.isArray(migration.migrated) ? migration.migrated : [];
+  const conflicts = Array.isArray(migration.conflicts) ? migration.conflicts : [];
+  const deferred = Array.isArray(migration.deferred) ? migration.deferred : [];
+  if (!migrated.length && !conflicts.length && !deferred.length) return "";
+  let html = "";
+  if (migrated.length) {
+    // 目录改名后飞牛音乐登记的旧路径会失效，必须重扫曲库；启动时只有管理员扫描能自动触发
+    const scan = migration.scan_requested
+      ? "已自动请求飞牛音乐重新扫描曲库。"
+      : "请手动在飞牛音乐中重新扫描曲库。";
+    html += `<p class="hint">升级后已把 ${migrated.length} 个用户目录改为「用户名.标识」命名，已保存的歌曲引用同步更新。${scan}</p>`;
+  }
+  if (deferred.length) {
+    // 飞牛音乐没运行或曲库未能确认时本次不改名，下次启动自动继续；目录照常可用
+    html += `<p class="hint">有 ${deferred.length} 个用户目录本次未改名：飞牛音乐未运行，或暂时无法确认曲库。飞牛音乐运行后重启本扩展，会自动继续；期间歌曲照常使用。</p>` +
+      `<p class="hint">${deferred.map((path) => escapeHtml(String(path))).join("<br>")}</p>`;
+  }
+  if (conflicts.length) {
+    html += `<p class="hint warning">有 ${conflicts.length} 个用户目录未能自动改名，文件原样保留。飞牛音乐运行时重启本扩展会再试一次；仍未改名的请人工处理：<br>` +
+      conflicts.map((path) => escapeHtml(String(path))).join("<br>") + "</p>";
+  }
+  return html;
+}
+
 function renderUserStorage() {
   const list = $("#user-storage-list");
   const staleBox = $("#user-storage-stale");
@@ -4517,9 +4672,11 @@ function renderUserStorage() {
       organizeUser.value = previous;
     }
   }
+  // 改名结果与开关状态无关：关闭按用户保存时，管理员同样需要看到重扫提示和未改名的目录
+  const migrationHtml = renderUserDirMigration(userStorageStatus.dir_migration);
   if (!enabled) {
     list.textContent = "";
-    staleBox.textContent = "";
+    staleBox.innerHTML = migrationHtml;
     return;
   }
   list.innerHTML = users.map((user) => {
@@ -4552,10 +4709,10 @@ function renderUserStorage() {
     </div>`;
   }).join("") || "没有读取到飞牛音乐用户。";
   const stale = Array.isArray(userStorageStatus.stale_user_guids) ? userStorageStatus.stale_user_guids : [];
-  staleBox.innerHTML = stale.length
+  staleBox.innerHTML = migrationHtml + (stale.length
     ? "以下配置对应的用户已不在飞牛音乐中。勾选后保存才会删除配置，不会删除已保存的歌曲。" +
       stale.map((guid) => `<label class="user-storage-stale-row"><input type="checkbox" data-stale-delete="${escapeHtml(guid)}">删除失效用户 ${escapeHtml(guid)} 的目录和扫描配置</label>`).join("")
-    : "";
+    : "");
 }
 
 async function loadUserStorage({ abortIfDirty = false } = {}) {

@@ -306,6 +306,116 @@ def _note_empty_source_result(source: str, breaker, adaptive) -> None:
     logger.info("source %s returned no usable results (not counted as failure)", source)
 
 
+# 搜索健康：坑位最近一次结局 → 受控状态。cancelled 不是平台结论，不在其中。
+_SEARCH_ERROR_STATES = {"timeout": "timeout", "startup_timeout": "startup_timeout",
+                        "overall_deadline": "overall_deadline",
+                        "worker_failed": "error", "task_failed": "error"}
+
+
+def _empty_detail(diag: dict) -> str:
+    """空结果卡在哪一步：库没返回、候选被初筛挡掉，还是探活没过。"""
+    if diag.get("sdk_items", 0) == 0:
+        return "library_empty"
+    if diag.get("candidates", 0) == 0:
+        return "filtered"
+    if diag.get("confirmed", 0) == 0:
+        return "probe_failed"
+    return ""
+
+
+def _legacy_source_entry(slot: dict, name: str, breaker_open: bool, now: float) -> dict:
+    """旧版逐站聚合：一个平台一个坑位，统计直接来自坑位。"""
+    finished = float(slot.get("last_finished_at") or 0)
+    error = str(slot.get("last_error") or "")
+    count = slot.get("last_count")
+    has_count = type(count) is int
+    diag = slot.get("last_diag") if isinstance(slot.get("last_diag"), dict) else {}
+    if breaker_open:
+        state = "breaker_open"
+    elif not finished:
+        state = "idle"
+    elif error in _SEARCH_ERROR_STATES:
+        state = _SEARCH_ERROR_STATES[error]
+    elif has_count and count > 0:
+        state = "ok"
+    else:
+        state = "empty"
+    entry = {"state": state, "last_count": count if has_count else 0,
+             "last_duration_ms": slot.get("last_duration_ms"),
+             "last_stage": str(slot.get("last_stage") or ""),
+             "adaptive_timeout_s": round(float(ADAPTIVE.timeout_for(name)), 1),
+             "last_age_s": int(max(0, now - finished)) if finished else None}
+    if state == "empty":
+        entry["detail"] = _empty_detail(diag)
+    return entry
+
+
+def _official_source_entry(slot: dict, name: str, now: float) -> dict:
+    """官方聚合：全部平台共用一个坑位，按平台计数只来自最近一次的阶段诊断。"""
+    finished = float(slot.get("last_finished_at") or 0)
+    error = str(slot.get("last_error") or "")
+    diag = slot.get("last_diag") if isinstance(slot.get("last_diag"), dict) else {}
+    per_source = diag.get("sources") if isinstance(diag.get("sources"), dict) else {}
+    counts = per_source.get(name) if isinstance(per_source.get(name), dict) else {}
+    count = counts.get("confirmed") if type(counts.get("confirmed")) is int else 0
+    if error in _SEARCH_ERROR_STATES:
+        state = _SEARCH_ERROR_STATES[error]
+    elif not finished:
+        state = "idle"
+    elif count > 0:
+        state = "ok"
+    else:
+        state = "empty"
+    entry = {"state": state, "last_count": count,
+             "last_duration_ms": slot.get("last_duration_ms"),
+             "last_stage": str(slot.get("last_stage") or ""), "adaptive_timeout_s": None,
+             "last_age_s": int(max(0, now - finished)) if finished else None}
+    if state == "empty":
+        entry["detail"] = "library_empty" if counts.get("sdk_items", 0) == 0 else "filtered"
+    return entry
+
+
+def _build_search_health(official: bool) -> dict:
+    """按当前引擎汇总每个平台最近一次搜索的结局。"""
+    now = time.time()
+    pool = OFFICIAL_WORKERS if official else SOURCE_WORKERS
+    slots = pool.stats().get("sources") or {}
+    official_slot = slots.get(search_engines.OFFICIAL_WORKER_KEY) or {}
+    open_breakers = set() if official else set(SOURCE_BREAKER.get_open_sources())
+    sources = {}
+    for name in CONF["sources"]:
+        if official:
+            entry = _official_source_entry(official_slot, name, now)
+        else:
+            entry = _legacy_source_entry(slots.get(name) or {}, name, name in open_breakers, now)
+        sources[_source_short(name)] = entry
+    states = [entry["state"] for entry in sources.values()]
+    if all(state == "idle" for state in states):
+        overall = "unknown"
+    elif any(state in ("timeout", "startup_timeout", "overall_deadline", "error", "breaker_open") for state in states):
+        overall = "degraded"
+    elif "ok" not in states:
+        overall = "empty"
+    else:
+        overall = "ok"
+    return {"engine": "official" if official else "legacy", "state": overall, "sources": sources}
+
+
+def _search_health() -> dict:
+    """搜索健康摘要：只陈述各平台最近一次搜索的客观结局，不判定平台永久失效。
+
+    #157 现场：进程 RUNNING 且 /healthz 应答，但搜索始终 0 条，概览却全绿，
+    因为没有任何一层反映「搜索本身跑没跑成」。摘要只是附加信息，失败时按未知
+    处理，不能让 /healthz 失败（代理与管理页把它当作存活检查）。
+    """
+    official = _official_search_enabled()
+    try:
+        return _build_search_health(official)
+    except Exception:  # noqa: BLE001
+        logger.exception("search health summary failed")
+        return {"engine": "official" if official else "legacy", "state": "unknown", "sources": {}}
+
+
 async def _refresh_by_keyword(song_id: str) -> dict | None:
     """URL 过期或下载失败后按缓存的关键词重搜一次，找回同 ID 的曲目。"""
     entry = _cache_get(song_id)
@@ -663,6 +773,8 @@ async def healthz():
         "adaptive_timeouts": ADAPTIVE.stats(),
         "workers": SOURCE_WORKERS.stats(),
         "stats": _STATS,
+        # 搜索健康摘要：ok 恒为 True 只表示进程活着，搜不搜得到歌要看这一段（#157）
+        "search": _search_health(),
     }
 
 

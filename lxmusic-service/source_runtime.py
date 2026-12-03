@@ -71,6 +71,14 @@ class SourceAlreadyExists(SourceRuntimeError):
         super().__init__("source_already_exists", "source_import")
 
 
+class SourceReplaceFailed(SourceRuntimeError):
+    """In-place update stopped after the new script was written; the previous
+    script and record have been restored (or the restore itself failed, see code)."""
+
+    def __init__(self, code: str = "source_replace_failed"):
+        super().__init__(code, "source_replace")
+
+
 class SourceUnsafeVmRequired(SourceRuntimeError):
     def __init__(self):
         super().__init__("unsafe_vm_required", "source_init")
@@ -676,7 +684,14 @@ class SourceRuntimeManager:
         *,
         deadline: float,
         source_url: str = "",
+        replace_existing: bool = False,
     ) -> dict:
+        """Store a script under its ``@name``-derived id.
+
+        When that id already exists: identical on-disk content is reused as a
+        no-op; different content raises ``SourceAlreadyExists`` unless
+        ``replace_existing`` asks for an in-place update (``_replace_source``).
+        """
         script = str(content or "")
         if not script.strip():
             raise SourceInitializationFailed("script_empty")
@@ -688,8 +703,20 @@ class SourceRuntimeManager:
             fallback = Path(str(filename or "custom_source.js")).name or "custom_source.js"
             metadata = parse_script_metadata(script, fallback)
             source_id = _validate_source_id(derive_source_id(metadata.name, fallback))
-            if any(str(record.get("id") or "") == source_id for record in records):
-                raise SourceAlreadyExists(source_id)
+            record = next(
+                (item for item in records if str(item.get("id") or "") == source_id),
+                None,
+            )
+            if record is not None:
+                # Stored records may predate scriptSha256, so compare the file itself.
+                old_script = self._read_script_if_present(source_id)
+                if old_script is not None and old_script == script:
+                    return self._public_record(record)
+                if not replace_existing:
+                    raise SourceAlreadyExists(source_id)
+                return await self._replace_source(
+                    records, record, script, old_script, deadline=deadline
+                )
 
             validation = await self._validate_script(source_id, script, deadline)
             script_hash = hashlib.sha256(script.encode("utf-8")).hexdigest()
@@ -710,6 +737,113 @@ class SourceRuntimeManager:
                     self._source_path(source_id).unlink()
                 raise
             return self._public_record(record)
+
+    async def _replace_source(
+        self,
+        records: list[dict],
+        record: dict,
+        script: str,
+        old_script: str | None,
+        *,
+        deadline: float,
+    ) -> dict:
+        """Update an existing source in place, keeping its id, enabled flag and position.
+
+        The new script is initialized in a probe worker registered under its own
+        key, so the live worker of the same id keeps serving until the new script
+        has proven itself. The validated probe then becomes the live runtime (no
+        second init). Any failure after the file is written restores the previous
+        script and record.
+        """
+        sid = str(record["id"])
+        previous = dict(record)
+        was_enabled = bool(record.get("enabled"))
+        # A "/" can never appear in a valid source id, so this key cannot collide.
+        probe_key = f"_probe/{uuid.uuid4().hex}/{sid}"
+        probe = await self._probe_script(sid, script, deadline, registry_key=probe_key)
+        try:
+            _atomic_write(self._source_path(sid), script)
+        except BaseException:
+            await self._stop_runtime(probe_key, probe, self.stop_budget_s)
+            raise
+        try:
+            record["size"] = len(script.encode("utf-8"))
+            record["uploadTime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            self._merge_runtime_metadata(record, probe)
+            self._save_records(records)
+            if was_enabled:
+                current = self._runtimes.get(sid)
+                if current is not None and not await self._stop_runtime(
+                    sid, current, self.stop_budget_s
+                ):
+                    raise SourceReplaceFailed("source_process_stop_failed")
+            elif not await self._stop_runtime(probe_key, probe, self.stop_budget_s):
+                raise SourceReplaceFailed("source_process_stop_failed")
+        except BaseException:
+            self._restore_script(sid, old_script)
+            record.clear()
+            record.update(previous)
+            try:
+                self._save_records(records)
+            except OSError:
+                logger.error("洛雪源替换回滚失败，未能恢复原记录 source=%s", sid)
+            await self._stop_runtime(probe_key, probe, self.stop_budget_s)
+            raise
+        if was_enabled:
+            self._attach_runtime(sid, probe)
+            self._runtimes.pop(probe_key, None)
+        self._last_errors.pop(sid, None)
+        result = self._public_record(record)
+        result["replaced"] = True
+        result["previousVersion"] = str(previous.get("version") or "")
+        # Whether the new script is now the live worker of this source.
+        result["running"] = self._runtimes.get(sid) is probe
+        return result
+
+    async def _probe_script(
+        self,
+        source_id: str,
+        script: str,
+        deadline: float,
+        *,
+        registry_key: str,
+    ) -> SourceProcess:
+        """Initialize ``script`` for validation without touching ``_runtimes[source_id]``.
+
+        The worker keeps the real ``source_id`` identity (so it can later be
+        adopted as the live runtime) but is registered under ``registry_key``.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SourceResolveTimeout()
+        return await self._spawn_worker(
+            source_id=source_id,
+            runtime_id=uuid.uuid4().hex,
+            filename=source_id,
+            script=script,
+            script_hash=hashlib.sha256(script.encode("utf-8")).hexdigest(),
+            deadline=deadline,
+            registry_key=registry_key,
+        )
+
+    def _read_script_if_present(self, source_id: str) -> str | None:
+        """Read the current script for rollback. Only a missing file has no prior content."""
+        try:
+            return self._read_script(source_id)
+        except SourceInitializationFailed as exc:
+            if exc.code == "source_file_missing":
+                return None
+            raise
+
+    def _restore_script(self, source_id: str, old_script: str | None) -> None:
+        try:
+            path = self._source_path(source_id)
+            if old_script is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write(path, old_script)
+        except (OSError, SourceRuntimeError):
+            logger.error("洛雪源替换回滚失败，未能恢复原脚本 source=%s", source_id)
 
     async def set_enabled(self, source_id: str, enabled: bool, *, deadline: float) -> bool:
         async with self._lock:
@@ -908,16 +1042,20 @@ class SourceRuntimeManager:
             script_hash=script_hash,
             deadline=deadline,
         )
-        self._runtimes[sid] = runtime
+        self._attach_runtime(sid, runtime)
         self._merge_runtime_metadata(record, runtime)
         self._last_errors.pop(sid, None)
+        return runtime
+
+    def _attach_runtime(self, source_id: str, runtime: SourceProcess) -> None:
+        """Make ``runtime`` the live worker of ``source_id`` and start monitoring it."""
+        self._runtimes[source_id] = runtime
         if linux_monitoring_available():
             self.cpu.register(runtime.runtime_id, runtime.pid, runtime.start_time_ticks)
             try:
                 self.cpu.sample(runtime.runtime_id, self.cpu.read_sample(runtime.runtime_id))
             except Exception:
                 pass
-        return runtime
 
     async def _validate_script(self, source_id: str, script: str, deadline: float) -> SourceProcess:
         remaining = deadline - time.monotonic()
@@ -955,7 +1093,11 @@ class SourceRuntimeManager:
         script: str,
         script_hash: str,
         deadline: float,
+        registry_key: str | None = None,
     ) -> SourceProcess:
+        # ``registry_key`` lets a validation worker keep the real ``source_id``
+        # identity without occupying the live slot ``_runtimes[source_id]``.
+        key = registry_key or source_id
         self._check_node()
         if not self.lxserver_dir.is_dir():
             raise SourceInitializationFailed("lxserver_runtime_missing")
@@ -1019,7 +1161,7 @@ class SourceRuntimeManager:
             platforms=[],
             qualities={},
         )
-        self._runtimes[source_id] = runtime
+        self._runtimes[key] = runtime
         runtime.start_reader()
         request_id = uuid.uuid4().hex
         try:
@@ -1052,7 +1194,7 @@ class SourceRuntimeManager:
             }
             return runtime
         except BaseException:
-            await self._stop_runtime(source_id, runtime, self.stop_budget_s)
+            await self._stop_runtime(key, runtime, self.stop_budget_s)
             raise
 
     def _check_node(self) -> None:

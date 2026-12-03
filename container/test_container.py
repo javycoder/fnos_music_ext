@@ -154,9 +154,13 @@ def test_export_source_env_from_env_file(tmp_path):
 # ---------------------------------------------------------------- entrypoint.sh
 
 class FakeSupervisor:
-    """假 supervisord/supervisorctl：记录调用，status 恒可用。"""
+    """假 supervisord/supervisorctl：记录调用，status 恒可用。
 
-    def __init__(self, bindir: Path, log: Path):
+    env_dump 给定时，假 supervisord 把自己看到的 ADMIN_PASSWORD 写入该文件，
+    用来断言 entrypoint 传给 lxserver 进程的管理密码。
+    """
+
+    def __init__(self, bindir: Path, log: Path, env_dump: Path | None = None):
         ctl = bindir / "supervisorctl"
         ctl.write_text(
             textwrap.dedent(f"""\
@@ -170,20 +174,25 @@ class FakeSupervisor:
             encoding="utf-8",
         )
         ctl.chmod(0o755)
+        daemon_lines = [
+            "#!/bin/sh",
+            f'echo "supervisord $*" >> "{log}"',
+        ]
+        if env_dump is not None:
+            daemon_lines.append(f'{{ printenv ADMIN_PASSWORD || :; }} > "{env_dump}" 2>/dev/null')
+        daemon_lines += [
+            "sleep 0.3",
+            "exit 0",
+        ]
         daemon = bindir / "supervisord"
-        daemon.write_text(
-            textwrap.dedent(f"""\
-            #!/bin/sh
-            echo "supervisord $*" >> "{log}"
-            sleep 0.3
-            exit 0
-            """),
-            encoding="utf-8",
-        )
+        daemon.write_text("\n".join(daemon_lines) + "\n", encoding="utf-8")
         daemon.chmod(0o755)
 
 
-def _run_entrypoint(fake_bin: Path, env_file: Path, log: Path, tmp_path: Path | None = None) -> list[str]:
+def _run_entrypoint(
+    fake_bin: Path, env_file: Path, log: Path, tmp_path: Path | None = None,
+    extra_env: dict | None = None,
+) -> list[str]:
     """跑真实 entrypoint.sh，返回 supervisorctl 的调用序列（去掉 supervisord 行）。"""
     env = {
         "PATH": f"{fake_bin}:{os.environ['PATH']}",
@@ -200,6 +209,7 @@ def _run_entrypoint(fake_bin: Path, env_file: Path, log: Path, tmp_path: Path | 
         # 真实环境 Dockerfile ENV 与 native systemd unit 都导出日志根；
         # 宿主测试不设会落到只读 /repo，entrypoint 建目录即失败
         env["FNMUSIC_LOG_DIR"] = str(tmp_path / "logs")
+    env.update(extra_env or {})
     proc = subprocess.run(
         ["sh", str(CONTAINER_DIR / "entrypoint.sh")],
         capture_output=True, text=True, timeout=30,
@@ -360,6 +370,53 @@ def test_compose_build_args_mirror_passthrough():
     # issue #71：默认构建不依赖 BuildKit 的 network.host 授权。
     assert build.get("network", "default") == "default"
     assert not build.get("entitlements")
+
+
+def _version_file(path):
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and key and not key.startswith("#"):
+            values[key.strip()] = value.strip()
+    return values
+
+
+def test_dockerfile_slimming_contract():
+    """镜像瘦身契约：静态 ffmpeg 逐架构锁定、去重 Node/PyAV、官方 Node 最后安装。"""
+    text = (CONTAINER_DIR / "Dockerfile").read_text(encoding="utf-8")
+    lock = _version_file(CONTAINER_DIR / "ffmpeg.version")
+    # 锁定文件：tag + 两架构 gzip 包 sha256 + 许可文本 sha256，均为完整十六进制
+    assert lock["FFMPEG_TAG"], "ffmpeg.version 缺少 FFMPEG_TAG"
+    for key in ("FFMPEG_SHA256_X64", "FFMPEG_SHA256_ARM64", "FFMPEG_LICENSE_SHA256"):
+        assert len(lock[key]) == 64 and all(c in "0123456789abcdef" for c in lock[key]), key
+    assert lock["FFMPEG_SHA256_X64"] != lock["FFMPEG_SHA256_ARM64"]
+    # 发行包标签不是 FFmpeg 版本号：锁定文件单独给出二进制的真实版本，构建时断言首行
+    assert re.fullmatch(r"\d+\.\d+\.\d+", lock["FFMPEG_VERSION"]), lock.get("FFMPEG_VERSION")
+    assert 'grep -q "^ffmpeg version ${FFMPEG_VERSION}"' in text
+    # apt 主安装行不再带 Debian ffmpeg；静态包按锁定文件逐架构校验，失败才回退 apt
+    assert "COPY container/ffmpeg.version /srv/ffmpeg.version" in text
+    assert "apt-get install -y --no-install-recommends supervisor ca-certificates unzip curl xz-utils;" in text
+    assert "apt-get install -y --no-install-recommends ffmpeg supervisor" not in text
+    assert ". /srv/ffmpeg.version;" in text
+    assert '"${FFMPEG_SHA256_X64}"' in text and '"${FFMPEG_SHA256_ARM64}"' in text
+    assert '"${FFMPEG_LICENSE_SHA256}"' in text
+    assert "eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}" in text
+    assert "/usr/local/bin/ffmpeg" in text
+    # 下载链全部失败时的唯一回退：发行版 ffmpeg，回退前给出醒目 WARN
+    fallback = text.index("apt-get install -y --no-install-recommends ffmpeg;")
+    assert text.rfind("[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败", 0, fallback) != -1
+    # 去重：pip 层安装后卸载 av / nodejs-wheel 三件套并断言不在
+    assert "pip uninstall -y av nodejs-wheel nodejs-wheel-binaries" in text
+    assert 'u.find_spec(n) is not None' in text
+    # 官方 Node：锁定 24.19.0，必须在卸载 nodejs-wheel 之后安装（卸载会删掉被覆盖的 node）
+    assert "ARG NODE_VERSION=v24.19.0" in text
+    pip_uninstall = text.index("pip uninstall -y av nodejs-wheel nodejs-wheel-binaries")
+    node_install = text.index('node_file="node-${NODE_VERSION}-linux-${node_arch}.tar.xz"')
+    assert pip_uninstall < node_install
+    assert text.count("process.version !== want") == 1
+    # /usr/local/bin/node 必须是官方 ELF 二进制，而不是 pip 启动器脚本
+    assert '"7f454c46"' in text
+    assert text.index('"7f454c46"') > text.index('tar -xJf "/tmp/${node_file}"')
 
 
 def test_dockerfile_assembly():
@@ -562,6 +619,106 @@ def test_entrypoint_creates_log_root_before_supervisord(tmp_path):
     assert (meta_root / "users" / "source" / "_open").is_dir(), (
         "共享元数据 lxserver 应使用独立 DATA_PATH，不扫描用户源目录"
     )
+
+
+# ---------------------------------------------------------------- lxserver 管理密码
+
+def _lx_config_file(tmp_path: Path) -> Path:
+    return tmp_path / "data" / "lxserver" / "config.js"
+
+
+def _admin_password_seen_by_supervisord(tmp_path: Path, env_text: str, extra_env: dict | None = None) -> str:
+    """跑真实 entrypoint.sh，返回 supervisord（lxserver 的父进程）看到的 ADMIN_PASSWORD。"""
+    log = tmp_path / "ctl.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    dump = tmp_path / "admin_password.env"
+    FakeSupervisor(fake_bin, log, env_dump=dump)
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_text, encoding="utf-8")
+    _run_entrypoint(fake_bin, env_file, log, tmp_path, extra_env=extra_env)
+    return dump.read_text(encoding="utf-8").strip("\r\n")
+
+
+@pytest.mark.parametrize(
+    "env_text,extra_env,expected",
+    [
+        # 未配置自定义密码：上游默认值
+        ("FNMUSIC_LX_ENABLED=true\n", None, "123456"),
+        # .env 的 LXSERVER_ADMIN_PASSWORD：与 healthcheck、lxmusic 服务同源
+        ("FNMUSIC_LX_ENABLED=true\nLXSERVER_ADMIN_PASSWORD='s3cret'\n", None, "s3cret"),
+        # 原样传递，不做 JS 转义（特殊字符走环境变量，不经配置文件）
+        ("FNMUSIC_LX_ENABLED=true\nLXSERVER_ADMIN_PASSWORD='p\"ass\\wor$d'\n", None, 'p"ass\\wor$d'),
+        # 进程环境已有该变量时不被 .env 覆盖（沿用 export_source_env 的优先级）
+        ("FNMUSIC_LX_ENABLED=true\nLXSERVER_ADMIN_PASSWORD='from-env-file'\n",
+         {"LXSERVER_ADMIN_PASSWORD": "from-process"}, "from-process"),
+        # 直接给了上游变量名：保持上游原生语义，原样透传
+        ("FNMUSIC_LX_ENABLED=true\n", {"ADMIN_PASSWORD": "upstream-native"}, "upstream-native"),
+    ],
+)
+def test_entrypoint_passes_admin_password_to_lxserver(tmp_path, env_text, extra_env, expected):
+    """lxserver 只认 ADMIN_PASSWORD 环境变量：读完配置文件后才应用，优先级最高。
+
+    容器与原生的 lxserver 进程都由 supervisord 拉起，只能继承入口脚本的环境。
+    此前密码只写进 config.js 且键名写错，自定义密码从未生效。
+    """
+    assert _admin_password_seen_by_supervisord(tmp_path, env_text, extra_env) == expected
+
+
+@pytest.mark.parametrize(
+    "env_text,expected_pw",
+    [
+        ("FNMUSIC_LX_ENABLED=true\n", "123456"),
+        # 双引号与反斜杠按 JS 字符串字面量转义，否则生成的配置文件语法错误
+        ("FNMUSIC_LX_ENABLED=true\nLXSERVER_ADMIN_PASSWORD='p\"ass\\word'\n", 'p\\"ass\\\\word'),
+    ],
+)
+def test_entrypoint_writes_admin_password_key_into_lxserver_config(entrypoint_env, tmp_path, env_text, expected_pw):
+    """初始配置用上游 v2.2 起的键名 admin.password。
+
+    此前写的 frontend.password 是 v2.1 的键名：上游对未知键不报错，静默回落到
+    默认密码 123456。
+    """
+    entrypoint_env(env_text)
+    text = _lx_config_file(tmp_path).read_text(encoding="utf-8")
+    assert f'"admin.password": "{expected_pw}"' in text
+    assert "frontend.password" not in text
+    # 对外服务与不安全 VM 保持关闭
+    for key in ("player.enableAuth", "subsonic.enable", "webdav.enable", "system.allowUnsafeVM"):
+        assert f'"{key}": false' in text, key
+
+
+@pytest.mark.parametrize("existing", [
+    # 上游保存设置后回写的整份配置
+    'module.exports = {\n  "serverName": "mine",\n  "admin.password": "123456",\n'
+    '  "player.enableAuth": true\n};\n',
+    # 修复前生成的旧模板（键名已失效）：升级后原样保留，密码由环境变量纠正
+    'module.exports = {\n  serverName: "fnmusic-lxserver",\n  "frontend.password": "old-in-file"\n};\n',
+])
+def test_entrypoint_keeps_existing_lxserver_config(entrypoint_env, tmp_path, existing):
+    """点键格式的既有配置一律不动：用户改过设置，上游也会回写整份配置。"""
+    cfg = _lx_config_file(tmp_path)
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(existing, encoding="utf-8")
+    entrypoint_env("FNMUSIC_LX_ENABLED=true\nLXSERVER_ADMIN_PASSWORD='new-pw'\n")
+    assert cfg.read_text(encoding="utf-8") == existing
+
+
+def test_entrypoint_migrates_legacy_nested_lxserver_config(entrypoint_env, tmp_path):
+    """v2.1 的嵌套写法仍迁移为点键模板并使用新键名；迁移后再启动不重复改写。"""
+    cfg = _lx_config_file(tmp_path)
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(
+        'module.exports = {\n  frontend: {\n    password: "old"\n  }\n};\n', encoding="utf-8",
+    )
+    env_text = "FNMUSIC_LX_ENABLED=true\nLXSERVER_ADMIN_PASSWORD='new-pw'\n"
+    entrypoint_env(env_text)
+    migrated = cfg.read_text(encoding="utf-8")
+    assert '"admin.password": "new-pw"' in migrated
+    assert "frontend.password" not in migrated
+    cfg.write_text(migrated + "// touched by user\n", encoding="utf-8")
+    entrypoint_env(env_text)
+    assert cfg.read_text(encoding="utf-8").endswith("// touched by user\n")
 
 
 def _install_function(name):

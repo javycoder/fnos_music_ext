@@ -27,6 +27,10 @@ _FAIL_COOLDOWN_S = 120.0
 _TRACKS_TTL_S = 10 * 60.0
 _TRACKS_LRU_MAX = 8
 _TRACKS_FETCH_TIMEOUT_S = 60.0
+# 榜单封面解析：封面请求最多等待后台解析这么久（超时先回占位图，后台任务继续）；
+# 单次解析请求的超时。解析失败后的冷却沿用 _FAIL_COOLDOWN_S。
+_COVER_RESOLVE_WAIT_S = 4.0
+_COVER_FETCH_TIMEOUT_S = 30.0
 _MAX_TRACKS = 1000
 _MAX_SELECTION = 50
 
@@ -38,6 +42,8 @@ _tracks_fail_until: dict[str, float] = {}
 _tracks_order: list[str] = []
 _tracks_tasks: dict[str, asyncio.Task] = {}
 _cover_urls: dict[str, str] = {}
+_cover_tasks: dict[str, asyncio.Task] = {}
+_cover_fail_until: dict[str, float] = {}
 _prefetch_tasks: set[asyncio.Task] = set()
 
 _DEFAULT_NETEASE = [
@@ -378,7 +384,11 @@ async def _fetch_summary(client: httpx.AsyncClient, entry: dict) -> dict:
     payload = response.json()
     if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("data"), dict):
         raise RuntimeError("invalid summary payload")
-    summary = payload["data"]
+    summary = dict(payload["data"])
+    # 上游摘要不带封面时（洛雪榜单列表只有 id/name/bangid）沿用已留存的封面地址，
+    # 避免每次刷新摘要都把解析到的榜单封面冲掉。
+    if not str(summary.get("cover_url") or "") and _cover_urls.get(guid):
+        summary["cover_url"] = _cover_urls[guid]
     _summary_cache[guid] = (summary, time.monotonic() + _SUMMARY_TTL_S)
     _atomic_write_json(_summary_disk_path(guid), {
         "version": 1, "savedAt": int(time.time()), "guid": guid, "summary": summary,
@@ -453,6 +463,95 @@ def cover_url_for(guid: str) -> str:
         return _cover_urls[guid]
     disk = _load_disk_summary(guid)
     return _cover_urls.get(guid, "") if disk else ""
+
+
+def remember_cover_url(guid: str, url: str) -> bool:
+    """留存歌单封面地址，返回地址是否发生变化。
+
+    地址写入内存映射；磁盘上已有该歌单的摘要快照时同步更新其中的 cover_url，
+    重启后不必重新解析。只更新已存在的快照，不为此新写文件。"""
+    url = str(url or "").strip()
+    if not guid or not url:
+        return False
+    changed = _cover_urls.get(guid) != url
+    _cover_urls[guid] = url
+    path = _summary_disk_path(guid)
+    disk = _load_json(path)
+    if disk and isinstance(disk.get("summary"), dict):
+        disk["summary"]["cover_url"] = url
+        _atomic_write_json(path, disk)
+    return changed
+
+
+def is_lx_chart(entry: "dict | None") -> bool:
+    """是否洛雪音源的排行榜条目。只有这类摘要不带封面，需要单独解析。"""
+    return isinstance(entry, dict) and entry.get("provider") == "lx" and entry.get("kind") == "chart"
+
+
+async def _fetch_chart_cover(app_state, guid: str, entry: dict) -> str:
+    """向洛雪适配服务查询榜单封面地址；取到后立即留存（内存 + 已存在的摘要快照）。"""
+    client = _provider_client(app_state, entry)
+    response = await client.get(
+        f"/api/v1/public-playlists/{quote(entry['id'], safe='')}/cover",
+        params={"source": entry["source"], "kind": entry["kind"]},
+        timeout=_COVER_FETCH_TIMEOUT_S,
+    )
+    if response.status_code != 200:
+        logger.info("public chart cover http %s (%s)", response.status_code, guid)
+        return ""
+    payload = response.json()
+    data = payload.get("data") if isinstance(payload, dict) else None
+    cover = str(data.get("cover_url") or "").strip() if isinstance(data, dict) else ""
+    if cover:
+        remember_cover_url(guid, cover)
+    return cover
+
+
+def _cover_task(app_state, guid: str, entry: dict) -> asyncio.Task:
+    """guid 对应的共享封面解析任务；没有或已结束就新建。必须在事件循环内调用。"""
+    existing = _cover_tasks.get(guid)
+    if existing is not None and not existing.done():
+        return existing
+
+    async def run() -> str:
+        try:
+            cover = await _fetch_chart_cover(app_state, guid, entry)
+        except Exception as exc:
+            logger.info("public chart cover failed (%s): %s", guid, exc)
+            cover = ""
+        if not cover:
+            _cover_fail_until[guid] = time.monotonic() + _FAIL_COOLDOWN_S
+        return cover
+
+    task = asyncio.get_running_loop().create_task(run())
+    _cover_tasks[guid] = task
+    task.add_done_callback(lambda done: _finish_shared(_cover_tasks, guid, done))
+    return task
+
+
+async def resolve_chart_cover(app_state, guid: str, entry: "dict | None", *,
+                              wait_s: float | None = None) -> str:
+    """洛雪榜单的封面地址：等共享的解析任务最多 wait_s 秒，取不到返回空串。
+
+    wait_s 缺省取 _COVER_RESOLVE_WAIT_S；传 0 表示只启动任务、不等待。等待超时后
+    后台任务继续执行并留存结果，下次封面请求直接命中。解析失败进入
+    _FAIL_COOLDOWN_S 冷却，期间不再请求洛雪适配服务。"""
+    cached = _cover_urls.get(guid)
+    if cached:
+        return cached
+    if not is_lx_chart(entry):
+        return ""
+    if time.monotonic() < _cover_fail_until.get(guid, 0.0):
+        return ""
+    if wait_s is None:
+        wait_s = _COVER_RESOLVE_WAIT_S
+    task = _cover_task(app_state, guid, entry)
+    if wait_s <= 0:
+        return ""
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), wait_s)
+    except TimeoutError:
+        return ""
 
 
 def _netease_item(row: dict) -> dict:
@@ -565,7 +664,7 @@ def _finish_shared(registry: dict, guid: str, task: asyncio.Task) -> None:
 
 
 async def shutdown() -> None:
-    tasks = set(_summary_tasks.values()) | set(_tracks_tasks.values()) | _prefetch_tasks
+    tasks = set(_summary_tasks.values()) | set(_tracks_tasks.values()) | set(_cover_tasks.values()) | _prefetch_tasks
     tasks = {task for task in tasks if task.get_loop() is asyncio.get_running_loop()}
     for task in tasks:
         task.cancel()
@@ -631,9 +730,11 @@ def reset_for_test() -> None:
     _tracks_fail_until.clear()
     _tracks_order.clear()
     _cover_urls.clear()
-    for task in (*_summary_tasks.values(), *_tracks_tasks.values(), *_prefetch_tasks):
+    _cover_fail_until.clear()
+    for task in (*_summary_tasks.values(), *_tracks_tasks.values(), *_cover_tasks.values(), *_prefetch_tasks):
         if not task.done():
             task.cancel()
     _summary_tasks.clear()
     _tracks_tasks.clear()
+    _cover_tasks.clear()
     _prefetch_tasks.clear()

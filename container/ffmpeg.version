@@ -1,0 +1,14 @@
+# 静态 ffmpeg 版本锁定与完整性校验文件
+# 来源：https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1
+#   FFMPEG_TAG 是 ffmpeg-static 发行包的标签，不是 FFmpeg 的版本号：包内二进制是
+#   johnvansickle 的静态构建，x64 与 arm64 实际都是 FFmpeg 7.0.2（ffmpeg -version 首行
+#   "ffmpeg version 7.0.2-static https://johnvansickle.com/ffmpeg/"），构建时断言。
+# 容器内只拿 ffmpeg 做 musicdl 解码探针，不使用 ffprobe；静态单文件替代 Debian
+# ffmpeg 包（后者连带 LLVM/Mesa，压缩后多占 100MB 以上）。
+# 更新版本时从官方 release 重新量取下列 sha256（gzip 包与 LICENSE 分别计算），
+# 并按 ffmpeg -version 首行同步 FFMPEG_VERSION。
+FFMPEG_TAG=b6.1.1
+FFMPEG_VERSION=7.0.2
+FFMPEG_SHA256_X64=bfe8a8fc511530457b528c48d77b5737527b504a3797a9bc4866aeca69c2dffa
+FFMPEG_SHA256_ARM64=754a678672298bc68156adff58aa7385a592c2b30b1d0ae8750c45c915c4bac0
+FFMPEG_LICENSE_SHA256=8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903

@@ -39,6 +39,21 @@ for line in sys.stdin:
     if mode == "error":
         print(json.dumps({"type": "error", "error": "task failed"}), flush=True)
         continue
+    if mode == "bad_stage":
+        print(json.dumps({"type":"stage", "stage": ["search"]}), flush=True)
+        continue
+    if mode == "bad_diag":
+        print(json.dumps({"type":"result", "count": 0, "partial": False,
+                          "diag": ["SECRET https://credential.invalid/x"]}), flush=True)
+        continue
+    if mode == "diag":
+        # 阶段上报 + 只含计数的诊断；夹带的自由文本必须被父进程丢弃
+        print(json.dumps({"type":"stage", "stage": "search"}), flush=True)
+        print(json.dumps({"type":"stage", "stage": "probe"}), flush=True)
+        print(json.dumps({"type":"result", "count": 0, "partial": False, "diag": {
+            "sdk_items": 4, "candidates": 2, "confirmed": 0, "search_ms": 12, "probe_ms": 30,
+            "keyword": "SECRET", "url": "https://credential.invalid/audio.mp3"}}), flush=True)
+        continue
     if mode in ("partial_block", "partial", "hold", "ignore"):
         if mode == "ignore": signal.signal(signal.SIGTERM, signal.SIG_IGN)
         print(json.dumps({"type":"entry", "entry":[{"id":"source:1"}, {}, "lyric"]}), flush=True)
@@ -76,7 +91,7 @@ def process_factory(tmp_path):
 @pytest.mark.parametrize("mode,error", [("block", asyncio.TimeoutError),
     ("ignore", asyncio.TimeoutError), ("partial_block", asyncio.TimeoutError),
     ("crash", WorkerDead), ("corrupt", WorkerDead), ("unknown", WorkerDead),
-    ("bad_entry", WorkerDead)])
+    ("bad_entry", WorkerDead), ("bad_stage", WorkerDead), ("bad_diag", WorkerDead)])
 def test_bad_worker_reaped_then_next_request_recovers(process_factory, mode, error, caplog):
     spawn, procs = process_factory
     async def main():
@@ -148,13 +163,15 @@ def test_clean_reuse_partial_recycles_and_stderr_cannot_block(process_factory):
 
 
 @pytest.mark.parametrize("starting", [False, True])
-def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting):
+@pytest.mark.parametrize("overall_expired", [False, True])
+def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting, overall_expired):
     spawn, procs = process_factory
     if starting:
         monkeypatch.setenv("TEST_START_BLOCK", "1")
     async def main():
         entered = asyncio.Event()
         reaping = asyncio.Event()
+        deadline = asyncio.Event()
 
         async def observed_spawn(source, **kwargs):
             worker = await spawn(source, **kwargs)
@@ -177,11 +194,14 @@ def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting):
         pool = SourceBulkhead(["source"], spawn=observed_spawn, term_grace_s=.05)
         task = asyncio.create_task(pool.run("source", {"mode": "ignore"},
                                            timeout=STARTUP_TIMEOUT,
-                                           on_entry=lambda entry: entered.set()))
+                                           on_entry=lambda entry: entered.set(),
+                                           aggregate_deadline=deadline.is_set))
         try:
             # Either blocked in startup, or the child has installed SIG_IGN and
             # acknowledged execution. Do not guess that .05s was enough to exec.
             await asyncio.wait_for(entered.wait(), STARTUP_TIMEOUT)
+            if overall_expired:
+                deadline.set()
             task.cancel()
             await asyncio.wait_for(reaping.wait(), STARTUP_TIMEOUT)
             task.cancel()  # cleanup must survive repeated cancellation
@@ -189,6 +209,9 @@ def test_cancel_reaps_including_startup(process_factory, monkeypatch, starting):
                 await task
             assert procs[0].returncode is not None
             assert not pool._slots["source"].busy
+            stats = pool.stats()["sources"]["source"]
+            assert stats["crashed"] == 0
+            assert stats["last_error"] == ("overall_deadline" if overall_expired else "")
         finally:
             await pool.aclose()
     asyncio.run(main())
@@ -279,10 +302,56 @@ def test_startup_consumes_task_budget_and_reaps(process_factory):
             assert 0 < observed[0] <= 2
             assert procs[0].returncode is not None
             assert not pool._slots["source"].busy
-            assert pool.stats()["sources"]["source"]["last_recycle_reason"] == "timeout"
+            stats = pool.stats()["sources"]["source"]
+            # #157：启动阶段（还没收到 ready）的超时单独记原因，不与搜索阶段超时混在一起
+            assert stats["last_recycle_reason"] == "startup_timeout"
+            assert stats["startup_timeouts"] == 1
+            assert stats["timeouts"] == 0
+            assert stats["last_error"] == "startup_timeout"
+            assert stats["last_stage"] == ""
         finally:
             await pool.aclose()
     asyncio.run(main())
+
+
+def test_stage_and_count_diag_flow_through_parent(process_factory, caplog):
+    """阶段与计数诊断穿过父进程：返回值与日志只有数字，夹带的自由文本被丢弃。"""
+    spawn, procs = process_factory
+    async def main():
+        pool = SourceBulkhead(["source"], spawn=spawn)
+        try:
+            result = await pool.run("source", {"mode": "diag"}, timeout=STARTUP_TIMEOUT)
+            assert result["diag"] == {"sdk_items": 4, "candidates": 2, "confirmed": 0,
+                                      "search_ms": 12, "probe_ms": 30}
+            stats = pool.stats()["sources"]["source"]
+            assert stats["last_stage"] == "probe"
+            assert stats["last_reason"] == "complete"
+            assert stats["last_error"] == ""
+            assert stats["last_diag"] == result["diag"]
+            assert stats["last_count"] == 0
+            assert stats["startup_timeouts"] == 0
+            assert pool.stats()["totals"]["startup_timeouts"] == 0
+            await pool.run("source", {"mode": "ok"}, timeout=STARTUP_TIMEOUT)
+            assert len(procs) == 1
+            assert pool.stats()["sources"]["source"]["last_stage"] == ""
+            # 非法阶段名与非法诊断结构都按协议损坏处理，并给出可区分的原因
+            with pytest.raises(WorkerDead, match="invalid worker stage"):
+                await pool.run("source", {"mode": "bad_stage"}, timeout=STARTUP_TIMEOUT)
+            with pytest.raises(WorkerDead, match="invalid worker diag"):
+                await pool.run("source", {"mode": "bad_diag"}, timeout=STARTUP_TIMEOUT)
+            # 失败结论覆盖上一次的成功结论
+            failed = pool.stats()["sources"]["source"]
+            assert failed["last_error"] == "worker_failed"
+            assert failed["last_count"] is None
+            assert failed["last_diag"] == {}
+        finally:
+            await pool.aclose()
+    with caplog.at_level("INFO", logger="musicdl_service"):
+        asyncio.run(main())
+    assert "stage=probe" in caplog.text
+    assert "sdk_items=4" in caplog.text
+    assert "SECRET" not in caplog.text
+    assert "credential.invalid" not in caplog.text
 
 
 def test_first_waiter_cancel_does_not_kill_shared_operation():

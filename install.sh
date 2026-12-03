@@ -841,7 +841,7 @@ precheck_environment() {
             log_info "原生模式 Python 已选定: ${FNMUSIC_SELECTED_PYTHON} ($(runtime_python_version "${FNMUSIC_SELECTED_PYTHON}"))。"
         fi
         if ! choose_node_bin; then
-            log_warn "未检测到 Node >=22.13.0（lxserver v2.2.0 需要）：安装阶段将尝试自动探测或 sudo apt-get 补装。"
+            log_warn "未检测到 Node >=22.13.0（lxserver v2.2.1 需要）：安装阶段将尝试自动探测或 sudo apt-get 补装。"
         else
             log_info "原生模式 Node 已选定: ${FNMUSIC_SELECTED_NODE} (${FNMUSIC_NODE_SOURCE})。"
         fi

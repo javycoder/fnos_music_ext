@@ -11,6 +11,16 @@ log() { echo "[entrypoint] $*"; }
 
 export_source_env
 
+# lxserver 的管理密码经上游原生的 ADMIN_PASSWORD 环境变量传入：上游在读完
+# 配置文件之后才应用它，优先级最高，日志里也只打印 [configured]。容器与原生
+# 的 lxserver 进程都由本入口拉起的 supervisord 启动，继承这里的环境。仅靠
+# config.js 不可靠：上游保存设置时会按自己的键回写整份文件。
+# 管理密码以 .env 的 LXSERVER_ADMIN_PASSWORD 为准（默认 123456），与
+# healthcheck、lxmusic 服务三处共用；在管理页改的密码重启后会被这里覆盖。
+LXSERVER_ADMIN_PASSWORD="$(lxserver_admin_password)"
+ADMIN_PASSWORD="${LXSERVER_ADMIN_PASSWORD}"
+export LXSERVER_ADMIN_PASSWORD ADMIN_PASSWORD
+
 # 确保 lxserver 数据目录与初始配置就绪
 init_lxserver_config() {
     _lx_data="${DATA_PATH:-/data/lxserver}"
@@ -20,16 +30,21 @@ init_lxserver_config() {
     # DATA_PATH 仍保留空 users/source/_open，兼容上游启动时自检。
     mkdir -p "${_lx_meta}/backups" "${_lx_meta}/users/source/_open"
     _cfg_file="${_lx_data}/config.js"
+    # 只在文件不存在、或仍是 v2.1 嵌套写法（frontend: { password }）时生成；
+    # 点键格式的既有文件一律不动：用户可能在管理页改过设置，上游保存设置时
+    # 也会把整份配置回写到这个文件。
     if [ ! -f "${_cfg_file}" ] || (grep -q "frontend:" "${_cfg_file}" 2>/dev/null && ! grep -q "frontend.password" "${_cfg_file}" 2>/dev/null); then
-        # 默认密码从环境变量获取，或缺省为 123456
-        _admin_pw="${LXSERVER_ADMIN_PASSWORD:-123456}"
+        # admin.password 是 lxserver v2.2 起的键名（v2.1 为 frontend.password，
+        # 写错键名上游会静默回落到默认密码）。管理密码实际由上面的
+        # ADMIN_PASSWORD 生效，这里写同一值只为让初始文件自洽。
+        _admin_pw="${ADMIN_PASSWORD}"
         _escaped_pw="$(printf '%s' "${_admin_pw}" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
         cat <<EOF > "${_cfg_file}"
 module.exports = {
   serverName: "fnmusic-lxserver",
   bindIP: "127.0.0.1",
   port: 8005,
-  "frontend.password": "${_escaped_pw}",
+  "admin.password": "${_escaped_pw}",
   "player.enableAuth": false,
   "subsonic.enable": false,
   "webdav.enable": false,

@@ -1,4 +1,4 @@
-"""Worker protocol and real v2.2.0 source execution tests.
+"""Worker protocol and real v2.2.1 source execution tests.
 
 Real upstream tests are opt-in through FNMUSIC_TEST_LXSERVER_DIR so ordinary
 offline pytest runs do not depend on a downloaded release artifact.
@@ -286,7 +286,7 @@ globalThis.lx.send('inited', {sources: {kw: {qualitys: ['128k']}}});
 def real_lxserver_dir():
     path = _real_lxserver_dir()
     if path is None:
-        pytest.skip("set FNMUSIC_TEST_LXSERVER_DIR to a real lxserver v2.2.0 tree")
+        pytest.skip("set FNMUSIC_TEST_LXSERVER_DIR to a real lxserver v2.2.1 tree")
     return path
 
 
@@ -451,5 +451,71 @@ def test_invalid_source_is_not_persisted(tmp_path, real_lxserver_dir):
             assert await manager.list_sources() == []
         finally:
             await manager.close()
+
+    asyncio.run(run())
+
+
+def test_reupload_of_same_name_source_swaps_in_the_validated_worker(
+    tmp_path, real_lxserver_dir
+):
+    """Issue #158: an in-place update hands the live slot to the validated probe worker."""
+    async def run():
+        manager = _new_manager(tmp_path, real_lxserver_dir)
+        await manager.start()
+        pids = []
+        try:
+            old = await manager.upload_source(
+                "normal.js", NORMAL_SOURCE, deadline=time.monotonic() + 20
+            )
+            await manager.set_enabled(old["id"], True, deadline=time.monotonic() + 20)
+            first = manager._runtimes[old["id"]]
+            pids.append(first.pid)
+
+            updated = NORMAL_SOURCE.replace(
+                "@version 1.0.0", "@version 1.1.0"
+            ).replace("normal.flac", "normal-v2.flac")
+            result = await manager.upload_source(
+                "normal v2.js", updated, deadline=time.monotonic() + 20, replace_existing=True
+            )
+            assert (result["replaced"], result["previousVersion"], result["version"],
+                    result["enabled"], result["running"]) == (True, "1.0.0", "1.1.0", True, True)
+            # The probe worker is now the live one under the real id and is monitored.
+            adopted = manager._runtimes[old["id"]]
+            assert adopted is not first and adopted.pid != first.pid
+            assert list(manager._runtimes) == [old["id"]]
+            assert manager.cpu.matches_process(
+                adopted.runtime_id, adopted.pid, adopted.start_time_ticks
+            )
+            pids.append(adopted.pid)
+            data = await manager.resolve(
+                old["id"], {"source": "kw"}, "128k", deadline=time.monotonic() + 5
+            )
+            assert data["url"] == "https://media.test/normal-v2.flac"
+            assert data["sourceId"] == old["id"]
+
+            # Same bytes again is a no-op; a broken script is refused; neither touches the worker.
+            again = await manager.upload_source(
+                "normal v2.js", updated, deadline=time.monotonic() + 20, replace_existing=True
+            )
+            assert "replaced" not in again
+            assert manager._runtimes[old["id"]] is adopted
+            with pytest.raises(sr.SourceInitializationFailed):
+                await manager.upload_source(
+                    "normal v3.js",
+                    "/*!\n * @name Normal Source\n * @version 1.2.0\n */\n"
+                    "throw new Error('nope');\n",
+                    deadline=time.monotonic() + 20,
+                    replace_existing=True,
+                )
+            assert manager._runtimes[old["id"]] is adopted
+            assert (manager.source_dir / old["id"]).read_text(encoding="utf-8") == updated
+            data = await manager.resolve(
+                old["id"], {"source": "kw"}, "128k", deadline=time.monotonic() + 5
+            )
+            assert data["url"] == "https://media.test/normal-v2.flac"
+        finally:
+            await manager.close()
+        await asyncio.sleep(0.2)
+        assert all(not Path(f"/proc/{pid}").exists() for pid in pids)
 
     asyncio.run(run())

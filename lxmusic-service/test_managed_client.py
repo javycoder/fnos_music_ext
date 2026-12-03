@@ -16,6 +16,7 @@ from managed_client import ManagedLxServerClient
 from source_runtime import (
     SourceNotFound,
     SourceProcessBusy,
+    SourceReplaceFailed,
     SourceResolveTimeout,
 )
 
@@ -38,8 +39,8 @@ class _StubManager:
         self.calls.append(("import", url, deadline))
         return dict(self.records[0], sourceUrl=url)
 
-    async def upload_source(self, filename, content, *, deadline, source_url=""):
-        self.calls.append(("upload", filename, content, deadline, source_url))
+    async def upload_source(self, filename, content, *, deadline, source_url="", replace_existing=False):
+        self.calls.append(("upload", filename, content, deadline, source_url, replace_existing))
         return dict(self.records[0])
 
     async def resolve_source_id(self, target):
@@ -101,6 +102,54 @@ def test_source_management_uses_manager_and_keeps_payload_contract():
     assert [call[0] for call in manager.calls] == [
         "import", "upload", "set_enabled", "delete", "reorder"
     ]
+
+
+def test_upload_passes_replace_flag_and_reports_in_place_update():
+    manager = _StubManager()
+    manager.records[0].update(
+        {"replaced": True, "previousVersion": "1.0.0", "version": "1.1.0", "running": True})
+    client = _client(manager)
+
+    async def run():
+        uploaded = await client.upload_custom_source("a.js", "script", replace_existing=True)
+        assert uploaded["replaced"] is True
+        assert uploaded["previousVersion"] == "1.0.0"
+        assert uploaded["running"] is True
+        assert uploaded["metadata"]["version"] == "1.1.0"
+
+    asyncio.run(run())
+    assert manager.calls[-1][5] is True
+
+
+def test_upload_defaults_to_no_replace_and_omits_update_fields():
+    manager = _StubManager()
+    client = _client(manager)
+
+    async def run():
+        uploaded = await client.upload_custom_source("a.js", "script")
+        assert "replaced" not in uploaded
+        assert "previousVersion" not in uploaded
+        assert "running" not in uploaded
+
+    asyncio.run(run())
+    assert manager.calls[-1][5] is False
+
+
+def test_failed_in_place_update_reports_original_kept():
+    manager = _StubManager()
+    client = _client(manager)
+
+    async def fail(*args, **kwargs):
+        raise SourceReplaceFailed("source_process_stop_failed")
+
+    manager.upload_source = fail
+
+    async def run():
+        with pytest.raises(RuntimeError, match="已保留原版本") as exc_info:
+            await client.upload_custom_source("a.js", "script", replace_existing=True)
+        assert "source_process_stop_failed" in str(exc_info.value)
+
+    asyncio.run(run())
 
 
 def test_unsafe_vm_is_never_requested_from_manager():

@@ -22,6 +22,7 @@ import logging.handlers
 import os
 import re
 import socket
+import shutil
 import stat
 import subprocess
 import time
@@ -30,10 +31,10 @@ from pathlib import Path
 from urllib.parse import unquote
 
 try:
-    from .env_merge import parse_env_file
+    from .env_merge import NETEASE_PLAYLIST_RECIPIENTS_KEY, parse_env_file
     from .version import get_version
 except ImportError:  # 独立/容器内以 --app-dir 方式加载
-    from env_merge import parse_env_file  # type: ignore
+    from env_merge import NETEASE_PLAYLIST_RECIPIENTS_KEY, parse_env_file  # type: ignore
     from version import get_version  # type: ignore
 
 RETENTION_DAYS = 3
@@ -425,12 +426,44 @@ def _env_summary() -> str:
         return ""
     items = []
     for k, v in kv_list:
-        if _SECRET_ENV_KEYS.search(k):
+        if k == NETEASE_PLAYLIST_RECIPIENTS_KEY or _SECRET_ENV_KEYS.search(k):
             continue
         value = str(v).strip()
         if value:
             items.append(f"{k}={redact(f'{k}={value}').split('=', 1)[-1][:60]}")
     return " ".join(items)[:600]
+
+
+# 出网代理与证书覆盖变量：值里可能有账号密码或证书文件路径，环境快照只记变量名。
+_PROXY_ENV_NAMES = ("http_proxy", "https_proxy", "all_proxy")
+_CA_OVERRIDE_KEYS = ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE")
+
+
+def _outbound_proxy_names() -> str:
+    """已设置的出网代理环境变量名（不区分大小写，逗号分隔）；没有则返回 none。
+
+    NO_PROXY 只声明例外，不代表走了代理，不记录。"""
+    names = sorted(
+        key for key in os.environ
+        if key.lower() in _PROXY_ENV_NAMES and (os.environ.get(key) or "").strip()
+    )
+    return ",".join(names) if names else "none"
+
+
+def _ca_override_names() -> str:
+    """已设置的证书覆盖环境变量名（逗号分隔）；没有则返回 none。只记名字，不记路径。"""
+    names = sorted(key for key in _CA_OVERRIDE_KEYS if (os.environ.get(key) or "").strip())
+    return ",".join(names) if names else "none"
+
+
+def _ipv6_global_count() -> str:
+    """全局范围 IPv6 地址数量；系统没有 ip 命令时返回 unknown。
+
+    取图客户端可能优先走 IPv6；记录地址数量便于判断是否属于 IPv6 出口不通。"""
+    if shutil.which("ip") is None:
+        return "unknown"
+    out = _run(["ip", "-o", "-6", "addr", "show", "scope", "global"])
+    return str(sum(1 for line in out.splitlines() if "inet6 " in line))
 
 
 def env_snapshot_lines(context: str = "host") -> list[str]:
@@ -446,6 +479,10 @@ def env_snapshot_lines(context: str = "host") -> list[str]:
     lines.append(f"[env] hostname={socket.gethostname()}")
     addrs = _ip_addrs()
     lines.append(f"[env] addrs={' '.join(addrs) if addrs else 'unknown'}")
+    # 出网代理、证书覆盖只记变量名；IPv6 地址数用于判断取图是否走了不通的 IPv6 出口。
+    lines.append(f"[env] outbound_proxy={_outbound_proxy_names()}")
+    lines.append(f"[env] ca_override={_ca_override_names()}")
+    lines.append(f"[env] ipv6_global={_ipv6_global_count()}")
     if context == "host":
         lines.append(f"[env] fnos_gateway_ports={_gateway_ports()}")
         lines.append(f"[env] trim_music={' '.join(_trim_music_state())}")

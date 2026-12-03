@@ -212,13 +212,21 @@ def _no_real_musicdl(monkeypatch):
 
 
 def test_search_one_source_skips_timeout_for_conflicting_sources(monkeypatch):
-    """已知源（Soda）不再收到 timeout；其余源仍保留超时预算。"""
+    """平台自身代码存在超时冲突时不再注入 timeout；不冲突的平台保留超时预算。
+
+    #157：冲突平台不再靠人工名单。判定结果在这里由替身给出，只验证
+    「判定 → 是否注入」的接线；真实平台代码另由
+    test_pinned_musicdl_timeout_conflicts_match_investigation 核对。
+    """
     captured = {}
 
     def factory(source, cfg, overrides):
         captured.update({"source": source, "cfg": cfg, "overrides": overrides})
         return _FakeClient(ok=True)
 
+    monkeypatch.setattr(search_core, "_detect_timeout_conflict",
+                        lambda source: source in ("SodaMusicClient", "KuwoMusicClient"))
+    monkeypatch.setattr(search_core, "_TIMEOUT_CONFLICT_CACHE", {})
     monkeypatch.setattr(search_core, "_build_client", factory)
     search_core.search_one_source("SodaMusicClient", "晴天", 10)
     assert captured["overrides"] == {}
@@ -227,7 +235,109 @@ def test_search_one_source_skips_timeout_for_conflicting_sources(monkeypatch):
 
     captured.clear()
     search_core.search_one_source("KuwoMusicClient", "晴天", 10)
+    # 酷我的 7 个第三方兜底解析调用自带 timeout（musicdl 2.14.2），注入会让它们静默失效
+    assert captured["overrides"] == {}
+
+    captured.clear()
+    search_core.search_one_source("MiguMusicClient", "晴天", 10)
     assert "timeout" in captured["overrides"]
+
+
+def test_timeout_conflict_detector_reads_syntax_tree():
+    """冲突判定看语法树：同一处调用里既有显式 timeout 又有 ** 展开才算冲突。"""
+    import ast
+    detect = search_core._module_has_timeout_conflict
+    conflict = ("def send(url, **request_overrides):\n"
+                "    requests.get(url, headers={}, timeout=10, **request_overrides)\n")
+    # 库里的长调用经常跨行，判定不能依赖单行文本
+    multiline = ("def send(url, **request_overrides):\n"
+                 "    requests.post(\n        url, data={}, timeout=30,\n"
+                 "        **request_overrides)\n")
+    # 显式 timeout 与 ** 展开分属两处调用：运行时不会重复关键字，不算冲突
+    separate = ("def send(url, **request_overrides):\n"
+                "    requests.get(url, timeout=10)\n"
+                "    requests.get(url, **request_overrides)\n")
+    assert detect(ast.parse(conflict)) is True
+    assert detect(ast.parse(multiline)) is True
+    assert detect(ast.parse(separate)) is False
+    assert detect(ast.parse("value = 1\n")) is False
+
+
+def _register_fake_musicdl_sources(monkeypatch, builder):
+    """把假的 musicdl.modules.sources 注册表放进 sys.modules，供判定函数读取。"""
+    sources_pkg = types.ModuleType("musicdl.modules.sources")
+    sources_pkg.MusicClientBuilder = builder
+    monkeypatch.setitem(sys.modules, "musicdl", types.ModuleType("musicdl"))
+    monkeypatch.setitem(sys.modules, "musicdl.modules", types.ModuleType("musicdl.modules"))
+    monkeypatch.setitem(sys.modules, "musicdl.modules.sources", sources_pkg)
+
+
+def test_timeout_conflict_detector_reads_real_module_source(tmp_path, monkeypatch):
+    """能读到源码时按源码判定：不冲突的平台继续注入 timeout，并缓存判定结果。"""
+    import importlib.util
+    source_file = tmp_path / "fake_client_mod.py"
+    source_file.write_text(
+        "class FakeMusicClient:\n"
+        "    def search(self, url, **request_overrides):\n"
+        "        return self.get(url, **request_overrides)\n",
+        encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("fake_client_mod", source_file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    # inspect 依靠 sys.modules 找到类所在的文件，这里补上与真实导入一致的状态
+    monkeypatch.setitem(sys.modules, "fake_client_mod", module)
+    _register_fake_musicdl_sources(monkeypatch, types.SimpleNamespace(
+        REGISTERED_MODULES={"FakeMusicClient": module.FakeMusicClient}))
+    monkeypatch.setattr(search_core, "_TIMEOUT_CONFLICT_CACHE", {})
+    assert search_core.source_conflicts_timeout("FakeMusicClient") is False
+    assert search_core.request_overrides_for("FakeMusicClient") == {
+        "timeout": search_core.CFG["request_timeout"]}
+    assert search_core._TIMEOUT_CONFLICT_CACHE == {"FakeMusicClient": False}
+
+
+def test_timeout_conflict_detector_fails_closed_without_source(monkeypatch):
+    """读不到平台源码时按冲突处理：宁可不注入，也不冒重复关键字异常的险。"""
+    # object 是内建类，没有可读的源码文件，等价于「只有字节码或源码不可读」
+    _register_fake_musicdl_sources(monkeypatch, types.SimpleNamespace(
+        REGISTERED_MODULES={"XMusicClient": object}))
+    monkeypatch.setattr(search_core, "_TIMEOUT_CONFLICT_CACHE", {})
+    assert search_core.source_conflicts_timeout("XMusicClient") is True
+    assert search_core.request_overrides_for("XMusicClient") == {}
+    # 平台不在注册表里时同样保守
+    monkeypatch.setattr(search_core, "_TIMEOUT_CONFLICT_CACHE", {})
+    assert search_core.source_conflicts_timeout("UnknownMusicClient") is True
+
+
+def _pinned_source_modules():
+    """返回固定 wheel（或源码副本）里全部平台模块的 (模块名, 源码文本)。
+
+    固定 wheel 优先，其次 FNMUSIC_MUSICDL_SOURCES 指向的源码副本；两者都没有时跳过。
+    只读文本，不导入也不执行包内代码。
+    """
+    wheel = _wheel_candidates()
+    if wheel is not None:
+        with zipfile.ZipFile(wheel) as zf:
+            names = sorted(n for n in zf.namelist()
+                           if n.startswith("musicdl/modules/sources/") and n.endswith(".py"))
+            return [(name.rsplit("/", 1)[-1][:-3], zf.read(name).decode("utf-8")) for name in names]
+    root = _sample_source_root()
+    if root is not None:
+        folder = root / "musicdl" / "modules" / "sources"
+        return [(path.stem, path.read_text(encoding="utf-8"))
+                for path in sorted(folder.glob("*.py"))]
+    pytest.skip("无固定 wheel 与源码副本；跳过真实平台模块核对")
+
+
+def test_pinned_musicdl_timeout_conflicts_match_investigation():
+    """musicdl 2.14.2 全部平台模块的冲突清单必须与 #157 调查一致；上游升级后变化时强制复核。"""
+    import ast
+    modules = _pinned_source_modules()
+    conflicts = {name for name, text in modules
+                 if search_core._module_has_timeout_conflict(ast.parse(text))}
+    assert conflicts == {"deezer", "joox", "kugou", "kuwo", "netease",
+                         "qobuz", "qq", "soda", "spotify", "youtube"}
+    # 默认白名单里的咪咕不冲突，继续接收 timeout；酷我的兜底解析调用冲突
+    assert "migu" not in conflicts and "kuwo" in conflicts
 
 
 def test_search_official_passes_only_whitelist_and_keyword(monkeypatch):
@@ -285,7 +395,8 @@ def test_run_official_search_task_filters_and_keeps_whitelist_order(monkeypatch)
         lambda entry: emitted.append(entry))
     # 白名单顺序（migu 在前）；试听/无直链被初筛挡掉；无探活阶段
     assert [e[0]["id"] for e in emitted] == ["migu:2", "kuwo:1"]
-    assert result == {"count": 2, "partial": False}
+    # 返回值多了 diag（#157 的阶段计数），这里只核对对外契约的两个字段
+    assert {key: result[key] for key in ("count", "partial")} == {"count": 2, "partial": False}
 
 
 def test_worker_does_not_use_global_socket_timeout(monkeypatch):
@@ -877,6 +988,93 @@ def test_run_search_task_reports_probe_stage_error(monkeypatch):
             {"source": "KuwoMusicClient", "keyword": "k", "fetch_size": 1, "limit": 1,
              "budget_s": 5.0}, lambda entry: None, on_stage=stages.append)
     assert stages[-1] == "probe"
+
+
+def test_run_search_task_reports_stage_counts(monkeypatch):
+    """#157：任务返回值带计数与耗时，能区分库返回、初筛通过、探活通过三个数量。"""
+    monkeypatch.setattr(search_core, "search_one_source",
+                        lambda *a, **k: [_FakeSongInfo() for _ in range(4)])
+    probes = []
+    monkeypatch.setattr(search_core, "probe_playable_sync",
+                        lambda url, headers: probes.append(url) or True)
+    stages = []
+    result = search_core.run_search_task(
+        {"source": "KuwoMusicClient", "keyword": "k", "fetch_size": 4, "limit": 10,
+         "budget_s": 5.0}, lambda entry: None, on_stage=stages.append)
+    assert result["count"] == 4
+    diag = result["diag"]
+    assert (diag["sdk_items"], diag["candidates"], diag["confirmed"]) == (4, 4, 4)
+    assert diag["search_ms"] >= 0 and diag["probe_ms"] >= 0
+    assert stages == ["search", "probe"]
+    assert len(probes) == 4
+
+
+@pytest.mark.parametrize("songs, probe_ok, expected", [
+    ([], True, {"sdk_items": 0, "candidates": 0, "confirmed": 0}),
+    ([_FakeSongInfo(ext="ncm")], True, {"sdk_items": 1, "candidates": 0, "confirmed": 0}),
+    ([_FakeSongInfo()], False, {"sdk_items": 1, "candidates": 1, "confirmed": 0}),
+])
+def test_run_search_task_empty_result_says_where_it_stopped(monkeypatch, songs, probe_ok, expected):
+    """三种 0 结果各有自己的计数：库没返回、初筛挡掉、探活没过。"""
+    monkeypatch.setattr(search_core, "search_one_source", lambda *a, **k: songs)
+    monkeypatch.setattr(search_core, "probe_playable_sync", lambda url, headers: probe_ok)
+    result = search_core.run_search_task(
+        {"source": "KuwoMusicClient", "keyword": "k", "fetch_size": 1, "limit": 1,
+         "budget_s": 5.0}, lambda entry: None)
+    assert result["count"] == 0
+    assert result["partial"] is False
+    assert {key: result["diag"][key] for key in expected} == expected
+
+
+def test_run_official_search_task_reports_per_source_counts(monkeypatch):
+    """官方聚合：诊断按平台给出库返回数与确认数，用来区分「没返回」和「被挡掉」。"""
+    library_result = {"KuwoMusicClient": [_FakeSongInfo(), _FakeSongInfo(ext="ncm")],
+                      "MiguMusicClient": []}
+    monkeypatch.setattr(search_core, "search_official", lambda sources, keyword: library_result)
+    diag = search_core.run_official_search_task(
+        {"sources": ["KuwoMusicClient", "MiguMusicClient"], "keyword": "k"},
+        lambda entry: None)["diag"]
+    assert diag["sources"] == {"KuwoMusicClient": {"sdk_items": 2, "confirmed": 1},
+                               "MiguMusicClient": {"sdk_items": 0, "confirmed": 0}}
+    assert diag["probe_ms"] == 0 and diag["search_ms"] >= 0
+
+
+def test_worker_result_carries_whitelisted_diag(tmp_path, monkeypatch):
+    """真实 worker 进程：result 带 stage 上报与计数诊断，歌名与地址不进诊断。"""
+    package = tmp_path / "musicdl"
+    package.mkdir()
+    # 假的 musicdl 包：search 返回一首歌，探活地址指向本机没有服务监听的端口 1
+    (package / "__init__.py").write_text(
+        "class _Song:\n"
+        "    def __init__(self):\n"
+        "        self.source = 'KuwoMusicClient'; self.identifier = '1'; self.song_name = 'fixture song'\n"
+        "        self.singers = 'singer'; self.album = 'album'; self.duration_s = 200; self.ext = 'mp3'\n"
+        "        self.file_size_bytes = 4096; self.cover_url = ''\n"
+        "        self.download_url = 'http://127.0.0.1:1/none.mp3'\n"
+        "        self.default_download_headers = {}; self.default_download_cookies = {}\n"
+        "        self.lyric = ''; self.protocol = 'HTTP'; self.raw_data = {}\n"
+        "        self.bitrate = None; self.codec = None; self.samplerate = None; self.channels = None\n"
+        "        self.download_url_status = {}\n"
+        "class MusicClient:\n"
+        "    def __init__(self, **kwargs):\n"
+        "        pass\n"
+        "    def search(self, keyword):\n"
+        "        return {'KuwoMusicClient': [_Song()]}\n"
+        "class musicdl:\n"
+        "    MusicClient = MusicClient\n",
+        encoding="utf-8")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path) + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    lines, _ = _run_worker(json.dumps({
+        "op": "search", "source": "KuwoMusicClient", "keyword": "fixture",
+        "fetch_size": 1, "limit": 1, "song_id": None, "budget_s": 5.0,
+    }))
+    assert [msg["stage"] for msg in lines if msg.get("type") == "stage"] == ["search", "probe"]
+    results = [msg for msg in lines if msg.get("type") == "result"]
+    assert len(results) == 1, lines
+    diag = results[0]["diag"]
+    assert set(diag) == {"sdk_items", "candidates", "confirmed", "search_ms", "probe_ms"}
+    assert (diag["sdk_items"], diag["candidates"], diag["confirmed"]) == (1, 1, 0)
+    assert "fixture song" not in json.dumps(lines, ensure_ascii=False)
 
 
 # ------------------------------------------------- 6. 空结果不算平台永久故障

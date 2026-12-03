@@ -2,7 +2,7 @@
 # scripts/update_lxserver.sh - 更新或预下载 lxserver release 包
 # 用法:
 #   ./scripts/update_lxserver.sh [TAG] [CACHE_DIR]
-#   例如: ./scripts/update_lxserver.sh v2.2.0
+#   例如: ./scripts/update_lxserver.sh v2.2.1
 # 说明:
 #   - 预编译包默认保存在打包构建缓存目录 packaging/fpk/.build/cache/ 中（已被 gitignore），
 #     确保本项目源码树保持纯净，不携带任何二进制预编译包；
@@ -28,12 +28,13 @@ if [ -f "${VERSION_FILE}" ]; then
 fi
 
 if [ -z "${TARGET_TAG}" ]; then
-    TARGET_TAG="${LXSERVER_TAG:-v2.2.0}"
+    TARGET_TAG="${LXSERVER_TAG:-v2.2.1}"
     EXPECTED_SHA="${LXSERVER_SHA256:-}"
 else
     # 已核实发行包的摘要固定在此处；未知 tag 只允许下载后记录计算值。
     case "${TARGET_TAG}" in
         v2.2.0) EXPECTED_SHA="a4bf30a6f3e9437961cbbcba1eb4b88cbe6737c485a2b5a00b72e4e4580ba9d8" ;;
+        v2.2.1) EXPECTED_SHA="763bfcd6bd7ac0d23dfe3b8be420cc5a5956f30517d8a016a4ca1e0ec59314b8" ;;
         *) EXPECTED_SHA="" ;;
     esac
 fi

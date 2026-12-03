@@ -9,7 +9,8 @@ import pytest
 # 确保能 import 同目录下的 hardening
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from hardening import AdaptiveTimeout, SearchCache, SourceBreaker, SingleFlight, SourceBulkhead, SourceBusy
+from hardening import (AdaptiveTimeout, SearchCache, SourceBreaker, SingleFlight, SourceBulkhead,
+                       SourceBusy, sanitize_diag)
 
 
 class TestSearchCache:
@@ -358,3 +359,33 @@ class TestSingleFlight:
             assert call_count == 2
 
         asyncio.run(main())
+
+
+class TestSanitizeDiag:
+    """#157：阶段诊断只放行非负整数计数，任何自由文本都必须丢弃。"""
+
+    def test_keeps_only_non_negative_integers(self):
+        assert sanitize_diag({"sdk_items": 4, "candidates": 2, "confirmed": 0,
+                              "search_ms": 12, "probe_ms": 30}) == {
+            "sdk_items": 4, "candidates": 2, "confirmed": 0, "search_ms": 12, "probe_ms": 30}
+
+    def test_drops_free_form_text_negative_and_bool(self):
+        # bool 是 int 的子类，必须排除；负数与字符串一律丢弃
+        dirty = {"sdk_items": "SECRET https://credential.invalid/x", "confirmed": True,
+                 "search_ms": -1, "keyword": "晴天",
+                 "url": "https://cdn.example/a.mp3?token=SECRET"}
+        assert sanitize_diag(dirty) == {}
+
+    def test_official_per_source_counts_are_one_level_deep(self):
+        diag = {"sources": {
+            "KuwoMusicClient": {"sdk_items": 2, "confirmed": 1, "token": "SECRET"},
+            "MiguMusicClient": {"confirmed": 0},
+            "": {"sdk_items": 1}, "x" * 65: {"sdk_items": 1},
+            7: {"sdk_items": 1}, "bad": "SECRET"}}
+        assert sanitize_diag(diag) == {
+            "sources": {"KuwoMusicClient": {"sdk_items": 2, "confirmed": 1},
+                        "MiguMusicClient": {"confirmed": 0}}}
+
+    def test_non_dict_input_becomes_empty(self):
+        assert sanitize_diag("SECRET") == {}
+        assert sanitize_diag(None) == {}

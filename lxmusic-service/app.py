@@ -2517,8 +2517,24 @@ async def public_playlist_tracks(
     source: str = Query(...),
     kind: str = Query("playlist", pattern="^(playlist|chart)$"),
 ):
-    async with asyncio.timeout(60):
-        return await _public_playlist_tracks(playlist_id, source, kind)
+    started = time.monotonic()
+    result = "error"
+    tracks = 0
+    try:
+        async with asyncio.timeout(60):
+            payload = await _public_playlist_tracks(playlist_id, source, kind)
+        result = "ok"
+        tracks = len(payload.get("data") or [])
+        return payload
+    except ValueError:
+        # 来源不支持：保持原有 400 口径（全局 ValueError 处理器）。
+        result = "bad_request"
+        raise
+    finally:
+        # 诊断：曲目请求的来源、类型、耗时与结果，供代理侧排查榜单加载慢或失败。
+        fn_diag(logger, "public_tracks", source=source, kind=kind,
+                id=urllib.parse.unquote(playlist_id)[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result, tracks=tracks)
 
 
 async def _public_playlist_tracks(playlist_id: str, source: str, kind: str):
@@ -2578,8 +2594,68 @@ async def _public_playlist_tracks(playlist_id: str, source: str, kind: str):
     return {"ok": True, "data": items[:1000], "total": len(items), "truncated": truncated}
 
 
-@app.get("/api/v1/public-playlists/{playlist_id}")
-async def public_playlist(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+# 公共榜单封面：lxserver 的榜单列表接口只返回 id/name/bangid，榜单摘要本身没有
+# 封面地址。封面改为取榜单第一页里第一首带专辑封面的歌曲，结果缓存 30 分钟。
+# 失败后该平台进入 120 秒冷却，冷却期内的封面请求不再访问 lxserver，
+# 避免 lxserver 不可用时反复占用该平台的请求锁。
+_CHART_COVER_TTL_S = 30 * 60.0
+_CHART_COVER_COOLDOWN_S = 120.0
+_CHART_COVER_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_CHART_COVER_COOLDOWN: dict[str, float] = {}
+
+
+async def chart_cover(source: str, board_id: str) -> str:
+    """榜单封面地址：榜单第一页里第一首带专辑封面的歌曲封面，没有则返回空串。
+
+    上游失败时抛出异常，并让该平台进入冷却。"""
+    key = (source, board_id)
+    hit = _CHART_COVER_CACHE.get(key)
+    if hit and time.monotonic() < hit[1]:
+        return hit[0]
+    if time.monotonic() < _CHART_COVER_COOLDOWN.get(source, 0.0):
+        return ""
+    try:
+        async with asyncio.timeout(20):
+            rows = await LXSERVER.get_leaderboard_list(source, board_id, page=1, strict=True)
+    except Exception:
+        _CHART_COVER_COOLDOWN[source] = time.monotonic() + _CHART_COVER_COOLDOWN_S
+        raise
+    cover = ""
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and str(row.get("cover_url") or "").strip():
+            cover = str(row["cover_url"]).strip()
+            break
+    _CHART_COVER_CACHE[key] = (cover, time.monotonic() + _CHART_COVER_TTL_S)
+    return cover
+
+
+@app.get("/api/v1/public-playlists/{playlist_id}/cover")
+async def public_playlist_cover(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+    """公共歌单封面地址。榜单返回第一首带封面歌曲的专辑图；普通歌单的封面随摘要
+    下发，这里返回空地址。上游失败返回 502，不回显上游正文。"""
+    started = time.monotonic()
+    raw_id = urllib.parse.unquote(playlist_id)
+    src = _public_source(source)
+    result = "not_chart"
+    error = ""
+    try:
+        if kind == "chart":
+            cover = await chart_cover(src, raw_id)
+            result = "hit" if cover else "empty"
+            return {"ok": True, "data": {"cover_url": cover}}
+        return {"ok": True, "data": {"cover_url": ""}}
+    except Exception as exc:
+        result = "error"
+        error = type(exc).__name__
+        return JSONResponse(status_code=502, content={"ok": False, "error": "chart cover unavailable"})
+    finally:
+        # 诊断：封面请求的来源、榜单 id、耗时与结果，供代理侧排查榜单封面取不到的原因。
+        fn_diag(logger, "public_cover", source=src, kind=kind, id=raw_id[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result, exc=error or "-")
+
+
+async def _public_playlist_summary(playlist_id: str, source: str, kind: str) -> dict:
+    """公共歌单摘要：榜单取榜单列表里的条目，普通歌单取歌单详情。"""
     src = _public_source(source)
     raw_id = urllib.parse.unquote(playlist_id)
     if kind == "chart":
@@ -2597,6 +2673,25 @@ async def public_playlist(playlist_id: str, source: str = Query(...), kind: str 
     if not summary["name"]:
         summary["name"] = raw_id
     return {"ok": True, "data": summary}
+
+
+@app.get("/api/v1/public-playlists/{playlist_id}")
+async def public_playlist(playlist_id: str, source: str = Query(...), kind: str = Query("playlist", pattern="^(playlist|chart)$")):
+    started = time.monotonic()
+    result = "error"
+    try:
+        payload = await _public_playlist_summary(playlist_id, source, kind)
+        result = "ok"
+        return payload
+    except ValueError:
+        # 来源不支持或榜单 id 不在榜单列表里：保持原有 400 口径（全局 ValueError 处理器）。
+        result = "bad_request"
+        raise
+    finally:
+        # 诊断：摘要请求的来源、类型、耗时与结果，供代理侧排查卡片缺失或加载慢。
+        fn_diag(logger, "public_summary", source=source, kind=kind,
+                id=urllib.parse.unquote(playlist_id)[:40],
+                ms=int((time.monotonic() - started) * 1000), result=result)
 
 
 def _meta_query(title: str, artist: str, album: str, duration: float, cover: str) -> dict:
@@ -3070,14 +3165,17 @@ async def _find_lxserver_source(*, by_id: str = "", by_name: str = "", by_url: s
 async def source_upload(body: UploadBody):
     """落盘并导入上传的自定义源脚本。
 
-    lxserver 以脚本 @name 生成唯一 id 并落盘到 _open 目录；同一脚本重复上传时
-    lxserver 报"已存在"，此时复用已有源（多源列表场景下再次添加同名脚本是正常操作）。
+    lxserver 以脚本 @name 生成唯一 id 并落盘到 _open 目录。同 ID 已存在时：
+    内容相同则复用已有源（多源列表场景下再次添加同名脚本是正常操作）；内容不同
+    则就地更新为新版本（启用中的源随即切到新进程），响应带 replaced/previous_version。
+    不支持替换的客户端仍报"已存在"，此时回退复用已有源。
     """
     # 提取脚本头部元数据（lxserver 返回的 metadata 为准，此处作兜底与匹配用）
     name = _parse_script_head_meta(body.script).get("name") or body.filename
 
     try:
-        res = await LXSERVER.upload_custom_source(body.filename, body.script)
+        res = await LXSERVER.upload_custom_source(
+            body.filename, body.script, replace_existing=True)
     except Exception as exc:
         if isinstance(exc, UnsafeVmRequired):
             return _unsafe_vm_response(exc)
@@ -3120,19 +3218,26 @@ async def source_upload(body: UploadBody):
     source_id = str(res.get("id") or "") or name
     meta = res.get("metadata") or {}
     path = _lx_source_fs_path(source_id)
-    # 同名脚本重新上传可能被 lxserver 覆盖（换接口/密钥），已缓存直链不再可信
+    replaced = bool(res.get("replaced"))
+    # 同名脚本重新上传会覆盖旧内容（换接口/密钥），已缓存直链不再可信
     _url_cache_reset()
-    return {
-        "ok": True,
-        "data": {
-            "path": path,
-            "url": f"file://{path}",
-            "meta": {
-                "name": meta.get("name") or name,
-                "version": meta.get("version") or "1.0.0",
-            },
+    if replaced:
+        # 脚本已换，旧脚本累积的失败熔断状态不再适用
+        _CHAIN_HEALTH.clear()
+    data = {
+        "path": path,
+        "url": f"file://{path}",
+        "meta": {
+            "name": meta.get("name") or name,
+            "version": meta.get("version") or "1.0.0",
         },
     }
+    if replaced:
+        data["replaced"] = True
+        data["previous_version"] = str(res.get("previousVersion") or "")
+        # 替换前该源处于启用状态时，新脚本已成为当前运行进程
+        data["running"] = bool(res.get("running"))
+    return {"ok": True, "data": data}
 
 
 @app.post("/api/v1/source")

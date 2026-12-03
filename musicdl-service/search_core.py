@@ -8,6 +8,7 @@
 网络预算完全依赖父进程的进程级回收（TERM/KILL worker），不使用
 socket.setdefaulttimeout 这类进程全局副作用。
 """
+import ast
 import logging
 import os
 import time
@@ -57,8 +58,61 @@ TRIAL_MARKERS = (
 # 例如 modules/sources/soda.py 第 87/105/109/111 行形如：
 #     requests.post(url, ..., timeout=10, **request_overrides)
 # 项目再注入同名 timeout 会触发 Python 重复关键字 TypeError，因此这些源不再注入。
-# 其余源没有这个冲突，保留明确的超时，避免上游调用无限悬挂。
+# 这是静态基线：即使读不到库源码（例如只有字节码），也保证这些源不被注入。
 SOURCES_WITH_CONFLICTING_TIMEOUT = frozenset({"SodaMusicClient"})
+
+# 平台 → 是否存在超时冲突 的判定缓存；每个 worker 进程对每个平台只判定一次
+_TIMEOUT_CONFLICT_CACHE: dict = {}
+
+
+def _module_has_timeout_conflict(tree: "ast.AST") -> bool:
+    """语法树里是否有同一处调用「既写了显式 timeout 关键字，又展开 **kwargs」。
+
+    f(timeout=10, **request_overrides) 这种写法，外部再经 request_overrides 传 timeout
+    就是 Python 的重复关键字 TypeError。语法树里 ** 展开对应的 keyword.arg 是 None，
+    所以判定不受换行与注释影响。只可能偏保守（多判成冲突），不会漏判。
+    """
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        names = [keyword.arg for keyword in node.keywords]
+        if None in names and "timeout" in names:
+            return True
+    return False
+
+
+def _detect_timeout_conflict(source: str) -> bool:
+    """读取平台类所在模块的源码并判定；读不到或解析失败一律按冲突处理（不注入）。"""
+    import inspect
+
+    try:
+        from musicdl.modules.sources import MusicClientBuilder
+        client_cls = MusicClientBuilder.REGISTERED_MODULES[source]
+        path = inspect.getsourcefile(client_cls)
+        if not path:
+            return True
+        with open(path, encoding="utf-8") as fp:
+            return _module_has_timeout_conflict(ast.parse(fp.read()))
+    except Exception:  # noqa: BLE001 库缺失、源码不可读、语法错误都走保守分支
+        return True
+
+
+def source_conflicts_timeout(source: str) -> bool:
+    """判断某个平台能否安全接收外部注入的 timeout。
+
+    #157 调查：musicdl 2.14.2 不只 Soda 这样写。酷我、酷狗、QQ、网易云等 10 个
+    平台模块的第三方兜底解析接口几乎每处都带 timeout=10/20/30，再展开
+    **request_overrides。项目注入同名 timeout 后，这些调用在库内部抛出
+    TypeError 并被库吞掉，表现就是兜底解析通道静默失效。这里按平台真实代码
+    判定，不再依赖人工维护的名单。
+    """
+    if source in SOURCES_WITH_CONFLICTING_TIMEOUT:
+        return True
+    cached = _TIMEOUT_CONFLICT_CACHE.get(source)
+    if cached is None:
+        cached = _detect_timeout_conflict(source)
+        _TIMEOUT_CONFLICT_CACHE[source] = cached
+    return cached
 
 # SongInfo.protocol 只有 HTTP / HLS 两种取值；其它协议需要专门客户端，不是裸媒体。
 DIRECT_PLAY_PROTOCOLS = frozenset({"HTTP"})
@@ -298,13 +352,14 @@ def _download_request_headers(song) -> dict:
 
 
 def request_overrides_for(source: str) -> dict:
-    """构造传给 musicdl 的 requests_overrides：冲突源不再注入 timeout。
+    """构造传给 musicdl 的 requests_overrides：存在冲突的平台不再注入 timeout。
 
     musicdl 2.14.2 的部分源在自己的 requests 调用里写了显式 `timeout=10`
     再展开 `**request_overrides`；外部再传同名 timeout 会触发 Python
-    重复关键字 TypeError，使整次搜索在一次调用里炸掉。
+    重复关键字 TypeError。冲突与否按平台模块的真实代码判定
+    （见 source_conflicts_timeout），不只看静态名单。
     """
-    if source in SOURCES_WITH_CONFLICTING_TIMEOUT:
+    if source_conflicts_timeout(source):
         return {}
     return {"timeout": CFG["request_timeout"]}
 
@@ -368,22 +423,41 @@ def search_official(sources: list, keyword: str) -> dict:
     return result if isinstance(result, dict) else {}
 
 
+def _diag(sdk_items: int, candidates: int, confirmed: int, search_ms: int, probe_ms: int) -> dict:
+    """阶段诊断：只有计数与耗时。
+
+    用来区分三种 0 结果：库没返回（sdk_items=0）、候选被初筛挡掉
+    （sdk_items>0 且 candidates=0）、探活没过（candidates>0 且 confirmed=0）。
+    不放关键词、歌名、地址或任何自由文本。
+    """
+    return {"sdk_items": int(sdk_items), "candidates": int(candidates),
+            "confirmed": int(confirmed), "search_ms": int(search_ms),
+            "probe_ms": int(probe_ms)}
+
+
 def run_official_search_task(task: dict, emit) -> dict:
     """执行官方聚合搜索任务：一次库调用 → 归一化初筛 → 确认一首上交一首。
 
     与 run_search_task 的差异：不做直链探活（探活是旧版自研聚合的行为，
     新版交由官方聚合）。库内部把单站异常吞成该站空列表，这里不伪造每站
     错误；按请求白名单顺序展开结果，库内部 set() 打乱的顺序不外泄。
+    返回值带 diag：按平台的「库返回数 / 确认数」与整次库调用耗时，供父进程
+    区分「库对这一站没返回」和「有返回但被初筛挡掉」。
     """
     sources = [str(s or "").strip() for s in (task.get("sources") or []) if str(s or "").strip()]
     keyword = str(task.get("keyword") or "")
+    started = time.monotonic()
     try:
         result = search_official(sources, keyword)
     except BaseException as exc:  # noqa: BLE001 统一转成带阶段的搜索异常
         raise SearchStageError(exc) from exc
+    search_ms = int((time.monotonic() - started) * 1000)
     count = 0
+    per_source: dict = {}
     for source in sources:
-        for song in result.get(source) or []:
+        songs = result.get(source) or []
+        confirmed = 0
+        for song in songs:
             if not song:
                 continue
             item = normalize(song, keyword)
@@ -393,7 +467,10 @@ def run_official_search_task(task: dict, emit) -> dict:
             lyric = str(getattr(song, "lyric", "") or "")
             emit([item, headers, lyric])
             count += 1
-    return {"count": count, "partial": False}
+            confirmed += 1
+        per_source[source] = {"sdk_items": len(songs), "confirmed": confirmed}
+    return {"count": count, "partial": False,
+            "diag": {"search_ms": search_ms, "probe_ms": 0, "sources": per_source}}
 
 
 def _looks_like_media(sample: bytes, content_type: str) -> bool:
@@ -537,8 +614,9 @@ def run_search_task(task: dict, emit, on_stage=None) -> dict:
     """执行一个搜索任务：搜索 → 归一化初筛 → 并行探活，确认一首上交一首。
 
     emit(entry) 的 entry 是 [item, download_headers, lyric]（JSON 行协议里的
-    数组形态）。返回 {"count": n, "partial": bool}；partial=True 表示探活
-    没在预算内跑完（父进程收到后不复用本 worker）。
+    数组形态）。返回 {"count": n, "partial": bool, "diag": {...}}；partial=True
+    表示探活没在预算内跑完（父进程收到后不复用本 worker）。diag 只含计数与
+    耗时，见 _diag。
 
     on_stage 可选回调：进入每个阶段时收到阶段名（"search"/"probe"）。失败时
     异常包裹为带阶段的 SearchStageError / ProbeStageError，让 worker 能向上
@@ -552,6 +630,10 @@ def run_search_task(task: dict, emit, on_stage=None) -> dict:
     budget_s = float(task.get("budget_s") or 0)
     deadline = time.monotonic() + budget_s
     stage = "search"
+    # 阶段诊断：记录库调用耗时与库返回条数，进入探活后再记探活耗时
+    started = time.monotonic()
+    search_ms = probe_ms = 0
+    sdk_items = 0
 
     def enter(phase: str):
         nonlocal stage
@@ -560,15 +642,18 @@ def run_search_task(task: dict, emit, on_stage=None) -> dict:
             on_stage(phase)
 
     if deadline is not None and time.monotonic() >= deadline:
-        return {"count": 0, "partial": True}
+        return {"count": 0, "partial": True, "diag": _diag(0, 0, 0, 0, 0)}
+    enter("search")
     try:
         songs = search_one_source(source, keyword, fetch_size)
     except SearchStageError:
         raise
     except BaseException as exc:  # noqa: BLE001 统一转成带阶段的搜索异常
         raise SearchStageError(exc) from exc
+    search_ms = int((time.monotonic() - started) * 1000)
+    sdk_items = len(songs or [])
     candidates = []
-    for song in songs[:fetch_size]:
+    for song in (songs or [])[:fetch_size]:
         if not song:
             continue
         item = normalize(song, keyword)
@@ -580,12 +665,15 @@ def run_search_task(task: dict, emit, on_stage=None) -> dict:
         lyric = str(getattr(song, "lyric", "") or "")
         candidates.append((item, headers, lyric))
     if not candidates:
-        return {"count": 0, "partial": False}
+        return {"count": 0, "partial": False,
+                "diag": _diag(sdk_items, len(candidates), 0, search_ms, probe_ms)}
     if deadline is not None and time.monotonic() >= deadline:
         # 预算已在搜索阶段耗尽：不再起探活，交白卷并标记 partial
-        return {"count": 0, "partial": True}
+        return {"count": 0, "partial": True,
+                "diag": _diag(sdk_items, len(candidates), 0, search_ms, probe_ms)}
 
     enter("probe")
+    probe_started = time.monotonic()
     valid = set()
     partial = False
     futures = {}
@@ -620,4 +708,6 @@ def run_search_task(task: dict, emit, on_stage=None) -> dict:
             thread.join(max(0, join_deadline - time.monotonic()))
         partial = partial or any(thread.is_alive() for thread in pool._threads)
     partial = partial or any(not future.done() for future in futures)
-    return {"count": len(valid), "partial": partial}
+    probe_ms = int((time.monotonic() - probe_started) * 1000)
+    return {"count": len(valid), "partial": partial,
+            "diag": _diag(sdk_items, len(candidates), len(valid), search_ms, probe_ms)}

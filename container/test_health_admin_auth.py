@@ -29,7 +29,8 @@ def test_new_lxserver_config_does_not_authorize_unsafe_vm():
 
 
 @pytest.mark.skipif(not shutil.which('curl'), reason='curl required for real HTTP health check')
-def test_healthcheck_authenticates_lxserver_status_without_logging_password(tmp_path):
+@pytest.mark.parametrize("password_key", ["dotenv", "LXSERVER_ADMIN_PASSWORD", "ADMIN_PASSWORD"])
+def test_healthcheck_authenticates_lxserver_status_without_logging_password(tmp_path, password_key):
     secret = 'fixture-only-admin-password'
     requests = []
 
@@ -52,8 +53,10 @@ def test_healthcheck_authenticates_lxserver_status_without_logging_password(tmp_
     supervisor.write_text('#!/bin/sh\necho "$5 RUNNING pid 1"\n')
     supervisor.chmod(0o755)
     env_file = tmp_path / '.env'
-    env_file.write_text("FNMUSIC_LX_ENABLED=true\nFNMUSIC_WEBUI_ENABLED=false\n"
-                        + 'LXSERVER_ADMIN_PASSWORD=' + secret + '\n')
+    settings = "FNMUSIC_LX_ENABLED=true\nFNMUSIC_WEBUI_ENABLED=false\n"
+    if password_key == "dotenv":
+        settings += f"LXSERVER_ADMIN_PASSWORD={secret}\n"
+    env_file.write_text(settings)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -63,6 +66,9 @@ def test_healthcheck_authenticates_lxserver_status_without_logging_password(tmp_
                    ENV_FLAG_LIB=str(root / 'env_flag.sh'), FNMUSIC_ENV_FILE=str(env_file),
                    LX_SERVER_HEALTH_URL=base + '/api/status', LX_MUSIC_HEALTH_URL=base + '/healthz')
         env.pop('LXSERVER_ADMIN_PASSWORD', None)
+        env.pop('ADMIN_PASSWORD', None)
+        if password_key != "dotenv":
+            env[password_key] = secret
         result = subprocess.run(['sh', str(root / 'healthcheck.sh')], env=env,
                                 capture_output=True, text=True, errors='replace', timeout=15)
         assert result.returncode == 0, result.stderr

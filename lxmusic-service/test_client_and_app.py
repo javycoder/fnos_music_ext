@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import httpx
@@ -876,6 +877,87 @@ def test_public_chart_stops_when_platform_repeats_page(test_app_client, fake_lx)
     assert calls == [1, 2]
 
 
+def _clear_chart_cover_caches(monkeypatch):
+    """榜单封面的缓存与冷却按用例隔离。"""
+    monkeypatch.setattr(lxapp, "_CHART_COVER_CACHE", {})
+    monkeypatch.setattr(lxapp, "_CHART_COVER_COOLDOWN", {})
+
+
+@pytest.fixture
+def summary_capable_lx(fake_lx):
+    """替身客户端补上摘要归一方法；洛雪榜单列表返回两个榜单。"""
+    def normalize(row, source, kind="playlist"):
+        return {"id": str(row.get("bangid") or row.get("id") or ""), "kind": kind, "source": source,
+                "name": row.get("name") or "", "cover_url": "", "track_count": 0,
+                "author": "", "description": "", "updated_at": 0}
+
+    fake_lx.normalize_public_playlist = normalize
+    async def boards(source="kg"):
+        return [
+            {"id": "kg__8888", "name": "TOP500", "bangid": "8888"},
+            {"id": "kg__6666", "name": "飙升榜", "bangid": "6666"},
+        ]
+
+    fake_lx.get_leaderboard_boards = boards
+    return fake_lx
+
+
+def test_public_chart_cover_returns_first_track_cover_and_caches(test_app_client, fake_lx, monkeypatch):
+    """榜单封面取第一页第一首带封面的歌曲；同榜再次请求命中缓存，不再访问 lxserver。"""
+    _clear_chart_cover_caches(monkeypatch)
+    calls = []
+
+    async def first_page(source, board_id, page=1, *, strict=False):
+        calls.append((source, board_id, page, strict))
+        return [{"id": "lx:kg:1", "cover_url": ""}, {"id": "lx:kg:2", "cover_url": "http://img.test/kg2.jpg"}]
+
+    fake_lx.get_leaderboard_list = first_page
+    url = "/api/v1/public-playlists/8888/cover"
+    first = test_app_client.get(url, params={"source": "kg", "kind": "chart"})
+    again = test_app_client.get(url, params={"source": "kg", "kind": "chart"})
+    assert first.status_code == 200
+    assert first.json() == {"ok": True, "data": {"cover_url": "http://img.test/kg2.jpg"}}
+    assert again.json()["data"]["cover_url"] == "http://img.test/kg2.jpg"
+    assert calls == [("kg", "8888", 1, True)]
+
+
+def test_public_chart_cover_failure_cools_down_whole_source(test_app_client, fake_lx, monkeypatch):
+    """上游失败返回 502（不回显上游正文）；冷却期内同平台的其他榜单直接返回空地址。"""
+    _clear_chart_cover_caches(monkeypatch)
+    calls = []
+
+    async def broken(source, board_id, page=1, *, strict=False):
+        calls.append(board_id)
+        raise RuntimeError("lxserver leaderboard list error 500")
+
+    fake_lx.get_leaderboard_list = broken
+    first = test_app_client.get("/api/v1/public-playlists/8888/cover", params={"source": "kg", "kind": "chart"})
+    second = test_app_client.get("/api/v1/public-playlists/6666/cover", params={"source": "kg", "kind": "chart"})
+    assert first.status_code == 502
+    assert first.json() == {"ok": False, "error": "chart cover unavailable"}
+    assert second.status_code == 200 and second.json() == {"ok": True, "data": {"cover_url": ""}}
+    assert calls == ["8888"]
+
+
+def test_public_playlist_requests_emit_diag(summary_capable_lx, test_app_client, monkeypatch, caplog):
+    """公共歌单的摘要、曲目、封面请求各记一条诊断：来源、类型、耗时与结果。"""
+    _clear_chart_cover_caches(monkeypatch)
+
+    async def first_page(source, board_id, page=1, *, strict=False):
+        return [{"id": "lx:kg:1", "cover_url": "http://img.test/kg1.jpg"}] if page == 1 else []
+
+    summary_capable_lx.get_leaderboard_list = first_page
+    params = {"source": "kg", "kind": "chart"}
+    with caplog.at_level(logging.INFO, logger="fnmusic.lxmusic"):
+        assert test_app_client.get("/api/v1/public-playlists/8888", params=params).status_code == 200
+        assert test_app_client.get("/api/v1/public-playlists/8888/tracks", params=params).status_code == 200
+        assert test_app_client.get("/api/v1/public-playlists/8888/cover", params=params).status_code == 200
+    events = [r.message for r in caplog.records if r.message.startswith("[diag] public_")]
+    assert any(m.startswith("[diag] public_summary source=kg kind=chart") and "result=ok" in m for m in events)
+    assert any(m.startswith("[diag] public_tracks source=kg kind=chart") and "result=ok tracks=1" in m for m in events)
+    assert any(m.startswith("[diag] public_cover source=kg") and "result=hit" in m for m in events)
+
+
 def test_same_source_discovery_requests_are_serialized():
     active = 0
     overlapped = False
@@ -980,6 +1062,64 @@ def test_source_management_endpoints(test_app_client, fake_lx, tmp_path, monkeyp
     assert res.json()["ok"] is True
 
 
+def test_source_upload_replaces_same_name_source_and_reports_versions(
+    test_app_client, fake_lx, tmp_path, monkeypatch
+):
+    """同名源再次上传（issue #158）：面板路径要求就地更新，并回传新旧版本号。"""
+    source_dir = tmp_path / "lxserver"
+    monkeypatch.setattr(lxapp, "LXSERVER_DATA_DIR", source_dir.as_posix())
+    seen = []
+
+    async def replace(filename, script, *, replace_existing=False):
+        seen.append(replace_existing)
+        return {"id": "音源.js", "metadata": {"name": "音源", "version": "1.1.0"},
+                "replaced": True, "previousVersion": "1.0.0", "running": True}
+
+    fake_lx.upload_custom_source = replace
+    lxapp._CHAIN_HEALTH["stale"] = {"fails": 9}
+    res = test_app_client.post(
+        "/api/v1/source/upload",
+        json={"filename": "音源1.1 .js", "script": "/*!\n * @name 音源\n * @version 1.1.0\n */\n"},
+    )
+    assert res.status_code == 200
+    assert seen == [True]
+    data = res.json()["data"]
+    assert data["url"] == f"file://{source_dir.as_posix()}/users/source/_open/音源.js"
+    assert data["meta"]["version"] == "1.1.0"
+    assert data["replaced"] is True
+    assert data["previous_version"] == "1.0.0"
+    assert data["running"] is True
+    # 脚本已换，旧脚本累积的失败熔断状态随之作废
+    assert not lxapp._CHAIN_HEALTH
+
+
+def test_source_upload_without_replace_keeps_chain_health(test_app_client, fake_lx, tmp_path, monkeypatch):
+    source_dir = tmp_path / "lxserver"
+    monkeypatch.setattr(lxapp, "LXSERVER_DATA_DIR", source_dir.as_posix())
+    lxapp._CHAIN_HEALTH["kept"] = {"fails": 1}
+    res = test_app_client.post(
+        "/api/v1/source/upload",
+        json={"filename": "my_src.js", "script": "/*!\n * @name MyTest\n */\nconsole.log(1);"},
+    )
+    assert res.status_code == 200
+    assert "replaced" not in res.json()["data"]
+    assert "kept" in lxapp._CHAIN_HEALTH
+    lxapp._CHAIN_HEALTH.clear()
+
+
+def test_source_upload_replace_failure_says_original_is_kept(test_app_client, fake_lx):
+    async def fail(filename, script, *, replace_existing=False):
+        raise RuntimeError("替换同名源失败（source_process_stop_failed），已保留原版本")
+
+    fake_lx.upload_custom_source = fail
+    res = test_app_client.post(
+        "/api/v1/source/upload", json={"filename": "x.js", "script": "/* @name X */"})
+    assert res.status_code == 500
+    body = res.json()
+    assert body["ok"] is False and body["category"] == "download"
+    assert "已保留原版本" in body["error"]
+
+
 def test_source_set_activates_unknown_local_file_by_import(test_app_client, fake_lx, tmp_path):
     """旧数据卷路径（如 /data/lxmusic/uploads）不在 lxserver 列表时自动补导入再激活。"""
     script_path = tmp_path / "legacy_src.js"
@@ -1002,7 +1142,7 @@ def test_upload_classifies_lxserver_unreachable_as_service_error(test_app_client
     """连不上 lxserver 必须报服务不可用，而不是 download（换脚本无效，issue #78）。"""
     import httpx as _httpx
 
-    async def boom(filename, script_content):
+    async def boom(filename, script_content, **kwargs):
         raise _httpx.ConnectError("All connection attempts failed")
 
     fake_lx.upload_custom_source = boom
@@ -1018,7 +1158,7 @@ def test_upload_classifies_lxserver_unreachable_as_service_error(test_app_client
 def test_upload_keeps_download_category_for_real_failures(test_app_client, fake_lx):
     """lxserver 可达但拒绝上传（如脚本不合法）：仍按 download/脚本问题归类。"""
 
-    async def reject(filename, script_content):
+    async def reject(filename, script_content, **kwargs):
         raise RuntimeError("脚本内容不合法")
 
     fake_lx.upload_custom_source = reject
@@ -1026,6 +1166,7 @@ def test_upload_keeps_download_category_for_real_failures(test_app_client, fake_
                                json={"filename": "x.js", "script": "/* @name X */"})
     assert res.status_code == 500
     assert res.json()["category"] == "download"
+    assert "脚本内容不合法" in res.json()["error"]
 
 
 def test_source_set_classifies_lxserver_unreachable(test_app_client, fake_lx):

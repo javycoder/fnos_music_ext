@@ -39,6 +39,57 @@ def is_task_level_error(exc: BaseException) -> bool:
     return isinstance(exc, WorkerTaskError) or getattr(exc, "stage", None) is not None
 
 
+# worker 阶段诊断的白名单：顶层只接受这些非负整数键
+_DIAG_INT_KEYS = ("sdk_items", "candidates", "confirmed", "search_ms", "probe_ms")
+# 官方聚合的按平台计数：每个平台只接受这两个非负整数键
+_DIAG_SOURCE_COUNT_KEYS = ("sdk_items", "confirmed")
+# 平台名作为字典键的长度上限（平台全名形如 KuwoMusicClient，远小于此值）
+_DIAG_MAX_SOURCE_NAME = 64
+# worker 允许上报的阶段名；其它取值按协议损坏处理
+WORKER_STAGES = frozenset({"search", "probe"})
+# 坑位最近一次结局 → 对外的错误类别；complete 与 pending_probes 不是错误
+_LAST_ERROR_BY_REASON = {"timeout": "timeout", "startup_timeout": "startup_timeout",
+                         "overall_deadline": "overall_deadline",
+                         "worker_failed": "worker_failed", "task_failed": "task_failed",
+                         "complete": "", "pending_probes": ""}
+
+
+def _diag_int(value: Any) -> bool:
+    """非负整数才算合法计数；bool 是 int 的子类，要排除。"""
+    return type(value) is int and value >= 0
+
+
+def sanitize_diag(diag: Any) -> dict:
+    """把阶段诊断收敛成白名单结构，丢弃一切自由文本。
+
+    诊断会进入日志与 /healthz，所以顶层只放行非负整数计数与耗时；官方聚合的
+    按平台计数只接受「平台名 → {sdk_items, confirmed}」一层嵌套。worker 发送前
+    与父进程接收后各调用一次：子进程的输出一律不可信。
+    """
+    if not isinstance(diag, dict):
+        return {}
+    out: dict = {}
+    for key in _DIAG_INT_KEYS:
+        if _diag_int(diag.get(key)):
+            out[key] = diag[key]
+    sources = diag.get("sources")
+    if isinstance(sources, dict):
+        cleaned: dict = {}
+        for name, item in sources.items():
+            # 空名与超长名都不是合法平台名：既无法对应到真实平台，也不该进入健康接口
+            if not isinstance(name, str) or not name or len(name) > _DIAG_MAX_SOURCE_NAME:
+                continue
+            if not isinstance(item, dict):
+                continue
+            counts = {key: item[key] for key in _DIAG_SOURCE_COUNT_KEYS
+                      if _diag_int(item.get(key))}
+            if counts:
+                cleaned[name] = counts
+        if cleaned:
+            out["sources"] = cleaned
+    return out
+
+
 class SearchProgress:
     """Bounded per-request handoff, never a cache; close rejects late results."""
 
@@ -117,6 +168,8 @@ class _SubprocessWorker:
         self.ready = False
         self._on_worker_line = on_worker_line
         self._stderr_task = None
+        # worker 最近一次上报的阶段；任务超时被回收后据此判断卡在搜索还是探活
+        self.last_stage = ""
 
     def start_stderr_pump(self):
         if self.proc.stderr is not None:
@@ -152,6 +205,7 @@ class _SubprocessWorker:
         超时抛 asyncio.TimeoutError；进程死亡/流损坏抛 WorkerDead；
         任务级失败（worker 仍健康，可复用）抛 WorkerTaskError。
         """
+        self.last_stage = ""
         if deadline - time.monotonic() <= 0:
             raise asyncio.TimeoutError("worker task budget already exhausted")
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
@@ -190,9 +244,20 @@ class _SubprocessWorker:
                     raise WorkerDead("invalid worker result")
                 if msg["count"] != len(entries):
                     raise WorkerDead("worker entry count mismatch")
+                # 旧 worker 或测试替身可以不带 diag；带了就必须是对象，内容按白名单收敛
+                diag = msg.get("diag", {})
+                if not isinstance(diag, dict):
+                    raise WorkerDead("invalid worker diag")
                 return {"entries": entries,
                         "count": int(msg.get("count") or len(entries)),
-                        "partial": bool(msg.get("partial"))}
+                        "partial": bool(msg.get("partial")),
+                        "diag": sanitize_diag(diag)}
+            elif kind == "stage":
+                # worker 进入新阶段时即时上报；非法阶段名按协议损坏处理
+                stage = msg.get("stage")
+                if type(stage) is not str or stage not in WORKER_STAGES:
+                    raise WorkerDead("invalid worker stage")
+                self.last_stage = stage
             elif kind == "error":
                 raise WorkerTaskError(str(msg.get("error") or "worker task failed"))
             else:
@@ -221,8 +286,14 @@ class _SourceSlot:
     def __init__(self):
         self.busy = False
         self.worker = None
-        self.stats = {"admitted": 0, "ok": 0, "timeouts": 0, "crashed": 0, "task_failed": 0,
-                      "recycled": 0, "last_recycle_reason": ""}
+        # last_* 是「最近一次已结束任务」的结论，供 /healthz 的搜索摘要使用；
+        # startup_timeouts 单独计启动阶段（拉起进程 + 导入 musicdl）的超时
+        self.stats = {"admitted": 0, "ok": 0, "timeouts": 0, "startup_timeouts": 0, "crashed": 0,
+                      "task_failed": 0, "recycled": 0, "last_recycle_reason": "",
+                      "last_error": "", "last_count": None, "last_diag": {},
+                      "last_stage": "", "last_phase": "", "last_reason": "",
+                      "last_duration_ms": None, "last_finished_at": 0.0,
+                      "last_cancel_phase": "", "last_cancel_stage": ""}
 
 
 class SourceBulkhead:
@@ -245,7 +316,8 @@ class SourceBulkhead:
         self._closed = False
         self._tasks = set()
 
-    async def run(self, source, payload: dict, *, timeout: float, on_entry=None) -> dict:
+    async def run(self, source, payload: dict, *, timeout: float, on_entry=None,
+                  aggregate_deadline: Callable[[], bool] | None = None) -> dict:
         slot = self._slots.get(source)
         if slot is None:
             raise ValueError(f"unknown source {source!r}")
@@ -270,6 +342,9 @@ class SourceBulkhead:
         phase = "start"
         reason = "complete"
         count = 0
+        # 诊断只收计数与耗时；current 保存本次用到的 worker 句柄，回收后仍可读其阶段
+        diag: dict = {}
+        current = None
 
         def confirmed(entry):
             nonlocal count
@@ -280,12 +355,14 @@ class SourceBulkhead:
         try:
             async with asyncio.timeout(max(0, deadline - time.monotonic())):
                 worker = await self._ensure_worker(source, slot, deadline)
+                current = worker
                 phase = "search_probe"
                 remaining = max(0, deadline - time.monotonic())
                 payload = dict(payload, task_id=task_id,
                                budget_s=max(0, remaining - min(0.1, remaining * 0.1)))
                 result = await worker.execute(payload, confirmed, deadline)
                 count = result.get("count", 0)
+                diag = result.get("diag") or {}
             if result.get("partial"):
                 reason = "pending_probes"
                 await self._recycle(slot, worker, reason)
@@ -305,16 +382,45 @@ class SourceBulkhead:
                 reason = "task_failed"
                 slot.stats["task_failed"] += 1
                 raise WorkerTaskError(str(exc)) from exc
-            reason = ("cancelled" if isinstance(exc, asyncio.CancelledError) else
-                      "timeout" if isinstance(exc, asyncio.TimeoutError) else "worker_failed")
-            slot.stats["timeouts" if reason == "timeout" else "crashed"] += 1
+            if isinstance(exc, asyncio.CancelledError):
+                deadline_reached = aggregate_deadline is not None and aggregate_deadline()
+                reason = "overall_deadline" if deadline_reached else "cancelled"
+            else:
+                reason = "timeout" if isinstance(exc, asyncio.TimeoutError) else "worker_failed"
+            # #157：启动阶段（拉起进程 + 导入 musicdl）的超时不是平台接口故障，单独记原因
+            # 与计数；仍按超时向调用方抛出，熔断与自适应计分保持不变。
+            if reason == "timeout" and phase == "start":
+                reason = "startup_timeout"
+            if reason == "startup_timeout":
+                slot.stats["startup_timeouts"] += 1
+            elif reason == "timeout":
+                slot.stats["timeouts"] += 1
+            elif reason == "worker_failed":
+                slot.stats["crashed"] += 1
             if slot.worker is not None:
                 await self._recycle(slot, slot.worker, reason)
             raise
         finally:
+            # 测试替身可能没有 last_stage 属性，按「没有上报」处理
+            stage = getattr(current, "last_stage", "") or ""
+            if reason == "cancelled":
+                # 调用方放弃不是平台结论：保留上一次结果，只记取消位置
+                slot.stats.update(last_cancel_phase=phase, last_cancel_stage=stage)
+            else:
+                slot.stats.update(
+                    last_stage=stage, last_phase=phase, last_reason=reason,
+                    last_duration_ms=int((time.monotonic() - started) * 1000),
+                    last_finished_at=time.time(),
+                    last_error=_LAST_ERROR_BY_REASON.get(reason, "error"),
+                    last_count=count if reason in ("complete", "pending_probes") else None,
+                    last_diag=diag if reason in ("complete", "pending_probes") else {})
+            # 诊断字段只有计数与耗时（已经过 sanitize_diag），不含关键词、地址或异常原文
             logging.getLogger("musicdl_service").info(
-                "worker task=%s source=%s phase=%s duration=%.3f count=%d recycle=%s",
-                task_id, source, phase, time.monotonic() - started, count, reason)
+                "worker task=%s source=%s phase=%s duration=%.3f count=%d recycle=%s "
+                "stage=%s search_ms=%s probe_ms=%s sdk_items=%s candidates=%s confirmed=%s",
+                task_id, source, phase, time.monotonic() - started, count, reason,
+                stage or "-", diag.get("search_ms", "-"), diag.get("probe_ms", "-"),
+                diag.get("sdk_items", "-"), diag.get("candidates", "-"), diag.get("confirmed", "-"))
             self._tasks.discard(asyncio.current_task())
             with self._lock:
                 slot.busy = False
@@ -372,6 +478,7 @@ class SourceBulkhead:
                     "admitted": sum(s["admitted"] for s in sources.values()),
                     "ok": sum(s["ok"] for s in sources.values()),
                     "timeouts": sum(s["timeouts"] for s in sources.values()),
+                    "startup_timeouts": sum(s["startup_timeouts"] for s in sources.values()),
                     "crashed": sum(s["crashed"] for s in sources.values()),
                     "task_failed": sum(s["task_failed"] for s in sources.values()),
                     "recycled": sum(s["recycled"] for s in sources.values()),

@@ -97,6 +97,7 @@ class LegacySearchEngine:
                 items=[], errors={s: "circuit breaker open" for s in raw_src_list})
 
         progress_by_source = {}
+        overall_expired = asyncio.Event()
 
         def collect(source):
             progress = progress_by_source.get(source)
@@ -119,7 +120,9 @@ class LegacySearchEngine:
                 progress.append((entry[0], entry[1], entry[2]))
 
             try:
-                result = await deps.SOURCE_WORKERS.run(source, payload, timeout=timeout, on_entry=on_entry)
+                result = await deps.SOURCE_WORKERS.run(
+                    source, payload, timeout=timeout, on_entry=on_entry,
+                    aggregate_deadline=overall_expired.is_set)
                 progress.partial = bool(result.get("partial"))
                 latency = time.monotonic() - started
                 items = collect(source)
@@ -172,6 +175,7 @@ class LegacySearchEngine:
             while pending:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    overall_expired.set()
                     break
                 done, _ = await asyncio.wait(
                     pending.keys(), timeout=remaining, return_when=asyncio.FIRST_COMPLETED

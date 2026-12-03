@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -315,3 +316,314 @@ def test_disabled_source_reports_stopped_without_fake_zero():
     assert usage["monitoring_status"] == "stopped"
     assert usage["cpu_percent"] is None
     assert usage["abnormal"] is False
+
+
+# ------------------------------------------------ 同名源就地更新（issue #158）
+# 源 ID 由 @name 派生，小写 one 对应已存的 one.js
+_OLD_SCRIPT = "/*!\n * @name one\n * @version 1.0.0\n */\n// old\n"
+_NEW_SCRIPT = "/*!\n * @name one\n * @version 1.1.0\n */\n// new\n"
+
+
+def _stored_manager(tmp_path, *, enabled):
+    """已有 one.js（旧脚本）及其记录、排序的管理器。"""
+    manager = sr.SourceRuntimeManager(
+        source_root=tmp_path / "sources", lxserver_dir=tmp_path / "missing"
+    )
+    root = manager.source_dir
+    root.mkdir(parents=True)
+    (root / "one.js").write_text(_OLD_SCRIPT, encoding="utf-8")
+    (root / "other.js").write_text("/*!\n * @name Other\n */\n", encoding="utf-8")
+    manager._save_records([
+        {"id": "one.js", "name": "One", "enabled": enabled, "version": "1.0.0",
+         "supportedSources": []},
+        {"id": "other.js", "name": "Other", "enabled": False, "version": "0.0.1",
+         "supportedSources": []},
+    ])
+    (root / "order.json").write_text(json.dumps(["other.js", "one.js"]), encoding="utf-8")
+    return manager
+
+
+def _new_version_runtime():
+    runtime = _FakeRuntime(runtime_id="run-new")
+    runtime.script_hash = "new-hash"
+    runtime.metadata = {"name": "one", "version": "1.1.0"}
+    return runtime
+
+
+def _stub_probe(monkeypatch, manager, *, result=None, error=None):
+    """替换探针校验：返回指定替身进程或抛指定错误，并记录调用。"""
+    calls = []
+
+    async def probe(source_id, script, deadline, *, registry_key):
+        calls.append((source_id, script, registry_key))
+        if error is not None:
+            raise error
+        return result if result is not None else _new_version_runtime()
+
+    monkeypatch.setattr(manager, "_probe_script", probe)
+    return calls
+
+
+def _stored_records(manager):
+    return json.loads((manager.source_dir / "sources.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("replace_flag", [True, False])
+def test_upload_same_content_reuses_record_without_touching_runtime(tmp_path, monkeypatch, replace_flag):
+    manager = _stored_manager(tmp_path, enabled=True)
+    runtime = _FakeRuntime(runtime_id="run-old")
+    manager._runtimes["one.js"] = runtime
+    calls = _stub_probe(monkeypatch, manager)
+    before = (manager.source_dir / "sources.json").read_bytes()
+
+    async def run():
+        return await manager.upload_source(
+            "One.js", _OLD_SCRIPT, deadline=time.monotonic() + 5, replace_existing=replace_flag)
+
+    result = asyncio.run(run())
+    assert "replaced" not in result
+    assert result["runtime_id"] == "run-old"
+    assert calls == []
+    assert runtime.stopped is False
+    assert (manager.source_dir / "sources.json").read_bytes() == before
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _OLD_SCRIPT
+
+
+def test_upload_different_content_is_rejected_without_replace_flag(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=False)
+    calls = _stub_probe(monkeypatch, manager)
+
+    async def run():
+        with pytest.raises(sr.SourceAlreadyExists):
+            await manager.upload_source("One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5)
+
+    asyncio.run(run())
+    assert calls == []
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _OLD_SCRIPT
+
+
+def test_replace_enabled_source_adopts_probe_and_keeps_state(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    old = _FakeRuntime(runtime_id="run-old")
+    manager._runtimes["one.js"] = old
+    calls = _stub_probe(monkeypatch, manager)
+
+    async def run():
+        return await manager.upload_source(
+            "One 1.1.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    result = asyncio.run(run())
+    new = manager._runtimes["one.js"]
+    assert (result["replaced"], result["previousVersion"], result["version"], result["enabled"]) == (
+        True, "1.0.0", "1.1.0", True)
+    # 替换前启用中：新脚本已成为当前运行进程
+    assert result["running"] is True and result["status"] == "success"
+    assert calls[0][:2] == ("one.js", _NEW_SCRIPT) and calls[0][2] != "one.js"
+    assert old.stopped is True
+    assert new.runtime_id == "run-new" and new.stopped is False
+    assert list(manager._runtimes) == ["one.js"]
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _NEW_SCRIPT
+    stored = _stored_records(manager)
+    assert [record["id"] for record in stored] == ["one.js", "other.js"]
+    assert (stored[0]["enabled"], stored[0]["version"], stored[0]["scriptSha256"]) == (
+        True, "1.1.0", "new-hash")
+    assert stored[0]["size"] == len(_NEW_SCRIPT.encode("utf-8"))
+    assert "replaced" not in stored[0] and "previousVersion" not in stored[0]
+    assert (stored[1]["enabled"], stored[1]["version"]) == (False, "0.0.1")
+    assert json.loads((manager.source_dir / "order.json").read_text(encoding="utf-8")) == [
+        "other.js", "one.js"]
+
+
+def test_replace_disabled_source_updates_file_and_stops_probe(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=False)
+    probe = _new_version_runtime()
+    _stub_probe(monkeypatch, manager, result=probe)
+
+    async def run():
+        return await manager.upload_source(
+            "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    result = asyncio.run(run())
+    assert (result["replaced"], result["enabled"], result["process_state"]) == (
+        True, False, "disabled")
+    # 替换前未启用：新脚本已落盘，但要等保存启用后才运行
+    assert result["running"] is False
+    assert probe.stopped is True
+    assert manager._runtimes == {}
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _NEW_SCRIPT
+    stored = _stored_records(manager)
+    assert (stored[0]["enabled"], stored[0]["version"]) == (False, "1.1.0")
+
+
+@pytest.mark.parametrize("error", [
+    sr.SourceInitializationFailed("initialization_failed"), sr.SourceUnsafeVmRequired(),
+])
+def test_replace_probe_failure_keeps_old_script_record_and_runtime(tmp_path, monkeypatch, error):
+    manager = _stored_manager(tmp_path, enabled=True)
+    old = _FakeRuntime(runtime_id="run-old")
+    manager._runtimes["one.js"] = old
+    before = (manager.source_dir / "sources.json").read_bytes()
+    _stub_probe(monkeypatch, manager, error=error)
+
+    async def run():
+        with pytest.raises(type(error)):
+            await manager.upload_source(
+                "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    asyncio.run(run())
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _OLD_SCRIPT
+    assert (manager.source_dir / "sources.json").read_bytes() == before
+    assert manager._runtimes == {"one.js": old} and old.stopped is False
+
+
+def test_replace_rejects_unreadable_original_before_starting_probe(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    script_path = manager.source_dir / "one.js"
+    original = b"\xff"
+    script_path.write_bytes(original)
+    records = _stored_records(manager)
+    calls = _stub_probe(monkeypatch, manager)
+
+    async def run():
+        with pytest.raises(sr.SourceInitializationFailed, match="source_file_unreadable"):
+            await manager.upload_source(
+                "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    asyncio.run(run())
+    assert calls == []
+    assert script_path.read_bytes() == original
+    assert _stored_records(manager) == records
+
+
+def test_replace_heals_record_whose_script_file_is_missing(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    (manager.source_dir / "one.js").unlink()
+    _stub_probe(monkeypatch, manager)
+
+    async def run():
+        return await manager.upload_source(
+            "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    result = asyncio.run(run())
+    assert (result["replaced"], result["previousVersion"], result["status"]) == (
+        True, "1.0.0", "success")
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _NEW_SCRIPT
+    assert manager._runtimes["one.js"].runtime_id == "run-new"
+
+
+def test_replace_save_failure_restores_script_and_record_and_stops_probe(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    old = _FakeRuntime(runtime_id="run-old")
+    manager._runtimes["one.js"] = old
+    probe = _new_version_runtime()
+    _stub_probe(monkeypatch, manager, result=probe)
+    before = (manager.source_dir / "sources.json").read_bytes()
+    monkeypatch.setattr(manager, "_save_records", lambda records: (_ for _ in ()).throw(OSError("disk full")))
+
+    async def run():
+        with pytest.raises(OSError, match="disk full"):
+            await manager.upload_source(
+                "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    asyncio.run(run())
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _OLD_SCRIPT
+    assert (manager.source_dir / "sources.json").read_bytes() == before
+    assert manager._runtimes == {"one.js": old} and old.stopped is False
+    assert probe.stopped is True
+
+
+def test_replace_rolls_back_when_old_worker_cannot_stop(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    old = _FakeRuntime(runtime_id="run-old")
+    probe = _new_version_runtime()
+
+    async def fail_stop(budget_s=5.0):
+        return False
+
+    old.stop = fail_stop
+    manager._runtimes["one.js"] = old
+    _stub_probe(monkeypatch, manager, result=probe)
+    before = (manager.source_dir / "sources.json").read_bytes()
+
+    async def run():
+        with pytest.raises(sr.SourceReplaceFailed, match="source_process_stop_failed"):
+            await manager.upload_source(
+                "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    asyncio.run(run())
+    assert (manager.source_dir / "one.js").read_text(encoding="utf-8") == _OLD_SCRIPT
+    assert (manager.source_dir / "sources.json").read_bytes() == before
+    assert manager._runtimes["one.js"] is old and old.blocked is True
+    assert probe.stopped is True
+
+
+def test_probe_worker_keeps_real_identity_but_not_the_live_slot(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=True)
+    old = _FakeRuntime(runtime_id="run-old")
+    manager._runtimes["one.js"] = old
+    spawns = []
+
+    async def spawn(**kwargs):
+        spawns.append(kwargs)
+        manager._runtimes[kwargs["registry_key"]] = _new_version_runtime()
+        return manager._runtimes[kwargs["registry_key"]]
+
+    monkeypatch.setattr(manager, "_spawn_worker", spawn)
+
+    async def run():
+        probe = await manager._probe_script(
+            "one.js", _NEW_SCRIPT, time.monotonic() + 5, registry_key="_probe/x/one.js")
+        assert probe.runtime_id == "run-new"
+
+    asyncio.run(run())
+    assert spawns[0]["source_id"] == "one.js" and spawns[0]["filename"] == "one.js"
+    assert spawns[0]["registry_key"] == "_probe/x/one.js"
+    assert spawns[0]["script_hash"] == hashlib.sha256(_NEW_SCRIPT.encode("utf-8")).hexdigest()
+    assert list(manager._runtimes) == ["one.js", "_probe/x/one.js"]
+    assert manager._runtimes["one.js"] is old and old.stopped is False
+
+
+def test_failed_probe_init_stays_out_of_the_live_slot(tmp_path, monkeypatch):
+    manager = sr.SourceRuntimeManager(source_root=tmp_path / "sources", lxserver_dir=tmp_path)
+    monkeypatch.setattr(manager, "_check_node", lambda: None)
+    monkeypatch.setattr(sr, "linux_monitoring_available", lambda: False)
+
+    class FailedRuntime(_FakeRuntime):
+        def __init__(self, **kwargs):
+            super().__init__(kwargs["runtime_id"])
+            self.writer = kwargs["writer"]
+
+        def start_reader(self):
+            pass
+
+        def prepare_request(self, request_id):
+            raise sr.SourceInitializationFailed("bad_init")
+
+        async def stop(self, budget_s=5.0):
+            return False
+
+    async def spawn(*args, **kwargs):
+        return SimpleNamespace(pid=123, returncode=None)
+
+    async def connect(*, sock, limit):
+        return None, SimpleNamespace(close=sock.close)
+
+    old = _FakeRuntime(runtime_id="run-old")
+    manager._runtimes["one.js"] = old
+    monkeypatch.setattr(sr, "SourceProcess", FailedRuntime)
+    monkeypatch.setattr(sr.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(sr.asyncio, "open_connection", connect)
+
+    async def run():
+        with pytest.raises(sr.SourceInitializationFailed, match="bad_init"):
+            await manager._spawn_worker(
+                source_id="one.js", runtime_id="run-1", filename="one.js",
+                script="source", script_hash="hash", deadline=time.monotonic() + 5,
+                registry_key="_probe/x/one.js",
+            )
+        assert manager._runtimes["one.js"] is old and old.stopped is False
+        stuck = manager._runtimes["_probe/x/one.js"]
+        assert stuck.blocked
+        stuck.writer.close()
+
+    asyncio.run(run())

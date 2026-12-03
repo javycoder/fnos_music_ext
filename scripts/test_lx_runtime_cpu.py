@@ -64,7 +64,7 @@ def _parser() -> argparse.ArgumentParser:
         default=os.environ.get("FNMUSIC_TEST_LXSERVER_DIR")
         or os.environ.get("LXSERVER_DIR")
         or "/srv/lxserver",
-        help="lxserver v2.2.0 tree containing server/server/sources/userApi.js",
+        help="lxserver v2.2.1 tree containing server/server/sources/userApi.js",
     )
     parser.add_argument("--duration-s", type=float, default=190.0,
                         help="how long the synthetic source keeps the CPU busy")
@@ -82,7 +82,7 @@ def _validate(args: argparse.Namespace) -> tuple[Path, Path]:
     lxserver = Path(args.lxserver_dir).expanduser().resolve()
     user_api = lxserver / "server" / "server" / "sources" / "userApi.js"
     if not user_api.is_file():
-        raise SystemExit(f"lxserver v2.2.0 module not found: {user_api}")
+        raise SystemExit(f"lxserver v2.2.1 module not found: {user_api}")
     if not sc.linux_monitoring_available():
         raise SystemExit("per-source CPU monitoring requires Linux procfs")
     if shutil.which("node") is None:

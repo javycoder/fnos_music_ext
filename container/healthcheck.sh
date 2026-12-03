@@ -35,7 +35,7 @@ http_ready() {
             http://127.0.0.1:*|http://localhost:*) ;;
             *) echo 'kind=invalid_internal_health_url'; return 1 ;;
         esac
-        code="$(printf 'x-frontend-auth: %s\n' "${LXSERVER_ADMIN_PASSWORD:-123456}" \
+        code="$(printf 'x-frontend-auth: %s\n' "$(lxserver_admin_password)" \
             | curl -sS --noproxy '*' --header @- -o /dev/null -w '%{http_code}' \
                 --max-time "$HEALTH_HTTP_TIMEOUT" "$url" 2>/dev/null)" && status=0 || status=$?
     else

@@ -1,8 +1,10 @@
 """在线封面同源直出（issue #48）：官方手机 App 不跟随跨域 302，封面端点改为
 代理直出图片字节；磁盘缓存、失败回退、redirect 逃生模式与取证日志的回归测试。"""
+import asyncio
 import logging
 import os
 import re
+import time
 
 import httpx
 import pytest
@@ -20,6 +22,7 @@ def cover_env(tmp_path, monkeypatch):
     monkeypatch.setitem(CONF, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setitem(CONF, "cover_mode", "proxy")
     monkeypatch.setattr(proxy_app, "_COVER_UNRESOLVED_SEEN", set())
+    monkeypatch.setattr(proxy_app, "_DIAG_RATE", {})
     monkeypatch.setattr(proxy_app, "_cover_disk_last_clean", 0.0)
 
 
@@ -266,3 +269,103 @@ def test_playlist_cover_fallback_upstream_carries_size_param(monkeypatch):
     assert resp.status_code == 200
     assert seen_params.get("coverId") == "official_cover_123"
     assert "size" not in seen_params
+
+
+@pytest.mark.asyncio
+async def test_playlist_cover_hedges_when_first_candidate_hangs(monkeypatch):
+    """首个候选迟迟不返回：到错峰间隔就启动下一个候选，先取到图者胜出，其余候选取消。"""
+    from starlette.requests import Request
+
+    request = Request({"type": "http", "headers": [], "query_string": b""})
+    monkeypatch.setattr(proxy_app, "_PLAYLIST_COVER_HEDGE_S", 0.05)
+    tried, state = [], {}
+
+    async def delivery(url):
+        tried.append(url)
+        try:
+            if url.endswith("hang"):
+                await asyncio.sleep(30)
+                return None
+        finally:
+            if url.endswith("hang"):
+                state["hang_cancelled"] = True
+        return proxy_app.Response(content=IMG_BYTES, media_type="image/jpeg")
+
+    monkeypatch.setattr(proxy_app, "_proxied_cover_response", delivery)
+    monkeypatch.setattr(proxy_app, "_cover_guid_url_lookup", lambda guid: "")
+    started = time.monotonic()
+    result = await proxy_app._playlist_cover_response(request, "playlist", [
+        {"cover_url": "https://image.test/hang"}, {"cover_url": "https://image.test/good"}])
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert result.body == IMG_BYTES
+    assert tried == ["https://image.test/hang", "https://image.test/good"]
+    assert time.monotonic() - started < 1.0
+    assert state["hang_cancelled"] is True
+
+
+@pytest.mark.asyncio
+async def test_playlist_cover_placeholder_diag_repeats_after_interval(monkeypatch, caplog):
+    """占位图诊断不再每个 guid 只记一次：限频间隔过后同一歌单再次落占位图会重记。"""
+    from starlette.requests import Request
+
+    request = Request({"type": "http", "headers": [], "query_string": b""})
+
+    async def delivery(url):
+        return None
+
+    monkeypatch.setattr(proxy_app, "_proxied_cover_response", delivery)
+    monkeypatch.setattr(proxy_app, "_cover_guid_url_lookup", lambda guid: "")
+    with caplog.at_level(logging.INFO, logger="fnmusic_proxy"):
+        for _ in range(2):
+            await proxy_app._playlist_cover_response(request, "playlist", [{"cover_url": "https://image.test/bad"}])
+        monkeypatch.setattr(proxy_app, "_DIAG_RATE_S", 0.0)
+        await proxy_app._playlist_cover_response(request, "playlist", [{"cover_url": "https://image.test/bad"}])
+    diags = [r.message for r in caplog.records if r.message.startswith("[diag] playlist_cover_placeholder")]
+    assert len(diags) == 2
+    assert "own_cover=False tracks=1" in diags[-1]
+
+
+def test_cover_fetch_fail_diag_records_status_without_url(monkeypatch, caplog):
+    """取图失败诊断：记图片主机、原因与状态码，不输出完整地址；同一主机 60 秒内只记一条。"""
+    monkeypatch.setattr(proxy_app, "_COVER_FETCH_ASYNC_TRANSPORT", httpx.MockTransport(
+        lambda request: httpx.Response(403, text="forbidden")))
+    with caplog.at_level(logging.INFO, logger="fnmusic_proxy"):
+        assert asyncio.run(proxy_app._fetch_cover_bytes_async("http://img.test/private/path.jpg?sig=abc")) is None
+        assert asyncio.run(proxy_app._fetch_cover_bytes_async("http://img.test/other.jpg")) is None
+        assert asyncio.run(proxy_app._fetch_cover_bytes_async("//cdn.example/no-scheme.jpg")) is None
+    lines = [r.message for r in caplog.records if r.message.startswith("[diag] cover_fetch_fail")]
+    assert len(lines) == 2
+    assert "host=img.test reason=http_status" in lines[0] and "status=403" in lines[0]
+    assert "host=cdn.example reason=non_http_url" in lines[1]
+    assert all("private" not in line and "sig=" not in line for line in lines)
+
+
+def test_cover_fetch_fail_diag_includes_exception_chain(monkeypatch, caplog):
+    """取图抛异常：诊断带最外层异常类型名，便于区分连接超时与读超时。"""
+    def raise_timeout(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    monkeypatch.setattr(proxy_app, "_COVER_FETCH_ASYNC_TRANSPORT", httpx.MockTransport(raise_timeout))
+    with caplog.at_level(logging.INFO, logger="fnmusic_proxy"):
+        assert asyncio.run(proxy_app._fetch_cover_bytes_async("https://slow.test/a.jpg")) is None
+    line = next(r.message for r in caplog.records if r.message.startswith("[diag] cover_fetch_fail"))
+    assert "host=slow.test reason=exception" in line and "exc=ReadTimeout" in line
+@pytest.mark.asyncio
+async def test_cover_fetch_fail_diag_carries_network_stages(monkeypatch, caplog):
+    """取图失败诊断带网络阶段：建连、TLS、首字节的耗时与地址族，排查卡在哪一步。"""
+    events = []
+
+    def timed_out(request):
+        # 模拟“已发出请求、等不到源站响应”：请求里带 trace 扩展时推送真实事件名
+        trace = request.extensions.get("trace")
+        events.append(trace)
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    monkeypatch.setattr(proxy_app, "_COVER_FETCH_ASYNC_TRANSPORT", httpx.MockTransport(timed_out))
+    with caplog.at_level(logging.INFO, logger="fnmusic_proxy"):
+        assert await proxy_app._fetch_cover_bytes_async("https://slow.test/a.jpg") is None
+    line = next(r.message for r in caplog.records if r.message.startswith("[diag] cover_fetch_fail"))
+    assert "host=slow.test reason=exception" in line and "exc=ReadTimeout" in line
+    # 模拟传输不会触发任何 trace 事件：地址族应标为未建立连接
+    assert "net=unreached" in line

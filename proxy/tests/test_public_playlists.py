@@ -2,11 +2,13 @@
 import json
 
 import asyncio
+import time
 import httpx
 import pytest
 import proxy.app as proxy_app_module
 from fastapi import Response
 from fastapi.testclient import TestClient
+from pathlib import Path
 
 from proxy import publicplaylists as pubpl
 from proxy.app import CONF, app, fake_official_guid, resolve_real_guid, save_online_favorites
@@ -414,3 +416,144 @@ def test_foreground_track_list_retries_through_cooldown_without_disk_snapshot():
         assert second.json()["code"] == 0
         assert len(second.json()["data"]["list"]) == 2
     assert calls["tracks"] == 2
+
+
+LX_SELECTION = [{"provider": "lx", "source": "kg", "kind": "chart", "id": "8888"}]
+LX_SUMMARY = {"id": "8888", "kind": "chart", "source": "kg", "name": "TOP500",
+              "cover_url": "", "track_count": 0, "author": "", "description": "", "updated_at": 0}
+LX_IMG = b"\xFF\xD8\xFF\xE0" + b"\x00" * 40
+
+
+def _lx_wire(cover_handler):
+    """洛雪适配服务模拟：榜单摘要不带封面，/cover 交给用例自定义；返回调用计数。
+
+    cover_handler 可以是普通函数或异步函数（模拟慢响应用异步函数）。"""
+    calls = {"cover": 0, "summary": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/public-playlists/8888/cover":
+            calls["cover"] += 1
+            result = cover_handler(request)
+            return await result if hasattr(result, "__await__") else result
+        if path == "/api/v1/public-playlists/8888":
+            calls["summary"] += 1
+            return httpx.Response(200, json={"ok": True, "data": LX_SUMMARY})
+        return httpx.Response(404)
+
+    app.state.upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(_upstream()), base_url="http://unix")
+    app.state.lx_client = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8772")
+    return calls
+
+
+def _lx_chart_env(monkeypatch, tmp_path):
+    """只选中一个洛雪酷狗榜单；封面图下载走模拟传输，直接返回 JPEG 字节。"""
+    monkeypatch.setitem(CONF, "netease_enabled", False)
+    monkeypatch.setitem(CONF, "lx_enabled", True)
+    monkeypatch.setitem(CONF, "lx_sources", ["kg"])
+    monkeypatch.setitem(CONF, "public_playlists_sync_all", True)
+    monkeypatch.setitem(CONF, "public_playlists_selection", json.dumps(LX_SELECTION))
+    monkeypatch.setitem(CONF, "cache_dir", str(tmp_path / "cache"))
+    monkeypatch.setattr(proxy_app_module, "_COVER_FETCH_ASYNC_TRANSPORT", httpx.MockTransport(
+        lambda request: httpx.Response(200, content=LX_IMG, headers={"content-type": "image/jpeg"})))
+
+
+def test_lx_chart_cover_resolves_without_cached_tracks(monkeypatch, tmp_path):
+    """洛雪榜单摘要不带封面、曲目也未缓存：封面接口现场向洛雪适配服务解析并出图。"""
+    _lx_chart_env(monkeypatch, tmp_path)
+    calls = _lx_wire(lambda request: httpx.Response(
+        200, json={"ok": True, "data": {"cover_url": "http://img.test/kg8888.jpg"}}))
+    guid = pubpl.playlist_guid(LX_SELECTION[0])
+    fake = fake_official_guid(guid)
+    with TestClient(app) as client:
+        resp = client.get("/music/api/v1/static/cover", params={"coverId": "track_" + fake}, follow_redirects=False)
+        again = client.get("/music/api/v1/static/cover", params={"coverId": "track_" + fake}, follow_redirects=False)
+    assert resp.status_code == 200 and resp.content == LX_IMG
+    assert again.content == LX_IMG
+    assert calls == {"cover": 1, "summary": 0}
+    assert pubpl.cover_url_for(guid) == "http://img.test/kg8888.jpg"
+
+
+def test_lx_chart_cover_resolve_wait_is_bounded(monkeypatch, tmp_path):
+    """解析超过等待上限：本次先回占位图且不进入冷却；后台任务完成后地址留存，下次直接出图。"""
+    _lx_chart_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(pubpl, "_COVER_RESOLVE_WAIT_S", 0.2)
+    entry = LX_SELECTION[0]
+    guid = pubpl.playlist_guid(entry)
+
+    async def slow_cover(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.6)
+        return httpx.Response(200, json={"ok": True, "data": {"cover_url": "http://img.test/slow.jpg"}})
+
+    calls = _lx_wire(slow_cover)
+
+    async def run() -> tuple:
+        # 绕过 HTTP 层直接调用解析函数：在真实事件循环里验证等待上限、后台任务与冷却。
+        first = await pubpl.resolve_chart_cover(app.state, guid, entry)
+        cooldown = pubpl._cover_fail_until.get(guid, 0.0) > time.monotonic()
+        inflight = len(pubpl._cover_tasks)
+        await asyncio.sleep(0.8)
+        remembered = pubpl.cover_url_for(guid)
+        second = await pubpl.resolve_chart_cover(app.state, guid, entry)
+        return first, cooldown, inflight, remembered, second
+
+    first, cooldown, inflight, remembered, second = asyncio.run(run())
+    assert (first, second, remembered) == ("", "http://img.test/slow.jpg", "http://img.test/slow.jpg")
+    assert cooldown is False and inflight == 1
+    assert calls["cover"] == 1
+
+
+def test_chart_cover_resolve_failure_cools_down():
+    """解析失败进入冷却：120 秒内再次解析不再请求洛雪适配服务。"""
+    calls = _lx_wire(lambda request: httpx.Response(502, json={"ok": False, "error": "chart cover unavailable"}))
+    entry = LX_SELECTION[0]
+    guid = pubpl.playlist_guid(entry)
+
+    async def run():
+        first = await pubpl.resolve_chart_cover(app.state, guid, entry)
+        second = await pubpl.resolve_chart_cover(app.state, guid, entry)
+        return first, second
+
+    assert asyncio.run(run()) == ("", "")
+    assert calls["cover"] == 1
+
+
+def test_chart_cover_background_failure_cools_down():
+    calls = _lx_wire(lambda request: httpx.Response(502))
+    entry = LX_SELECTION[0]
+    guid = pubpl.playlist_guid(entry)
+
+    async def run():
+        assert await pubpl.resolve_chart_cover(app.state, guid, entry, wait_s=0) == ""
+        await pubpl._cover_tasks[guid]
+        assert await pubpl.resolve_chart_cover(app.state, guid, entry) == ""
+
+    asyncio.run(run())
+    assert calls["cover"] == 1
+
+
+def test_resolved_chart_cover_survives_summary_refresh():
+    """解析到的榜单封面不被上游空封面冲掉，并写回已存在的摘要快照供重启后使用。"""
+    entry = LX_SELECTION[0]
+    guid = pubpl.playlist_guid(entry)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json={"ok": True, "data": LX_SUMMARY})), base_url="http://lx")
+
+    async def run():
+        try:
+            first = await pubpl._fetch_summary(client, entry)
+            changed = pubpl.remember_cover_url(guid, "http://img.test/kg8888.jpg")
+            same = pubpl.remember_cover_url(guid, "http://img.test/kg8888.jpg")
+            second = await pubpl._fetch_summary(client, entry)
+            return first, changed, same, second
+        finally:
+            await client.aclose()
+
+    first, changed, same, second = asyncio.run(run())
+    assert first["cover_url"] == ""
+    assert (changed, same) == (True, False)
+    assert second["cover_url"] == "http://img.test/kg8888.jpg"
+    disk = json.loads(Path(pubpl._summary_disk_path(guid)).read_text(encoding="utf-8"))
+    assert disk["summary"]["cover_url"] == "http://img.test/kg8888.jpg"
+    pubpl.reset_for_test()
+    assert pubpl.cover_url_for(guid) == "http://img.test/kg8888.jpg"

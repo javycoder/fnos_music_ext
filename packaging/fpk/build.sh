@@ -16,7 +16,7 @@ set -euo pipefail
 #           -prebuilt-amd64/-prebuilt-arm64，manifest platform 为 x86 或 arm
 #           auto：本机 Docker 可用时按 require，否则按 skip
 #           另有 FPK_IMAGE_ARCH / FPK_IMAGE_BASE / FPK_IMAGE_PIP_INDEX /
-#           FPK_IMAGE_APT_MIRROR / FPK_IMAGE_GZIP_LEVEL
+#           FPK_IMAGE_APT_MIRROR / FPK_IMAGE_XZ_LEVEL
 # ==============================================================================
 
 FPK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,6 +97,8 @@ rm -rf "${STAGE}"
 mkdir -p "${STAGE}/app/repo" "${STAGE}/app/ui"
 
 # 仓库主体（排除开发文件与本地秘密；.env.example 保留作模板）
+# preview_image/ 是 README 在仓库主页引用的截图，WebUI 不读取，不进安装包；
+# README.md 本身必须随包（管理页「关于」从它解析免责声明）。
 rsync -a --delete \
     --include='.env.example' \
     --exclude='.env' --exclude='.env.*' \
@@ -117,7 +119,7 @@ rsync -a --delete \
     --exclude='online_favorites/' --exclude='online_favorites.json' \
     --exclude='llm_usage.json' --exclude='llm_usage.json.*' \
     --exclude='playlist_tracks/' --exclude='album_registry.json' --exclude='bind_registry.json' \
-    --exclude='*.fpk' \
+    --exclude='*.fpk' --exclude='preview_image/' \
     --exclude='assets/image/' --exclude='assets/proxy-wheels/' \
     "${REPO_ROOT}/" "${STAGE}/app/repo/"
 
@@ -145,7 +147,8 @@ fi
 
 # ------------------------------------------------------------------------------
 # 1.5 应用镜像离线资产（3.0.0+）
-# CI/正式打包：从最终 staging 构建 docker 镜像 → docker save | gzip → app/repo/assets/image/
+# CI/正式打包：从最终 staging 构建 docker 镜像 → docker save → 重排层并 xz 压缩
+# → app/repo/assets/image/（归档 fnmusic-sources-image.tar.xz + manifest.json）
 # 安装端 proxy/image_bundle.py 优先复用/导入该归档，NAS 正常安装不再现场执行
 # apt/pip BuildKit 构建（2026-11-03 实测该段占 261s 安装的约 84%）。
 # FPK_IMAGE_ASSETS: require（CI：Docker 不可用即失败）| auto（默认：本机有 Docker
@@ -189,58 +192,21 @@ if [ "${IMAGE_ASSET_MODE}" != "skip" ]; then
             -t fnmusic-sources:latest \
             "${STAGE}/app/repo"
         DOCKERFILE_SHA="$(sha256sum "${STAGE}/app/repo/container/Dockerfile" | awk '{print $1}')"
-        ARCHIVE="${BUNDLE_DIR}/fnmusic-sources-image.tar.gz"
-        echo "[fpk] docker save | gzip → ${ARCHIVE} ..."
-        docker save fnmusic-sources:latest | gzip "-${FPK_IMAGE_GZIP_LEVEL:-6}" > "${ARCHIVE}"
-        ARCHIVE_SHA="$(sha256sum "${ARCHIVE}" | awk '{print $1}')"
-        ARCHIVE_BYTES="$(stat -c %s "${ARCHIVE}")"
-        # 镜像身份（image_id = config 摘要 / rootfs.diff_ids / 架构）直接从导出
-        # 归档提取：不依赖 docker image inspect（buildx/containerd 形态下 inspect
-        # 的 Go 模板可能拿到 manifest list 而缺 RootFS），且校验的正是实际随包
-        # 交付的产物。
-        python3 - "${BUNDLE_DIR}" "${IMAGE_ARCH}" \
-            "${ARCHIVE_SHA}" "${ARCHIVE_BYTES}" "${DOCKERFILE_SHA}" "${VERSION}" "${GIT_COMMIT}" <<'PY'
-import datetime, hashlib, json, pathlib, sys, tarfile
-(bundle, arch, sha, size, dockerfile_sha, version, commit) = sys.argv[1:]
-archive = pathlib.Path(bundle, "fnmusic-sources-image.tar.gz")
-with tarfile.open(archive, "r:gz") as tar:
-    member = tar.extractfile("manifest.json")
-    if member is None:
-        raise SystemExit("归档缺少 manifest.json（docker save 输出异常）")
-    saved = json.load(member)
-    if not isinstance(saved, list) or len(saved) != 1:
-        raise SystemExit(f"docker save 归档应恰好含一个镜像条目: {saved!r}")
-    config_path = saved[0].get("Config") or ""
-    if not config_path:
-        raise SystemExit(f"归档 manifest.json 缺少 Config: {saved[0]!r}")
-    config_bytes = tar.extractfile(config_path).read()
-    config = json.loads(config_bytes)
-image_id = "sha256:" + hashlib.sha256(config_bytes).hexdigest()
-diff_ids = (config.get("rootfs") or {}).get("diff_ids")
-if not isinstance(diff_ids, list) or not diff_ids:
-    raise SystemExit(f"镜像 config 缺少 rootfs.diff_ids: {config.get('rootfs')!r}")
-if config.get("architecture") != arch:
-    raise SystemExit(f"镜像架构 {config.get('architecture')!r} 与目标 {arch!r} 不符")
-manifest = {
-    "schema": 1,
-    "app": "fnmusic-ext",
-    "created": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    "arch": arch,
-    "platform": f"linux/{arch}",
-    "image_tag": "fnmusic-sources:latest",
-    "image_id": image_id,
-    "rootfs_diff_ids": diff_ids,
-    "archive": "fnmusic-sources-image.tar.gz",
-    "archive_sha256": sha,
-    "archive_bytes": int(size),
-    "dockerfile_sha256": dockerfile_sha,
-    "app_version": version,
-    "source_commit": commit,
-}
-pathlib.Path(bundle, "manifest.json").write_text(
-    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-print(f"[fpk] 镜像身份: {image_id} ({len(diff_ids)} 层, {config.get('architecture')})")
-PY
+        ARCHIVE="${BUNDLE_DIR}/fnmusic-sources-image.tar.xz"
+        # docker save 的层形态随存储类型而变（containerd 存储为 gzip 层、经典存储为
+        # 未压缩层）；image_archive.py 统一重排为未压缩层并校验 diff_id，再整体 xz。
+        # 清单（镜像身份 = config 摘要 / diff_ids）由同一脚本从实际交付的归档写出。
+        echo "[fpk] docker save → 重排层 → xz → ${ARCHIVE} ..."
+        if ! python3 "${REPO_ROOT}/packaging/fpk/image_archive.py" build \
+            --image fnmusic-sources:latest --tag fnmusic-sources:latest \
+            --arch "${IMAGE_ARCH}" --out "${ARCHIVE}" \
+            --xz-level "${FPK_IMAGE_XZ_LEVEL:-6}" \
+            --manifest-out "${BUNDLE_DIR}/manifest.json" \
+            --app-version "${VERSION}" --source-commit "${GIT_COMMIT}" \
+            --dockerfile-sha "${DOCKERFILE_SHA}"; then
+            echo "ERROR: 镜像归档重排/压缩失败（见上方 [image-archive] 输出）" >&2
+            exit 1
+        fi
         IMAGE_ID="$(python3 -c "import json,pathlib; print(json.loads(pathlib.Path('${BUNDLE_DIR}/manifest.json').read_text(encoding='utf-8'))['image_id'])")"
         echo "[fpk] 镜像资产就绪: ${IMAGE_ID#sha256:} 归档 $(du -m "${ARCHIVE}" | cut -f1)MB"
         case "${IMAGE_ARCH}" in

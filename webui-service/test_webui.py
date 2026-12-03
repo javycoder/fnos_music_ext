@@ -1536,6 +1536,68 @@ def test_status_lxmusic_unreachable_exposes_health_detail(env_file, svctl, monke
         assert rj["services"]["lxmusic"]["detail"] == "lxserver unreachable"
 
 
+@pytest.mark.parametrize("sources, level, note", [
+    ({"kuwo": {"state": "ok", "last_count": 5}}, "ok", "酷我 5 首"),
+    ({"kuwo": {"state": "empty", "detail": "library_empty"}}, "warn", "酷我：接口未返回可播放歌曲"),
+    ({"kuwo": {"state": "empty", "detail": "filtered"}}, "warn", "酷我：候选歌曲均被筛选规则排除"),
+    ({"kuwo": {"state": "empty", "detail": "probe_failed"}}, "warn", "酷我：候选歌曲均未通过播放检查"),
+    ({"kuwo": {"state": "timeout"}}, "warn", "酷我 搜索超时"),
+    ({"kuwo": {"state": "overall_deadline"}}, "warn", "酷我 在本次搜索总时限内未完成"),
+    ({"migu": {"state": "startup_timeout"}}, "warn", "咪咕 启动超时"),
+    ({"kuwo": {"state": "error"}}, "warn", "酷我 搜索失败"),
+    ({"kuwo": {"state": "breaker_open"}}, "warn", "酷我 熔断中"),
+    ({"kuwo": {"state": "idle"}}, "idle", ""),
+    ({"kuwo": "not-an-object"}, "idle", ""),
+])
+def test_musicdl_search_view_levels(sources, level, note):
+    """#157：搜索健康只有三种展示等级；文案说明原因类别，不判定平台永久故障。"""
+    view = webui._musicdl_search_view({"engine": "legacy", "sources": sources})
+    assert view["level"] == level
+    assert note in view["note"]
+
+
+def test_musicdl_search_view_prefers_problems_and_tolerates_bad_input():
+    # 异常优先于无结果：既有超时又有无结果时，先报超时
+    mixed = webui._musicdl_search_view({"sources": {"kuwo": {"state": "timeout"},
+                                                     "migu": {"state": "empty"}}})
+    assert mixed["level"] == "warn"
+    assert "搜索超时" in mixed["note"] and "无结果" not in mixed["note"]
+    # 老版本 musicdl 没有 search 字段，或字段类型不对：按未搜索处理，不能让状态接口报错
+    assert webui._musicdl_search_view(None) == {"level": "idle", "note": ""}
+    assert webui._musicdl_search_view({"sources": "bad"}) == {"level": "idle", "note": ""}
+
+
+@pytest.mark.parametrize("health, expected", [
+    ({"ok": True, "search": {"engine": "legacy", "state": "degraded", "sources": {
+        "migu": {"state": "timeout", "last_count": 0}}}},
+     {"level": "warn", "note": "最近一次搜索异常：咪咕 搜索超时"}),
+    ({"ok": True}, {"level": "idle", "note": ""}),
+])
+def test_status_musicdl_exposes_search_health(env_file, svctl, monkeypatch, health, expected):
+    """#157：musicdl 进程 RUNNING 且 /healthz 应答，但搜索超时——概览要能看到。"""
+    env_file.write_text(
+        BASE_ENV
+        .replace("FNMUSIC_NETEASE_ENABLED='true'", "FNMUSIC_NETEASE_ENABLED='false'")
+        .replace("FNMUSIC_MUSICDL_ENABLED='false'", "FNMUSIC_MUSICDL_ENABLED='true'"),
+        encoding="utf-8")
+    monkeypatch.setitem(webui.CONF, "musicdl_url", "http://md.test")
+    svctl.status_output["musicdl"] = "musicdl                         RUNNING   pid 9, uptime 0:01:00"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/sources":
+            return httpx.Response(200, json={"ok": True, "enabled": ["MiguMusicClient"],
+                                             "registered": []})
+        return httpx.Response(200, json=health)
+
+    _mock_http(handler)
+    with authed_client() as client:
+        r = client.get("/api/status")
+    assert r.status_code == 200
+    service = r.json()["services"]["musicdl"]
+    assert service["reachable"] is True
+    assert service["search"] == expected
+
+
 def test_platforms_from_musicdl(env_file, monkeypatch):
     monkeypatch.setitem(webui.CONF, "musicdl_url", "http://md.test")
     _mock_http(lambda r: httpx.Response(200, json={
@@ -1748,6 +1810,26 @@ def test_netease_my_playlists_defaults_and_saves(env_file):
     with authed_client() as client:
         again = client.get("/api/config")
         assert again.json()["values"]["FNMUSIC_NETEASE_MY_PLAYLISTS"] == "true"
+
+
+def test_netease_playlist_recipients_save_replace_and_validate(env_file):
+    key = "FNMUSIC_NETEASE_PLAYLIST_USER_GUIDS"
+    with authed_client() as client:
+        view = client.get("/api/config").json()
+        assert view["values"][key] == "" and key not in view["presence"]
+        assert view["schema"][key]["reload"] == "hot"
+        saved = client.put("/api/config", json={"values": {key: '["b","a","b"]'}})
+        assert saved.status_code == 200
+        assert saved.json()["values"][key] == '["a","b"]'
+        assert saved.json()["actions"] == []
+        original = env_file.read_bytes()
+        for invalid in ('', 'null', '{}', '["shared"]', '[" a"]', '[1]', '"a"', []):
+            assert client.put("/api/config", json={"values": {key: invalid}}).status_code == 400
+            assert env_file.read_bytes() == original
+        assert client.put("/api/config", json={"values": {"FNMUSIC_NETEASE_MY_PLAYLISTS": True}}).status_code == 200
+        assert client.get("/api/config").json()["values"][key] == '["a","b"]'
+        assert client.put("/api/config", json={"values": {key: "[]"}}).status_code == 200
+        assert client.get("/api/config").json()["values"][key] == "[]"
 
 
 # ------------------------------------------------------------- 网易云歌单常驻 ---

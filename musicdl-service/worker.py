@@ -5,7 +5,8 @@ JSON 行协议（UTF-8）：
               "limit": ..., "song_id": str|null, "budget_s": float}
   stdout  -> {"type": "ready"}
           -> {"type": "entry", "entry": [item, download_headers, lyric]}  确认一首交一首
-          -> {"type": "result", "count": n, "partial": bool}
+          -> {"type": "stage", "stage": "search"|"probe"}  进入阶段时即时上报（超时定位用）
+          -> {"type": "result", "count": n, "partial": bool, "diag": {计数与耗时}}
           -> {"type": "error", "error": "TypeName (stage=search)"}
 
 输出通道约定：进程启动后先把fd1改道stderr，父进程按小块排空并丢弃库输出，
@@ -20,6 +21,8 @@ import json
 import os
 import sys
 import threading
+
+from hardening import sanitize_diag
 
 
 def _emit(proto_fd: int, message: dict) -> None:
@@ -55,21 +58,30 @@ def main() -> int:
             _emit(proto_fd, {"type": "error", "error": "invalid task"})
             continue
         try:
-            # 记录实际进入过的阶段；失败时用它给出可定位的 search/probe 标记。
+            # 记录实际进入过的阶段：失败时用它给出可定位的 search/probe 标记，
+            # 同时即时上报给父进程——任务超时被回收时，父进程据此知道卡在哪个阶段。
             stages: list = []
+
+            def report_stage(stage: str) -> None:
+                stages.append(stage)
+                _emit(proto_fd, {"type": "stage", "stage": stage})
+
             if task.get("op") == "official_search":
                 # 官方聚合：一次库调用，无探活阶段；仍走同一 entry/error 协议。
+                report_stage("search")
                 result = search_core.run_official_search_task(
                     task, lambda entry: _emit(proto_fd, {"type": "entry", "entry": entry}))
             else:
                 result = search_core.run_search_task(
                     task, lambda entry: _emit(proto_fd, {"type": "entry", "entry": entry}),
-                    on_stage=stages.append)
+                    on_stage=report_stage)
             _emit(proto_fd, {"type": "result",
                              "count": int(result.get("count") or 0),
                              "partial": bool(result.get("partial")) or any(
                                  t.is_alive() and t is not threading.current_thread()
-                                 for t in threading.enumerate())})
+                                 for t in threading.enumerate()),
+                             # 诊断只放行计数与耗时；歌名、地址、关键词不可能进入
+                             "diag": sanitize_diag(result.get("diag"))})
         except Exception as exc:  # noqa: BLE001 任务级失败上报后继续服务下一个任务
             # 阶段取最后一次进入的阶段；异常自带 stage 时优先用它。
             stage = getattr(exc, "stage", None) or (stages[-1] if stages else "unspecified")
