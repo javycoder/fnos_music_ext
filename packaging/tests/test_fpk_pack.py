@@ -21,6 +21,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FPK_DIR = REPO_ROOT / "packaging" / "fpk"
@@ -90,6 +91,21 @@ class TestManifest:
 
     def test_template_has_placeholder(self):
         assert "@VERSION@" in (FPK_DIR / "manifest.in").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("service", ["proxy", "webui-service", "musicdl-service", "lxmusic-service"])
+def test_packaged_requirements_exclude_incompatible_telemetry(stage: Path, service: str):
+    requirements = (stage / "app/repo" / service / "requirements.txt").read_text(encoding="utf-8")
+    dependencies = {}
+    for raw_line in requirements.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if line:
+            requirement = Requirement(line)
+            dependencies[requirement.name] = requirement.specifier
+    telemetry = dependencies.get("opentelemetry-api")
+    assert telemetry is not None
+    assert "1.45.2" in telemetry
+    assert "1.46.0" not in telemetry
 
 
 class TestUiConfig:
