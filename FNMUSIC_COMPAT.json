@@ -1,9 +1,9 @@
 {
-  "extension_version": "3.3.0-2",
+  "extension_version": "3.3.1-0",
   "music_versions": [
     "1.0.10",
     "1.1.19"
   ],
-  "checked_at": "2026-12-03",
-  "notes": "1.0.10 为既有适配基线。2026-12-03 通过局域网只读核对 NAS 的 /var/apps/trim.music/manifest：appname=trim.music，version=1.1.19；官方 /music/api/v1/sys/config 的 serverVersion 同为 1.1.19。此记录用于说明适配范围，不控制运行时行为。"
+  "checked_at": "2026-12-05",
+  "notes": "1.0.10 为既有适配基线。本次在 NAS 上只读核对官方应用清单，确认 trim.music 为 1.1.19。此记录用于说明适配范围，不控制运行时行为。"
 }
