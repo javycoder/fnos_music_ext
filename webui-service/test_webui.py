@@ -3607,3 +3607,26 @@ def test_scan_timing_ui_bindings():
     assert 'FNMUSIC_SCAN_DELAY_S: parseFloat($("#scan-delay").value)' in js
     assert 'FNMUSIC_SCAN_COOLDOWN_S: parseFloat($("#scan-cooldown").value)' in js
     assert "updateScanLabels" in js
+
+
+def test_search_show_source_defaults_and_saves(env_file):
+    """FNMUSIC_SEARCH_SHOW_SOURCE：默认 true、属于 search 分组且热重载，可正常保存与回读。"""
+    with authed_client() as client:
+        view = client.get("/api/config")
+        assert view.status_code == 200
+        body = view.json()
+        assert body["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "true"
+        assert body["schema"]["FNMUSIC_SEARCH_SHOW_SOURCE"]["kind"] == "bool"
+        assert body["schema"]["FNMUSIC_SEARCH_SHOW_SOURCE"]["group"] == "search"
+        assert body["schema"]["FNMUSIC_SEARCH_SHOW_SOURCE"]["reload"] == "hot"
+
+        saved = client.put("/api/config", json={"values": {"FNMUSIC_SEARCH_SHOW_SOURCE": False}})
+        assert saved.status_code == 200
+        assert "FNMUSIC_SEARCH_SHOW_SOURCE" in saved.json()["changed"]
+    assert "FNMUSIC_SEARCH_SHOW_SOURCE='false'" in env_file.read_text(encoding="utf-8")
+    with authed_client() as client:
+        again = client.get("/api/config")
+        assert again.json()["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "false"
+        restored = client.put("/api/config", json={"values": {"FNMUSIC_SEARCH_SHOW_SOURCE": True}})
+        assert restored.status_code == 200
+        assert restored.json()["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "true"

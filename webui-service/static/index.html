@@ -366,12 +366,13 @@
         <div class="page-head">
           <div>
             <h2><span>搜索设置</span><button class="help-btn" type="button" data-help="search" aria-label="搜索设置帮助">?</button></h2>
-            <p class="page-sub">设置搜索翻页策略，日常使用保持默认即可。</p>
+            <p class="page-sub">设置搜索结果显示与翻页策略，日常使用保持默认即可。</p>
           </div>
         </div>
         <div class="card">
           <div class="card-title"><span>在线搜索与翻页策略</span><button class="help-btn" type="button" data-help="search" aria-label="搜索设置帮助">?</button></div>
           <label class="switch-row"><span>开启搜索自动深分页<span class="sub">首屏有效结果不够时自动向后翻页补齐，本地歌曲始终置顶</span></span><input type="checkbox" id="search-deep"></label>
+          <label class="switch-row"><span>搜索结果显示来源<span class="sub">开启后在单曲与歌单搜索结果前显示音源来源前缀；关闭后隐藏来源前缀，仍保留 [VIP] 试听提示</span></span><input type="checkbox" id="search-show-source"></label>
           <label class="field"><span>Web 搜索结果数量</span>
             <input class="input" id="search-web-limit" type="number" min="1" max="200" step="1" inputmode="numeric">
           </label>
@@ -858,6 +859,7 @@
     <p><b>精选公共歌单</b>开启后，可按飞牛音乐用户分别勾选网易/洛雪的官方榜单与分类歌单，作为只读歌单展示（单个歌单最多载入前 1,000 首）。勾选“同步全部用户”后，所有用户共用“全部用户”歌单；取消后恢复各用户自己的历史配置。两套配置独立保存，切换后需保存生效。musicdl 没有统一的歌单发现接口。</p>
   </template>
   <template data-help-id="search">
+    <p><b>搜索结果显示来源：</b>默认开启。开启时会在单曲搜索（如 <code>[music box]</code>、<code>[dl]</code>、<code>[脚本名-平台]</code>）与歌单搜索（如 <code>[网易]</code>、<code>[酷我]</code>）的结果标题前显示来源标识；关闭后不显示这些来源前缀，但网易付费歌曲的 <code>[VIP]</code> 试听提示以及首页精选公共歌单的来源前缀仍保留。</p>
     <p><b>自动深分页：</b>首屏有效结果不够填满列表时，自动向后翻页补齐。本地曲库歌曲始终排在最前；musicdl 不支持分页，仅参与首屏。关闭后只显示首次搜索结果。</p>
     <p><b>超时与页数：</b>单次搜索默认最多等 15 秒，超时只交付本地结果；自动翻页默认最多 10 页，避免频繁请求触发音源风控。</p>
     <p><b>Web 搜索结果数量：</b>官方网页版的单曲搜索会一次显示接口返回的全部结果，不会自动请求下一页。本插件需要联网搜索音源，不能一次性返回太多结果：数量设得越大，搜索耗时可能越长，搜索失败的概率也可能上升，因此请结合自己的需求适度设置本数值（默认 50）。此设置只影响网页版单曲搜索，不影响 App 和主动分页的请求。</p>

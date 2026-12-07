@@ -4369,6 +4369,41 @@ test("loadStatus：musicdl 搜索健康为 ok、idle 或字段缺失时，保持
   }
 });
 
+test("搜索结果显示来源：HTML 结构、默认勾选、标脏提交与旧后端兼容", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  const searchSection = html.split('id="page-search"')[1].split("</section>")[0];
+  assert.ok(searchSection.includes('id="search-show-source"'), "搜索设置页应包含 #search-show-source 开关");
+  const help = html.match(/<template data-help-id="search">[\s\S]*?<\/template>/);
+  assert.ok(help && help[0].includes("搜索结果显示来源"), "搜索设置帮助需说明来源前缀开关");
+
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: { FNMUSIC_SEARCH_SHOW_SOURCE: { kind: "bool" } } });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#search-show-source").disabled, false);
+  assert.strictEqual(els.get("#search-show-source").checked, true);
+
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: { FNMUSIC_SEARCH_SHOW_SOURCE: "false" },
+    schema: { FNMUSIC_SEARCH_SHOW_SOURCE: { kind: "bool" } },
+  });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#search-show-source").checked, false);
+
+  els.get("#save-bar").classList.remove("show");
+  els.get("#search-show-source").checked = true;
+  await els.get("#search-show-source").dispatch("change");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), true);
+  assert.strictEqual(global.collectConfig().FNMUSIC_SEARCH_SHOW_SOURCE, true);
+
+  // 旧后端缺少 schema 时禁用且不提交未知键
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: {} });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#search-show-source").disabled, true);
+  assert.ok(!("FNMUSIC_SEARCH_SHOW_SOURCE" in global.collectConfig()));
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;

@@ -557,3 +557,31 @@ def test_resolved_chart_cover_survives_summary_refresh():
     assert disk["summary"]["cover_url"] == "http://img.test/kg8888.jpg"
     pubpl.reset_for_test()
     assert pubpl.cover_url_for(guid) == "http://img.test/kg8888.jpg"
+
+
+@pytest.mark.anyio
+async def test_load_summary_concurrent_waiters_respect_independent_show_source(monkeypatch):
+    """共享单次上游拉取时，不同调用方各自按 show_source 渲染卡片名称。"""
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def fake_fetch(client, entry):
+        calls.append(entry["id"])
+        entered.set()
+        await release.wait()
+        return dict(SUMMARY)
+
+    monkeypatch.setattr(pubpl, "_fetch_summary", fake_fetch)
+    monkeypatch.setattr(pubpl, "_provider_client", lambda *args: None)
+
+    first = asyncio.create_task(pubpl.load_summary(app.state, SELECTION[0], show_source=True))
+    await entered.wait()
+    second = asyncio.create_task(pubpl.load_summary(app.state, SELECTION[0], show_source=False))
+    await asyncio.sleep(0)
+    release.set()
+
+    card_with_tag, card_plain = await asyncio.gather(first, second)
+    assert card_with_tag["name"] == "[网易] 热歌榜"
+    assert card_plain["name"] == "热歌榜"
+    assert len(calls) == 1

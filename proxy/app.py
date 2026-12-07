@@ -194,6 +194,16 @@ def _web_search_limit_from_env(raw: str | None, default: int = 50) -> int:
     return value if 1 <= value <= 200 else default
 
 
+def _parse_bool_default_true(raw: str | None) -> "bool | None":
+    """解析默认为 true 的布尔开关；空值回退 True，非法拼写返回 None。"""
+    text = str(raw or "").strip().lower()
+    if not text or text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
 def _initial_musicdl_official_search() -> bool:
     """musicdl 官方聚合搜索开关的启动初值（仅诊断展示用，真正选引擎的是
     musicdl 服务每次请求实时读 .env）。缺键时按统一规则判定：存量部署且已
@@ -251,6 +261,8 @@ CONF = {
     # 只能控制单次响应数量；1-200，默认 50。显式分页请求与 App 不受它影响。
     "web_search_result_limit": _web_search_limit_from_env(
         os.environ.get("FNMUSIC_WEB_SEARCH_RESULT_LIMIT")),
+    # 搜索结果显示来源前缀（热重载，管理页可改）：默认开；关闭后隐藏单曲与歌单搜索结果前缀
+    "search_show_source": _parse_bool_default_true(os.environ.get("FNMUSIC_SEARCH_SHOW_SOURCE")) is not False,
     "netease_quality": os.environ.get("FNMUSIC_NETEASE_QUALITY", "lossless"),
     "netease_search_limit": int(os.environ.get("FNMUSIC_NETEASE_SEARCH_LIMIT", "50")),
     "upstream_sock": os.environ.get("FNMUSIC_UPSTREAM_SOCK", "/var/run/trim_music_upstream.socket"),
@@ -705,6 +717,7 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_SEARCH_DEEP_PAGE": ("search_deep_page", "bool"),
     "FNMUSIC_SEARCH_DEEP_MAX_PAGES": ("search_deep_max_pages", "deep_pages"),
     "FNMUSIC_WEB_SEARCH_RESULT_LIMIT": ("web_search_result_limit", "web_search_limit"),
+    "FNMUSIC_SEARCH_SHOW_SOURCE": ("search_show_source", "strict_bool_default_true"),
     "FNMUSIC_PLAY_QUALITY": ("play_quality", "play_quality"),
     "FNMUSIC_DOWNLOAD_QUALITY": ("download_quality", "download_quality"),
     "FNMUSIC_QUALITY_MODE": ("quality_mode", "quality_mode"),
@@ -790,6 +803,8 @@ def _env_watch_parse(raw: str, kind: str):
     raw = str(raw or "").strip()
     if kind == "direct_bool":
         return raw.lower() in ("true", "1", "yes", "on")
+    if kind == "strict_bool_default_true":
+        return _parse_bool_default_true(raw)
     if kind in ("bool", "strict_bool"):
         if kind == "strict_bool" and raw.lower() not in ("true", "1", "yes", "false", "0", "no", ""):
             return None
@@ -5164,9 +5179,10 @@ def merge_online_tracks(
 
     page_online = filtered_online
 
+    show_source = bool(CONF.get("search_show_source", True))
     for it in page_online:
-        # 搜索结果在线条目带来源标记；merge_online_tracks 仅被 search_track 调用
-        target_list.append(build_online_track(it, mark_source=True))
+        # 搜索结果在线条目按配置决定是否加来源标记；merge_online_tracks 仅被 search_track 调用
+        target_list.append(build_online_track(it, mark_source=show_source))
 
     parts = CONF["search_list_path"].split(".")
     parent = upstream_json
@@ -14349,6 +14365,13 @@ def _align_playlist_card_guid(card: dict, requested_guid: str) -> dict:
     return card
 
 
+def _public_playlist_show_source(user_guid: str, entry: dict) -> bool:
+    """判断公共歌单卡片是否显示来源前缀：首页已订阅歌单始终保留，仅搜索发现的歌单跟随搜索开关。"""
+    if pubpl.selection_allows(CONF, user_guid, entry):
+        return True
+    return bool(CONF.get("search_show_source", True))
+
+
 @app.get("/music/api/v1/playlist/detail")
 async def playlist_detail(request: Request):
     raw_guid = str(request.query_params.get("guid") or "").strip()
@@ -14360,10 +14383,11 @@ async def playlist_detail(request: Request):
             return auth_resp or JSONResponse(content={"code": -1, "msg": "unauthorized", "data": None}, status_code=401)
         if not _public_playlist_allowed(user_guid, public_entry):
             return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
+        show_source = _public_playlist_show_source(user_guid, public_entry)
         try:
-            card = await pubpl.load_summary(request.app.state, public_entry)
+            card = await pubpl.load_summary(request.app.state, public_entry, show_source=show_source)
         except Exception:
-            card = pubpl.cached_card(pubpl.playlist_guid(public_entry))
+            card = pubpl.cached_card(pubpl.playlist_guid(public_entry), show_source=show_source)
         if card is None:
             return JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
         tracks = pubpl.cached_tracks(pubpl.playlist_guid(public_entry))
@@ -14508,10 +14532,11 @@ async def playlist_batch_detail(request: Request):
         entry = pubpl.entry_from_guid(g)
         if entry is None or not _public_playlist_allowed(user_guid, entry):
             continue
+        show_source = _public_playlist_show_source(user_guid, entry)
         try:
-            card = await pubpl.load_summary(request.app.state, entry)
+            card = await pubpl.load_summary(request.app.state, entry, show_source=show_source)
         except Exception:
-            card = pubpl.cached_card(g)
+            card = pubpl.cached_card(g, show_source=show_source)
         if card is not None:
             tracks = pubpl.cached_tracks(g)
             if tracks is not None:

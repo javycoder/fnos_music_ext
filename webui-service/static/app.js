@@ -814,6 +814,13 @@ function applyConfigToForm() {
   refreshLlmUsage();
   $("#search-timeout").value = v.FNMUSIC_SEARCH_TIMEOUT || "30";
   $("#search-deep").checked = v.FNMUSIC_SEARCH_DEEP_PAGE !== "false";
+  const hasShowSource = Boolean(configSchema.FNMUSIC_SEARCH_SHOW_SOURCE);
+  const showSourceEl = $("#search-show-source");
+  showSourceEl.disabled = !hasShowSource;
+  // 默认开启；仅在收到明确的假值时取消勾选，缺 schema 的旧后端保持禁用
+  showSourceEl.checked = hasShowSource
+    ? !["false", "0", "no", "off"].includes(String(v.FNMUSIC_SEARCH_SHOW_SOURCE ?? "true").trim().toLowerCase())
+    : false;
   $("#search-deep-max").value = v.FNMUSIC_SEARCH_DEEP_MAX_PAGES || "10";
   const webLimitEl = $("#search-web-limit");
   webLimitEl.disabled = !configSchema.FNMUSIC_WEB_SEARCH_RESULT_LIMIT;
@@ -918,6 +925,8 @@ function collectConfig() {
     FNMUSIC_LLM_DAILY_ENABLED: $("#llm-daily").checked,
     FNMUSIC_SEARCH_TIMEOUT: parseInt($("#search-timeout").value || "30", 10) || 30,
     FNMUSIC_SEARCH_DEEP_PAGE: $("#search-deep").checked,
+    ...(configSchema.FNMUSIC_SEARCH_SHOW_SOURCE
+      ? { FNMUSIC_SEARCH_SHOW_SOURCE: $("#search-show-source").checked } : {}),
     FNMUSIC_SEARCH_DEEP_MAX_PAGES: parseInt($("#search-deep-max").value || "10", 10) || 10,
     ...(configSchema.FNMUSIC_WEB_SEARCH_RESULT_LIMIT
       ? { FNMUSIC_WEB_SEARCH_RESULT_LIMIT: webSearchLimitNumber() } : {}),
@@ -3844,7 +3853,7 @@ $("#lx-auto-switch").addEventListener("change", () => {
   markDirty("洛雪自动切源设置需保存后生效");
 });
 $("#lx-platform-preferred").addEventListener("change", () => markDirty("洛雪平台优选设置需保存后生效"));
-["#recommend-hot", "#recommend-daily", "#search-deep", "#tee-enabled", "#fav-autobind", "#auto-cover", "#lyric-auto-dl", "#netease-my-playlists", "#netease-playlist-resident"].forEach((sel) =>
+["#recommend-hot", "#recommend-daily", "#search-deep", "#search-show-source", "#tee-enabled", "#fav-autobind", "#auto-cover", "#lyric-auto-dl", "#netease-my-playlists", "#netease-playlist-resident"].forEach((sel) =>
   $(sel).addEventListener("change", () => markDirty()));
 ["#direct-netease", "#direct-musicdl", "#direct-lx"].forEach((sel) =>
   $(sel).addEventListener("change", () => markDirty("播放直连策略需保存后生效")));

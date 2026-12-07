@@ -299,7 +299,15 @@ def _source_label(source: str) -> str:
     }.get(source, source.upper())
 
 
-def _card_from_summary(entry: dict, summary: dict) -> dict:
+def format_card_name(entry: dict, summary: dict, *, show_source: bool = True) -> str:
+    """按开关格式化歌单展示名称；原始 summary 始终保持无前缀。"""
+    raw_name = str(summary.get("name") or entry["id"])
+    if not show_source:
+        return raw_name
+    return f"[{_source_label(entry['source'])}] {raw_name}"
+
+
+def _card_from_summary(entry: dict, summary: dict, *, show_source: bool = True) -> dict:
     guid = playlist_guid(entry)
     cover_url = str(summary.get("cover_url") or "")
     if cover_url:
@@ -314,7 +322,7 @@ def _card_from_summary(entry: dict, summary: dict) -> dict:
         count = len(loaded)
     return {
         "guid": guid,
-        "name": f"[{_source_label(entry['source'])}] {str(summary.get('name') or entry['id'])}",
+        "name": format_card_name(entry, summary, show_source=show_source),
         "coverId": "track_" + fake_guid(guid),
         "createdAt": updated or int(time.time()),
         "updatedAt": updated or int(time.time()),
@@ -323,7 +331,7 @@ def _card_from_summary(entry: dict, summary: dict) -> dict:
     }
 
 
-def remember_discovery_summary(entry: dict, summary: dict) -> dict | None:
+def remember_discovery_summary(entry: dict, summary: dict, *, show_source: bool = True) -> dict | None:
     """把搜索发现的公开摘要放进内存缓存。只用于展示，不授予访问权。"""
     if not isinstance(entry, dict) or not isinstance(summary, dict):
         return None
@@ -350,7 +358,7 @@ def remember_discovery_summary(entry: dict, summary: dict) -> dict | None:
     payload = {"name": name, "cover_url": str(summary.get("cover_url") or ""), "track_count": count, "updated_at": updated}
     guid = playlist_guid(clean)
     _summary_cache[guid] = (payload, time.monotonic() + _SUMMARY_TTL_S)
-    return _card_from_summary(clean, payload)
+    return _card_from_summary(clean, payload, show_source=show_source)
 
 
 def _summary_disk_path(guid: str) -> str:
@@ -396,35 +404,38 @@ async def _fetch_summary(client: httpx.AsyncClient, entry: dict) -> dict:
     return summary
 
 
-async def load_summary(app_state, entry: dict) -> "dict | None":
+async def load_summary(app_state, entry: dict, *, show_source: bool = True) -> "dict | None":
     guid = playlist_guid(entry)
     hit = _summary_cache.get(guid)
     if hit and time.monotonic() < hit[1]:
-        return _card_from_summary(entry, hit[0])
+        return _card_from_summary(entry, hit[0], show_source=show_source)
     if time.monotonic() < _summary_fail_until.get(guid, 0.0):
         disk = _load_disk_summary(guid)
-        return _card_from_summary(entry, disk[1]) if disk else None
+        return _card_from_summary(entry, disk[1], show_source=show_source) if disk else None
     existing = _summary_tasks.get(guid)
     if existing is not None and not existing.done():
-        return await asyncio.shield(existing)
+        summary = await asyncio.shield(existing)
+        return _card_from_summary(entry, summary, show_source=show_source) if summary is not None else None
 
-    async def run() -> dict:
+    async def run() -> "dict | None":
+        # 共享任务只拉取干净 summary，再由各自调用方按 show_source 渲染，避免并发调用相互覆盖
         try:
             summary = await _fetch_summary(_provider_client(app_state, entry), entry)
             _summary_fail_until.pop(guid, None)
-            return _card_from_summary(entry, summary)
+            return summary
         except Exception as exc:
             _summary_fail_until[guid] = time.monotonic() + _FAIL_COOLDOWN_S
             disk = _load_disk_summary(guid)
             if disk is None:
                 logger.info("public playlist summary failed (%s): %s", guid, exc)
                 raise
-            return _card_from_summary(entry, disk[1])
+            return disk[1]
 
     task = asyncio.get_running_loop().create_task(run())
     _summary_tasks[guid] = task
     task.add_done_callback(lambda done: _finish_shared(_summary_tasks, guid, done))
-    return await asyncio.shield(task)
+    summary = await asyncio.shield(task)
+    return _card_from_summary(entry, summary, show_source=show_source) if summary is not None else None
 
 
 async def peek_cards(app_state, conf: dict, build_track, user_guid: str = "") -> list[dict]:
@@ -449,13 +460,13 @@ async def peek_cards(app_state, conf: dict, build_track, user_guid: str = "") ->
     return cards
 
 
-def cached_card(guid: str) -> "dict | None":
+def cached_card(guid: str, *, show_source: bool = True) -> "dict | None":
     hit = _summary_cache.get(guid)
     if hit and time.monotonic() < hit[1]:
         entry = entry_from_guid(guid)
-        return _card_from_summary(entry, hit[0]) if entry else None
+        return _card_from_summary(entry, hit[0], show_source=show_source) if entry else None
     disk = _load_disk_summary(guid)
-    return _card_from_summary(entry_from_guid(guid), disk[1]) if disk and disk[0] else None
+    return _card_from_summary(entry_from_guid(guid), disk[1], show_source=show_source) if disk and disk[0] else None
 
 
 def cover_url_for(guid: str) -> str:
