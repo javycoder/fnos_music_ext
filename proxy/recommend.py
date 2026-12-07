@@ -31,6 +31,7 @@ import time
 import zlib
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -1117,7 +1118,14 @@ def _llm_endpoint(base: str) -> tuple[str, str]:
     """按协议返回 (protocol, url)；base 已带对应路径后缀时不重复拼接。"""
     protocol = llm_protocol()
     suffix = "/responses" if protocol == "responses" else "/chat/completions"
-    return protocol, (base if base.endswith(suffix) else f"{base}{suffix}")
+    try:
+        parts = urlsplit(base)
+        path = parts.path.rstrip("/")
+        if not path.endswith(suffix):
+            path += suffix
+        return protocol, parts._replace(path=path, fragment="").geturl()
+    except ValueError:
+        return protocol, base
 
 
 _MAX_TOKEN_VALUE = 1_000_000_000
@@ -1284,6 +1292,7 @@ _LLM_STAGE_LABELS = {
     "read_timeout": "读取响应超时",
     "write_timeout": "发送请求超时",
     "pool_timeout": "等待连接池超时",
+    "total_timeout": "超过请求总时限",
     "timeout": "请求超时",
     "network": "网络请求异常",
     "http": "HTTP 错误",
@@ -1315,6 +1324,22 @@ def _redact_text(text: object, limit: int = 300) -> str:
     if _fnlog_redact is not None:
         sanitized = _fnlog_redact(sanitized)
     return sanitized[:limit]
+
+
+def _llm_diagnostic_origin(url: str) -> str:
+    """网关路径、查询参数和用户信息都可能包含凭据，诊断只保留协议、主机和端口。"""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+        if parts.scheme not in ("http", "https") or not host:
+            return "(无效地址)"
+        if ":" in host:
+            host = f"[{host}]"
+        return _redact_text(f"{parts.scheme}://{host}" + (f":{port}" if port is not None else ""))
+    except ValueError:
+        return "(无效地址)"
 
 
 def _elapsed_ms(started_monotonic: float) -> int:
@@ -1405,7 +1430,7 @@ async def _llm_complete_with_meta(
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
-    safe_url = _redact_text(url, 240)
+    safe_url = _llm_diagnostic_origin(url)
     extra_keys = ",".join(sorted(str(k) for k in extra.keys())) or "-"
     logger.info(
         "[llm] request caller=%s protocol=%s model=%s endpoint=%s timeout_s=%g max_tokens=%d extra_keys=%s prompt_chars=%d system_chars=%d",
@@ -1413,7 +1438,9 @@ async def _llm_complete_with_meta(
     )
     started = time.monotonic()
     try:
-        resp = await http_client.post(url, json=payload, headers=headers, timeout=timeout_s)
+        # HTTPX 的读超时针对单次读取，另设总时限，防止持续分段返回时越过配置值。
+        async with asyncio.timeout(timeout_s):
+            resp = await http_client.post(url, json=payload, headers=headers, timeout=timeout_s)
     except asyncio.CancelledError:
         # 请求已发出后被取消（配置变更/任务取消）：按实际尝试记一次账后原样抛出，
         # 绝不吞掉取消。取消不是模型失败，不覆盖“最近失败”原因。
@@ -1426,26 +1453,29 @@ async def _llm_complete_with_meta(
         raise
     except LLMFailure:
         raise
-    except httpx.TimeoutException as e:
+    except (httpx.TimeoutException, TimeoutError) as e:
         elapsed_ms = _elapsed_ms(started)
-        stage, phase = "timeout", "阶段未知"
-        for exc_cls, stage_name, phase_label in _TIMEOUT_PHASE_MAP:
-            if isinstance(e, exc_cls):
-                stage, phase = stage_name, phase_label
-                break
-        detail = f"{phase}超时（配置 {timeout_s:g} 秒）"
+        if isinstance(e, TimeoutError):
+            stage, detail = "total_timeout", f"超过请求总时限（配置 {timeout_s:g} 秒）"
+        else:
+            stage, phase = "timeout", "阶段未知"
+            for exc_cls, stage_name, phase_label in _TIMEOUT_PHASE_MAP:
+                if isinstance(e, exc_cls):
+                    stage, phase = stage_name, phase_label
+                    break
+            detail = f"{phase}超时（配置 {timeout_s:g} 秒）"
         llm_usage.record(None, "timeout", detail, actual_request=True,
                          unknown_cause="transportError")
         logger.warning(
-            "[llm] timeout caller=%s stage=%s phase=%s configured_s=%g elapsed_ms=%d model=%s endpoint=%s",
-            caller, stage, phase, timeout_s, elapsed_ms, model, safe_url,
+            "[llm] timeout caller=%s stage=%s configured_s=%g elapsed_ms=%d model=%s endpoint=%s",
+            caller, stage, timeout_s, elapsed_ms, model, safe_url,
         )
         raise LLMFailure(
             "timeout", detail, stage=stage, elapsed_ms=elapsed_ms, timeout_s=timeout_s,
         ) from e
     except Exception as e:
         elapsed_ms = _elapsed_ms(started)
-        safe_err = _redact_text(str(e), 240) or type(e).__name__
+        safe_err = type(e).__name__
         llm_usage.record(None, "network", str(type(e).__name__), actual_request=True,
                          unknown_cause="transportError")
         logger.warning(
@@ -1679,8 +1709,8 @@ async def test_llm_config(http_client: httpx.AsyncClient) -> dict[str, Any]:
     )
     config_snapshot = {
         "protocol": protocol,
-        "base_url": _redact_text(base, 200) if base else "",
-        "endpoint": _redact_text(endpoint, 240) if endpoint else "",
+        "base_url": _llm_diagnostic_origin(base),
+        "endpoint": _llm_diagnostic_origin(endpoint),
         "model": model,
         "timeout_s": timeout_s,
         "max_tokens": max_tokens,

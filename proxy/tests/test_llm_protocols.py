@@ -246,6 +246,42 @@ async def test_timeout_phase_records_safe_detail_once(monkeypatch, error_type, p
 
 
 @pytest.mark.anyio
+async def test_manual_probe_enforces_total_request_deadline(monkeypatch):
+    _configure_llm(monkeypatch)
+    monkeypatch.setattr(dailyrec, "llm_timeout_s", lambda: 0.02)
+
+    async def slow_success(_request):
+        await asyncio.sleep(0.10)
+        return httpx.Response(200, json=_chat_body(json.dumps(_CANDIDATES)))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_success)) as client:
+        report = await dailyrec.test_llm_config(client)
+
+    assert (report["ok"], report["within_timeout"], report["reason"]) == (False, False, "timeout")
+    assert llm_usage.used_today()["requests"] == 1
+
+
+@pytest.mark.anyio
+async def test_manual_probe_keeps_gateway_credentials_out_of_diagnostics(monkeypatch, caplog):
+    _configure_llm(monkeypatch, "https://gateway.invalid/private-path/v1?access_config=private-value")
+    caplog.set_level("INFO", logger="fnmusic_proxy.recommend")
+
+    def respond(request):
+        assert request.url.path == "/private-path/v1/chat/completions"
+        assert request.url.params["access_config"] == "private-value"
+        return httpx.Response(200, json=_chat_body(json.dumps(_CANDIDATES)))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        report = await dailyrec.test_llm_config(client)
+
+    assert report["ok"]
+    assert "https://gateway.invalid" in caplog.text
+    for secret in ("private-path", "private-value"):
+        assert secret not in caplog.text
+        assert secret not in json.dumps(report)
+
+
+@pytest.mark.anyio
 async def test_unparseable_content_raises_parse(monkeypatch):
     _configure_llm(monkeypatch)
     transport = _capture_transport(
