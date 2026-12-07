@@ -255,6 +255,103 @@ function lxTimeoutNumber(selector, label) {
   return value;
 }
 
+function llmTimeoutNumber() {
+  const text = $("#llm-timeout").value.trim();
+  const value = Number(text);
+  if (!text || !Number.isFinite(value) || value < 5 || value > 60) {
+    throw new Error("单次请求超时必须是 5–60 秒的数字");
+  }
+  return value;
+}
+
+function formatLlmUsageReport(usage) {
+  if (!usage || typeof usage !== "object") return "未调用上游或无用量信息";
+  if (usage.unknown) {
+    const partial = (usage.prompt || usage.completion || usage.total)
+      ? `（已返回部分字段：输入 ${usageNumber(usage.prompt)} / 输出 ${usageNumber(usage.completion)} / 总计 ${usageNumber(usage.total)}）`
+      : "";
+    return `用量未知${partial}`;
+  }
+  const reasoning = Number(usage.reasoning) > 0 ? `（含推理 ${usageNumber(usage.reasoning)}）` : "";
+  return `输入 ${usageNumber(usage.prompt)} / 输出 ${usageNumber(usage.completion)}${reasoning} / 总计 ${usageNumber(usage.total)}`;
+}
+
+async function testLlmConfig() {
+  const btn = $("#llm-test");
+  const box = $("#llm-test-report");
+  if (!btn || !box || btn.disabled) return;
+  const hadDirty = dirty;
+  btn.disabled = true;
+  btn.textContent = "测试中…";
+  box.hidden = false;
+  box.className = "report";
+  box.textContent = "正在使用已保存的大模型配置发起端到端测试（生成推荐并校验 JSON 解析），请稍候…"
+    + (hadDirty ? "\n注意：当前页面有未保存的修改，本次测试使用已保存的配置。" : "");
+  let attempted = false;
+  try {
+    attempted = true;
+    const response = await api("/api/maintenance/llm-test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    }, 90000);
+    if (!response || typeof response !== "object") {
+      throw new Error("大模型测试响应无效");
+    }
+    const ok = response.ok === true;
+    const cfg = response.config || {};
+    const parsed = response.parsed || {};
+    const elapsedText = Number.isFinite(Number(response.elapsed_s))
+      ? `${Number(response.elapsed_s).toFixed(2).replace(/\.?0+$/, "")} 秒`
+      : `${Math.max(0, Number(response.elapsed_ms) || 0)} 毫秒`;
+    const timeoutText = Number.isFinite(Number(response.timeout_s)) ? `${Number(response.timeout_s)} 秒` : "-";
+    let timeoutConclusion = "未发起上游请求";
+    if (response.within_timeout === true) {
+      timeoutConclusion = `在超时内返回（耗时 ${elapsedText} / 上限 ${timeoutText}）`;
+    } else if (response.within_timeout === false) {
+      timeoutConclusion = `已超时（实际等待 ${elapsedText} / 上限 ${timeoutText}）`;
+    }
+    const lines = [
+      `<div class="kv"><b>测试结论</b>${ok ? "通过 ✓" : "失败 ✗"} · ${escapeHtml(response.phase_label || response.reason || "-")}</div>`,
+      `<div class="kv"><b>超时判定</b>${escapeHtml(timeoutConclusion)}</div>`,
+      `<div class="kv"><b>已保存配置</b>${escapeHtml(cfg.protocol === "responses" ? "Responses" : "Chat Completions")} · 模型 ${escapeHtml(cfg.model || "-")} · 最大输出 ${escapeHtml(String(cfg.max_tokens ?? "-"))}</div>`,
+    ];
+    if (response.usage !== undefined && response.usage !== null) {
+      lines.push(`<div class="kv"><b>Token 用量</b>${escapeHtml(formatLlmUsageReport(response.usage))}</div>`);
+    }
+    if (ok) {
+      const sample = Array.isArray(parsed.sample) && parsed.sample.length
+        ? `（样例：${parsed.sample.map((s) => escapeHtml(String(s))).join("、")}）` : "";
+      lines.push(`<div class="kv"><b>推荐 JSON</b>可解析，共 ${usageNumber(parsed.candidate_count)} 首候选${sample}</div>`);
+    } else {
+      const detailParts = [response.reason || ""];
+      if (response.code) detailParts.push(`[${response.code}]`);
+      if (response.detail) detailParts.push(response.detail);
+      lines.push(`<div class="kv"><b>失败详情</b>${escapeHtml(detailParts.filter(Boolean).join(" "))}</div>`);
+      if (response.stage === "parse") {
+        const jsonHint = parsed.json_valid ? "JSON 语法合法但未提取出有效歌曲字段" : "正文不是合法 JSON";
+        lines.push(`<div class="kv"><b>推荐 JSON</b>解析失败（${escapeHtml(jsonHint)}）</div>`);
+      }
+    }
+    if (response.budget_warning) {
+      lines.push(`<div class="kv"><b>预算提示</b>${escapeHtml(response.budget_warning)}</div>`);
+    }
+    if (hadDirty) {
+      lines.push('<div class="kv"><b>提示</b>当前表单有未保存修改；如需测试新配置，请先点下方「保存并生效」后再测</div>');
+    }
+    box.className = ok ? "report ok" : "report fail";
+    box.innerHTML = lines.join("");
+  } catch (exc) {
+    box.className = "report fail";
+    box.innerHTML = `<div class="kv"><b>测试失败</b>${escapeHtml(exc.message || "请求异常")}</div>`
+      + (hadDirty ? '<div class="kv"><b>提示</b>当前表单有未保存修改；本次测试基于已保存配置</div>' : "");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "大模型测试";
+    if (attempted) void refreshLlmUsage();
+  }
+}
+
 function webSearchLimitNumber() {
   const text = $("#search-web-limit").value.trim();
   if (!text) return 50; // 空白按默认提交，不把清空当成无效编辑
@@ -803,6 +900,11 @@ function applyConfigToForm() {
   $("#llm-key").value = v.FNMUSIC_LLM_API_KEY || "";
   $("#llm-model").value = v.FNMUSIC_LLM_MODEL || "";
   $("#llm-protocol").value = v.FNMUSIC_LLM_PROTOCOL === "responses" ? "responses" : "chat";
+  const hasLlmTimeout = Boolean(configSchema.FNMUSIC_LLM_TIMEOUT_S);
+  if ($("#llm-timeout")) {
+    $("#llm-timeout").disabled = !hasLlmTimeout;
+    $("#llm-timeout").value = v.FNMUSIC_LLM_TIMEOUT_S ?? "20";
+  }
   $("#llm-max-tokens").value = v.FNMUSIC_LLM_MAX_TOKENS || "8192";
   $("#llm-daily-limit").value = v.FNMUSIC_LLM_DAILY_TOKEN_LIMIT ?? "1000000";
   $("#llm-extra-body").value = v.FNMUSIC_LLM_EXTRA_BODY || "";
@@ -918,6 +1020,7 @@ function collectConfig() {
     FNMUSIC_LLM_API_KEY: $("#llm-key").value.trim(),
     FNMUSIC_LLM_MODEL: $("#llm-model").value.trim(),
     FNMUSIC_LLM_PROTOCOL: $("#llm-protocol").value === "responses" ? "responses" : "chat",
+    ...(configSchema.FNMUSIC_LLM_TIMEOUT_S ? { FNMUSIC_LLM_TIMEOUT_S: llmTimeoutNumber() } : {}),
     FNMUSIC_LLM_MAX_TOKENS: parseInt($("#llm-max-tokens").value || "8192", 10) || 8192,
     FNMUSIC_LLM_DAILY_TOKEN_LIMIT: parseInt($("#llm-daily-limit").value ?? "1000000", 10),
     FNMUSIC_LLM_EXTRA_BODY: $("#llm-extra-body").value.trim(),
@@ -3832,8 +3935,10 @@ DIR_FIELDS.forEach(bindDirField);
 })();
 
 /* -------------------------------------------------------------- 表单脏标记 */
-["#tee-max", "#llm-base", "#llm-key", "#llm-model", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#search-web-limit", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
+["#tee-max", "#llm-base", "#llm-key", "#llm-model", "#llm-timeout", "#llm-max-tokens", "#llm-daily-limit", "#llm-extra-body", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#search-web-limit", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
   $(sel).addEventListener("input", () => markDirty()));
+$("#llm-protocol")?.addEventListener("change", () => markDirty());
+$("#llm-test")?.addEventListener("click", () => testLlmConfig());
 ["#llm-liked", "#llm-daily"].forEach((sel) => $(sel).addEventListener("change", () => {
   updateLlmLikedSettings();
   markDirty();

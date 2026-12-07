@@ -656,3 +656,140 @@ async def test_parse_failure_updates_reason_without_double_counting(monkeypatch,
     assert today["total"] == 16
     assert today["unknownUsageRequests"] == 0
     assert today["lastFailure"]["reason"] == "parse"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("protocol", ["chat", "responses"])
+async def test_test_llm_config_success_and_sanitized_logs(monkeypatch, caplog, protocol):
+    """Issue #167：端到端大模型测试成功返回耗时、用量、解析样例，且日志脱敏不含明文密钥。"""
+    secret_key = "sk-super-secret-value-12345"
+    monkeypatch.setenv("FNMUSIC_LLM_BASE_URL", "https://llm.invalid/v1?api_key=url-secret-999")
+    monkeypatch.setenv("FNMUSIC_LLM_API_KEY", secret_key)
+    monkeypatch.setenv("FNMUSIC_LLM_MODEL", "test-model-fast")
+    monkeypatch.setenv("FNMUSIC_LLM_PROTOCOL", protocol)
+    monkeypatch.setenv("FNMUSIC_LLM_TIMEOUT_S", "35")
+    content = json.dumps(_CANDIDATES[:5], ensure_ascii=False)
+    body = _chat_body(content) if protocol == "chat" else _responses_body(content)
+    transport = _capture_transport([], lambda r: httpx.Response(200, json=body))
+
+    caplog.set_level("INFO", logger="fnmusic_proxy.recommend")
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await dailyrec.test_llm_config(client)
+
+    assert result["ok"] is True
+    assert result["within_timeout"] is True
+    assert result["stage"] == "ok"
+    assert result["reason"] == "ok"
+    assert result["timeout_s"] == 35.0
+    assert result["elapsed_ms"] >= 0
+    assert result["usage"]["total"] == 150
+    assert result["parsed"]["json_valid"] is True
+    assert result["parsed"]["candidate_count"] == 5
+    assert len(result["parsed"]["sample"]) == 3
+    assert result["config"]["protocol"] == protocol
+    assert result["config"]["model"] == "test-model-fast"
+    assert secret_key not in json.dumps(result)
+    assert "url-secret-999" not in json.dumps(result)
+    assert llm_usage.used_today()["requests"] == 1
+
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "[llm] request caller=manual-test" in log_text
+    assert "[llm] response_ok caller=manual-test" in log_text
+    assert "[llm] parse_ok caller=manual-test" in log_text
+    assert "[llm] manual_test_done ok=True" in log_text
+    assert secret_key not in log_text
+    assert "url-secret-999" not in log_text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("error_type", "expected_stage", "expected_label"), [
+    (httpx.ConnectTimeout, "connect_timeout", "连接超时"),
+    (httpx.ReadTimeout, "read_timeout", "读取响应超时"),
+    (httpx.WriteTimeout, "write_timeout", "发送请求超时"),
+    (httpx.PoolTimeout, "pool_timeout", "等待连接池超时"),
+])
+async def test_test_llm_config_reports_timeout_phase(
+    monkeypatch, caplog, error_type, expected_stage, expected_label,
+):
+    _configure_llm(monkeypatch)
+    monkeypatch.setenv("FNMUSIC_LLM_TIMEOUT_S", "45")
+    monkeypatch.setattr(dailyrec, "build_budget_s", lambda: 40.0)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise error_type("timed out", request=request)
+
+    caplog.set_level("INFO", logger="fnmusic_proxy.recommend")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await dailyrec.test_llm_config(client)
+
+    assert result["ok"] is False
+    assert result["within_timeout"] is False
+    assert result["stage"] == expected_stage
+    assert result["phase_label"] == expected_label
+    assert result["reason"] == "timeout"
+    assert result["timeout_s"] == 45.0
+    assert "FNMUSIC_RECOMMEND_BUDGET_S" in result["budget_warning"]
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert f"[llm] timeout caller=manual-test stage={expected_stage}" in log_text
+
+
+@pytest.mark.anyio
+async def test_test_llm_config_failure_modes_and_cooldown_bypass(monkeypatch, caplog):
+    # 1. 未配置
+    monkeypatch.delenv("FNMUSIC_LLM_BASE_URL", raising=False)
+    monkeypatch.delenv("FNMUSIC_LLM_API_KEY", raising=False)
+    async with httpx.AsyncClient() as client:
+        unconfigured = await dailyrec.test_llm_config(client)
+    assert unconfigured["ok"] is False
+    assert unconfigured["stage"] == "config"
+    assert unconfigured["within_timeout"] is None
+
+    # 2. HTTP 503 no_provider 写入冷却后，手工测试仍可绕过冷却并在成功后清除
+    _configure_llm(monkeypatch)
+    monkeypatch.setenv("FNMUSIC_LLM_API_KEY", "sk-secret-abc-987654")
+    caplog.set_level("INFO", logger="fnmusic_proxy.recommend")
+
+    fail_transport = httpx.MockTransport(
+        lambda r: httpx.Response(503, json={"error": {"code": "no_provider", "message": "sk-secret-abc-987654"}})
+    )
+    async with httpx.AsyncClient(transport=fail_transport) as client:
+        res_503 = await dailyrec.test_llm_config(client)
+    assert res_503["ok"] is False
+    assert res_503["within_timeout"] is True
+    assert res_503["stage"] == "http"
+    assert res_503["http_status"] == 503
+    assert res_503["code"] == "no_provider"
+    assert "sk-secret-abc-987654" not in res_503["detail"]
+    assert dailyrec.no_provider_cooldown_remaining() > 0
+
+    ok_content = json.dumps(_CANDIDATES[:3], ensure_ascii=False)
+    ok_transport = httpx.MockTransport(lambda r: httpx.Response(200, json=_chat_body(ok_content)))
+    async with httpx.AsyncClient(transport=ok_transport) as client:
+        res_ok = await dailyrec.test_llm_config(client)
+    assert res_ok["ok"] is True
+    assert dailyrec.no_provider_cooldown_remaining() == 0.0
+
+    # 3. HTTP 200 空正文
+    empty_transport = httpx.MockTransport(
+        lambda r: httpx.Response(200, json=_chat_body("", finish="length"))
+    )
+    async with httpx.AsyncClient(transport=empty_transport) as client:
+        res_empty = await dailyrec.test_llm_config(client)
+    assert res_empty["ok"] is False
+    assert res_empty["stage"] == "empty"
+    assert res_empty["reason"] == "empty-content"
+
+    # 4. 正文不是合法推荐 JSON（但本身是合法 JSON 对象）
+    bad_rec_transport = httpx.MockTransport(
+        lambda r: httpx.Response(200, json=_chat_body('{"hello":"world","token":"sk-secret-abc-987654"}'))
+    )
+    async with httpx.AsyncClient(transport=bad_rec_transport) as client:
+        res_parse = await dailyrec.test_llm_config(client)
+    assert res_parse["ok"] is False
+    assert res_parse["stage"] == "parse"
+    assert res_parse["parsed"]["json_valid"] is True
+    assert res_parse["parsed"]["candidate_count"] == 0
+
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "sk-secret-abc-987654" not in log_text
+    assert "[llm] parse_failed caller=manual-test" in log_text

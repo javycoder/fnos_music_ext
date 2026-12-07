@@ -3630,3 +3630,53 @@ def test_search_show_source_defaults_and_saves(env_file):
         restored = client.put("/api/config", json={"values": {"FNMUSIC_SEARCH_SHOW_SOURCE": True}})
         assert restored.status_code == 200
         assert restored.json()["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "true"
+
+
+def test_llm_timeout_schema_roundtrip_and_rejects_invalid(env_file):
+    """Issue #167：FNMUSIC_LLM_TIMEOUT_S 属于 llm 分组热重载，范围 5–60 秒、默认 20 秒。"""
+    with authed_client() as client:
+        view = client.get("/api/config").json()
+        assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "20"
+        spec = view["schema"]["FNMUSIC_LLM_TIMEOUT_S"]
+        assert spec["kind"] == "float"
+        assert spec["group"] == "llm"
+        assert spec["reload"] == "hot"
+        assert spec["min"] == 5 and spec["max"] == 60
+
+        for raw, expected in [(5, "5.0"), (35.5, "35.5"), ("60", "60.0")]:
+            saved = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": raw}})
+            assert saved.status_code == 200, saved.json()
+            assert client.get("/api/config").json()["values"]["FNMUSIC_LLM_TIMEOUT_S"] == expected
+
+        before = env_file.read_bytes()
+        for bad in (4.9, 60.1, 0, -5, "", "abc", "nan", "inf", None):
+            bad_resp = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": bad}})
+            assert bad_resp.status_code == 400, bad
+            assert env_file.read_bytes() == before
+
+
+def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeypatch):
+    """WebUI /api/maintenance/llm-test 仅允许空体 POST，并转发到 maintenance socket（75 秒超时）。"""
+    calls = []
+
+    async def fake_socket(method, path, body=None, *, timeout=35.0):
+        calls.append((method, path, body, timeout))
+        return {"ok": True, "stage": "ok", "elapsed_ms": 1200}
+
+    monkeypatch.setattr(webui, "_try_maintenance_socket", fake_socket)
+    with authed_client() as client:
+        ok_resp = client.post("/api/maintenance/llm-test", json={})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["ok"] is True
+        assert calls == [("POST", "/api/maintenance/llm-test", {}, 75.0)]
+
+        bad_resp = client.post("/api/maintenance/llm-test", json={"model": "override"})
+        assert bad_resp.status_code == 400
+
+    async def no_socket(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(webui, "_try_maintenance_socket", no_socket)
+    with authed_client() as client:
+        fallback = client.post("/api/maintenance/llm-test", json={})
+        assert fallback.status_code == 501

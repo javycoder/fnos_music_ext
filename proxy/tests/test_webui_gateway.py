@@ -604,6 +604,42 @@ def test_maintenance_real_unix_delegation(tmp_path, monkeypatch, prefix):
                 "GET", prefix + "/api/maintenance/music-users", b""))
             assert data.startswith(b"HTTP/1.1 200")
             assert calls[-1] == ("GET", "/api/maintenance/music-users", {})
+            data = await asyncio.to_thread(_request, gateway_path, _maintenance_request(
+                "POST", prefix + "/api/maintenance/llm-test", b"{}"))
+            assert data.startswith(b"HTTP/1.1 202")
+            assert calls[-1] == ("POST", "/api/maintenance/llm-test", {})
         finally:
             await maintenance.stop(server)
+    asyncio.run(run())
+
+
+def test_maintenance_llm_test_gateway_security_and_timeout(tmp_path, monkeypatch):
+    assert _MOD.LLM_TEST_TIMEOUT >= 75
+    sock = _start_gateway(tmp_path, 1)
+    assert _request(sock, _maintenance_request(
+        "POST", "/api/maintenance/llm-test", b"{}", admin="false")).startswith(b"HTTP/1.1 403")
+    assert _request(sock, _maintenance_request(
+        "POST", "/api/maintenance/llm-test", b'{"api_key":"x"}')).startswith(b"HTTP/1.1 400")
+
+    spec = importlib.util.spec_from_file_location(
+        "maintenance_socket", Path(__file__).resolve().parents[1] / "maintenance_socket.py")
+    maintenance = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(maintenance)
+    private_path = tmp_path / "m2.sock"
+    monkeypatch.setattr(_MOD, "MAINTENANCE_SOCKET", str(private_path))
+
+    async def run():
+        async def callback(method, path, body):
+            assert (method, path, body) == ("POST", "/api/maintenance/llm-test", {})
+            return 200, {"ok": True, "stage": "ok", "elapsed_ms": 50}
+
+        server = await maintenance.start(asyncio.get_running_loop(), callback, private_path)
+        try:
+            data = await asyncio.to_thread(_request, sock, _maintenance_request(
+                "POST", "/app/fnmusic-ext/api/maintenance/llm-test", b"{}"))
+            assert data.startswith(b"HTTP/1.1 200")
+            assert json.loads(data.split(b"\r\n\r\n")[1])["ok"] is True
+        finally:
+            await maintenance.stop(server)
+
     asyncio.run(run())

@@ -4436,6 +4436,117 @@ test("搜索结果显示来源：HTML 结构、默认勾选、标脏提交与旧
   assert.ok(!("FNMUSIC_SEARCH_SHOW_SOURCE" in global.collectConfig()));
 });
 
+test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后端兼容", async () => {
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  const llmSection = html.split('id="page-llm"')[1].split("</section>")[0];
+  assert.ok(llmSection.includes('id="llm-timeout"'), "大模型页应包含 #llm-timeout 输入框");
+  assert.ok(llmSection.includes('id="llm-test"'), "大模型页应包含 #llm-test 测试按钮");
+  assert.ok(llmSection.includes('id="llm-test-report"'), "大模型页应包含 #llm-test-report 报告区");
+  const help = html.match(/<template data-help-id="llm">[\s\S]*?<\/template>/);
+  assert.ok(help && help[0].includes("5–60 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
+
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: { FNMUSIC_LLM_TIMEOUT_S: "45" },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+  });
+  await global.loadConfig();
+  global.clearDirty();
+  assert.strictEqual(els.get("#llm-timeout").disabled, false);
+  assert.strictEqual(els.get("#llm-timeout").value, "45");
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 45);
+
+  // 超时及折叠区内其他高级字段输入/切换均需标脏
+  for (const [sel, ev] of [
+    ["#llm-timeout", "input"],
+    ["#llm-max-tokens", "input"],
+    ["#llm-daily-limit", "input"],
+    ["#llm-extra-body", "input"],
+    ["#llm-protocol", "change"],
+  ]) {
+    global.clearDirty();
+    els.get(sel).dispatch(ev);
+    assert.strictEqual(els.get("#save-bar").classList.contains("show"), true, sel);
+  }
+
+  for (const bad of ["", "4.9", "60.1", "20abc", "NaN", "Infinity"]) {
+    els.get("#llm-timeout").value = bad;
+    assert.throws(() => global.collectConfig(), /单次请求超时必须是 5–60 秒的数字/, bad);
+  }
+  els.get("#llm-timeout").value = "35.5";
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 35.5);
+
+  // 旧后端缺 schema 时禁用且不提交未知键
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LLM_TIMEOUT_S: "30" } });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#llm-timeout").disabled, true);
+  assert.ok(!("FNMUSIC_LLM_TIMEOUT_S" in global.collectConfig()));
+});
+
+test("大模型测试按钮：成功、失败与超时报告渲染（含 XSS 转义、未保存提示与用量刷新）", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: { FNMUSIC_LLM_TIMEOUT_S: "45" },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float" } },
+  });
+  await global.loadConfig();
+  global.clearDirty();
+
+  enqueue("/app/fnmusic-ext/api/maintenance/llm-test", {
+    ok: true,
+    within_timeout: true,
+    elapsed_s: 31.2,
+    elapsed_ms: 31200,
+    timeout_s: 45,
+    stage: "ok",
+    phase_label: "完整链路通过",
+    reason: "ok",
+    usage: { prompt: 120, completion: 380, reasoning: 100, total: 500, unknown: false },
+    parsed: { json_valid: true, candidate_count: 10, sample: ["晴天 - 周杰伦", "歌<script>alert(1)</script> - 测试"] },
+    config: { protocol: "chat", model: "THUDM/GLM-4-9B-0414", max_tokens: 8192 },
+    budget_warning: "当前单次超时（45 秒）大于每日推荐默认总预算（40 秒）",
+  });
+  enqueue("/app/fnmusic-ext/api/llm/usage", { ok: true, usage: { prompt: 120, completion: 380, total: 500, requests: 1, dailyLimit: 1000000 } });
+
+  await els.get("#llm-test").dispatch("click");
+  const report = els.get("#llm-test-report");
+  assert.strictEqual(report.hidden, false);
+  assert.strictEqual(report.className, "report ok");
+  assert.ok(report.innerHTML.includes("在超时内返回"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("31.2 秒"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("输入 120 / 输出 380（含推理 100） / 总计 500"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("共 10 首候选"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("歌&lt;script&gt;alert(1)&lt;/script&gt;") && !report.innerHTML.includes("<script>"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("预算提示"), report.innerHTML);
+  assert.strictEqual(els.get("#llm-test").disabled, false);
+  assert.ok(fetchCalls.some((c) => c.path === "/app/fnmusic-ext/api/llm/usage"));
+
+  // 未保存更改 + 读取响应超时失败场景
+  els.get("#llm-model").dispatch("input");
+  enqueue("/app/fnmusic-ext/api/maintenance/llm-test", {
+    ok: false,
+    within_timeout: false,
+    elapsed_s: 20.01,
+    elapsed_ms: 20010,
+    timeout_s: 20,
+    stage: "read_timeout",
+    phase_label: "读取响应超时",
+    reason: "timeout",
+    detail: "读取响应超时（配置 20 秒）<img onerror=1>",
+    usage: null,
+    parsed: { json_valid: false, candidate_count: 0, sample: [] },
+    config: { protocol: "chat", model: "old-model", max_tokens: 8192 },
+    budget_warning: "",
+  });
+  await els.get("#llm-test").dispatch("click");
+  assert.strictEqual(report.className, "report fail");
+  assert.ok(report.innerHTML.includes("读取响应超时"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("已超时"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("当前表单有未保存修改"), report.innerHTML);
+  assert.ok(report.innerHTML.includes("&lt;img onerror=1&gt;") && !report.innerHTML.includes("<img onerror=1>"), report.innerHTML);
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;

@@ -1205,11 +1205,15 @@ async def _run_liked_build(
                 online_favorites=load_online_favorites,
             )
             if _liked_generation_current(epoch, fingerprint) and not bundle.get("tracks"):
+                logger.info("[llm] liked_build_empty user=%s", user_guid)
                 localrec.record_llm_failure(user_guid, time.time(), fingerprint)
     except asyncio.CancelledError:
         raise
     except Exception as error:
-        logger.warning("LLM liked build failed for %s: %s", user_guid, error)
+        logger.warning(
+            "[llm] liked_build_failed user=%s exc=%s detail=%s",
+            user_guid, type(error).__name__, redact(str(error)),
+        )
         if _liked_generation_current(epoch, fingerprint):
             localrec.record_llm_failure(user_guid, time.time(), fingerprint)
     finally:
@@ -1337,7 +1341,31 @@ def _refresh_recommend_config(changed: list[str] | set[str]) -> None:
             task.cancel()
         removed = localrec.invalidate_llm_bundles()
         logger.info("大模型猜你喜欢配置/音源变化：已失效缓存 %d 个", removed)
-    if liked_changed or "liked_refresh_hours" in changes:
+    budget_or_timeout_changed = bool({"FNMUSIC_LLM_TIMEOUT_S", "FNMUSIC_LLM_MAX_TOKENS"} & changes)
+    cleared_liked_failures = 0
+    if budget_or_timeout_changed:
+        for cooldown_key in [k for k in list(_EMPTY_BUILD_COOLDOWN) if str(k).rsplit(":", 2)[-2] == "daily"]:
+            _EMPTY_BUILD_COOLDOWN.pop(cooldown_key, None)
+        cleared_liked_failures = localrec.clear_llm_failure_state()
+    llm_keys_changed = sorted(
+        k for k in changes
+        if k.startswith(("llm_", "FNMUSIC_LLM_", "liked_"))
+    )
+    if llm_keys_changed:
+        logger.info(
+            "[llm] config_reloaded changed=%s enabled=%s daily=%s liked=%s protocol=%s model=%s timeout_s=%g max_tokens=%d daily_limit=%d cleared_liked_cooldown=%d",
+            ",".join(llm_keys_changed),
+            dailyrec.llm_enabled(),
+            dailyrec.llm_daily_enabled(),
+            dailyrec.llm_liked_enabled(),
+            dailyrec.llm_protocol(),
+            dailyrec.llm_model(),
+            dailyrec.llm_timeout_s(),
+            dailyrec.llm_max_tokens(),
+            dailyrec.llm_daily_token_limit(),
+            cleared_liked_failures,
+        )
+    if liked_changed or "liked_refresh_hours" in changes or cleared_liked_failures > 0:
         # An interval-only save keeps the batch and its first-fetch timestamp;
         # the scheduler simply reevaluates the new deadline.
         _wake_liked_scheduler()
@@ -6457,6 +6485,19 @@ async def _maintenance_scan_admin_test() -> tuple[int, dict]:
                      "stage": "service_unavailable", "tested_at": time.time()}
 
 
+async def _maintenance_llm_test() -> tuple[int, dict]:
+    """同步刷新一次 .env 最新配置后，使用已保存参数执行端到端大模型测试。"""
+    env_path = _env_watch_path()
+    if env_path and os.path.isfile(env_path):
+        try:
+            changes = apply_env_hot_reload(env_path)
+            _refresh_recommend_config(changes)
+        except Exception as exc:
+            logger.warning("[llm] manual_test_reload_failed: %s", redact(str(exc)))
+    result = await dailyrec.test_llm_config(get_llm_client(app))
+    return 200, result
+
+
 async def _maintenance_scan_user(user_guid: str) -> tuple[int, dict]:
     try:
         users = await asyncio.to_thread(list_music_users)
@@ -6542,6 +6583,8 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
         return 200, {"ok": True, "path": target, "exists": exists, "writable": writable}
     if path == "/api/maintenance/scan-admin-test":
         return await _maintenance_scan_admin_test()
+    if path == "/api/maintenance/llm-test":
+        return await _maintenance_llm_test()
     if path == "/api/maintenance/scan-user":
         user_guid = str((body or {}).get("user_guid") or "").strip()
         return await _maintenance_scan_user(user_guid)
@@ -13895,6 +13938,8 @@ async def _ensure_daily_task(request: Request, user_guid: str, kind: str = "dail
             pass
     if time.time() - _EMPTY_BUILD_COOLDOWN.get(key, 0.0) < _EMPTY_BUILD_COOLDOWN_S:
         # 冷却期内：不重复构建（上方已把可返回的 done task 返回；此处是异常/无结果的兜底）
+        if kind == "daily" and dailyrec.llm_daily_enabled():
+            logger.info("[llm] daily_task_cooldown_hit user=%s key=%s", user_guid, key)
         done = _DAILY_TASKS.get(key)
         if done is not None:
             return done
@@ -13902,6 +13947,11 @@ async def _ensure_daily_task(request: Request, user_guid: str, kind: str = "dail
     epoch = _DAILY_EPOCHS[kind]
     async with _FAV_LOCK:
         favs = load_online_favorites(user_guid)
+    if kind == "daily" and dailyrec.llm_daily_enabled():
+        logger.info(
+            "[llm] daily_task_started user=%s day=%s model=%s protocol=%s timeout_s=%g",
+            user_guid, day, dailyrec.llm_model(), dailyrec.llm_protocol(), dailyrec.llm_timeout_s(),
+        )
     task = asyncio.create_task(
         dailyrec.get_or_build_daily(
             user_guid=user_guid,

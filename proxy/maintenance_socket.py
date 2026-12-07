@@ -15,11 +15,14 @@ MAX_HEADER = 16 * 1024
 MAX_BODY = 4096
 REQUEST_TIMEOUT = 5
 CALLBACK_TIMEOUT = 30
+# 大模型测试允许配置最长 60 秒请求，留出热重载与解析余量避免通道先超时
+LLM_TEST_CALLBACK_TIMEOUT = 75
 CLEANUP_PATH = "/api/maintenance/cleanup"
 ORGANIZE_PATH = "/api/maintenance/organize"
 USER_STORAGE_PATH = "/api/maintenance/user-storage"
 SCAN_ADMIN_TEST_PATH = "/api/maintenance/scan-admin-test"
 SCAN_USER_PATH = "/api/maintenance/scan-user"
+LLM_TEST_PATH = "/api/maintenance/llm-test"
 FS_CHECK_PATH = "/api/fs-check"
 DIAGNOSTICS_PATH = "/api/diagnostics/status"
 LAYOUTS = frozenset(("flat", "artist", "album", "artist_album"))
@@ -51,6 +54,7 @@ def _route(method: str, path: str) -> bool:
             or (method == "GET" and path == USER_STORAGE_PATH)
             or (method == "POST" and path == SCAN_ADMIN_TEST_PATH)
             or (method == "POST" and path == SCAN_USER_PATH)
+            or (method == "POST" and path == LLM_TEST_PATH)
             or (method == "GET" and re.fullmatch(CLEANUP_PATH + r"/[0-9a-fA-F]{32}", path) is not None)
             or (method == "POST" and path == ORGANIZE_PATH)
             or (method == "GET" and (path == ORGANIZE_PATH or
@@ -77,6 +81,10 @@ def _validate_body(method: str, path: str, body):
     if path == SCAN_ADMIN_TEST_PATH:
         if body != {}:
             raise ValueError("Scan admin test body must be empty")
+        return {}
+    if path == LLM_TEST_PATH:
+        if body != {}:
+            raise ValueError("LLM test body must be empty")
         return {}
     if path == SCAN_USER_PATH:
         if (not isinstance(body, dict) or set(body) != {"user_guid"}
@@ -207,7 +215,8 @@ async def start(loop, callback, path=DEFAULT_SOCKET):
                     raise ValueError("GET body is unsupported")
                 else:
                     body = {}
-            status, payload = await asyncio.wait_for(callback(method, target, body), CALLBACK_TIMEOUT)
+            callback_timeout = LLM_TEST_CALLBACK_TIMEOUT if target == LLM_TEST_PATH else CALLBACK_TIMEOUT
+            status, payload = await asyncio.wait_for(callback(method, target, body), callback_timeout)
             if type(status) is not int or not 200 <= status <= 599 or not isinstance(payload, dict):
                 raise RuntimeError("Invalid callback response")
         except asyncio.CancelledError:

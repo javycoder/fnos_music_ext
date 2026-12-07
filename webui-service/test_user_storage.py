@@ -84,7 +84,10 @@ def test_scan_admin_credentials_must_be_paired(env_file):
 def test_maintenance_routes_reject_bad_bodies_without_claiming_success(env_file):
     with authed_client() as client:
         rejected = client.post("/api/maintenance/scan-admin-test", json={"password": "secret-value"})
+        rejected_llm = client.post("/api/maintenance/llm-test", json={"api_key": "secret-value"})
         missing = client.post("/api/maintenance/scan-user", json={})
     assert rejected.status_code == 400
+    assert rejected_llm.status_code == 400
     assert missing.status_code == 400
     assert "secret-value" not in rejected.text
+    assert "secret-value" not in rejected_llm.text

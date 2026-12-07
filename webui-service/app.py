@@ -246,6 +246,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LLM_API_KEY": {"kind": "secret", "default": "", "group": "llm", "reload": "hot", "label": "API Key"},
     "FNMUSIC_LLM_MODEL": {"kind": "str", "default": "gpt-4o-mini", "group": "llm", "reload": "hot", "label": "模型"},
     "FNMUSIC_LLM_PROTOCOL": {"kind": "enum", "values": ["chat", "responses"], "default": "chat", "group": "llm", "reload": "hot", "label": "接口协议"},
+    "FNMUSIC_LLM_TIMEOUT_S": {"kind": "float", "default": "20", "min": 5, "max": 60, "step": "any", "group": "llm", "reload": "hot", "label": "单次请求超时（秒）"},
     "FNMUSIC_LLM_MAX_TOKENS": {"kind": "int", "default": "8192", "min": 256, "max": 131072, "group": "llm", "reload": "hot", "label": "单次输出上限（token）"},
     "FNMUSIC_LLM_DAILY_TOKEN_LIMIT": {"kind": "int", "default": "1000000", "min": 0, "max": 1000000000, "group": "llm", "reload": "hot", "label": "每日 token 上限（0=不限制）"},
     "FNMUSIC_LLM_EXTRA_BODY": {"kind": "str", "default": "", "group": "llm", "reload": "hot", "label": "附加请求参数（JSON 对象）"},
@@ -2959,6 +2960,22 @@ async def api_maintenance_scan_admin_test(request: Request):
     if result is not None:
         return result
     raise HTTPException(status_code=501, detail="直连模式不支持测试管理员扫描登录，请在飞牛桌面内打开管理台")
+
+
+@app.post("/api/maintenance/llm-test")
+async def api_maintenance_llm_test(request: Request):
+    """只用已保存的大模型配置执行端到端连通与推荐解析测试，不接受请求参数。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    if body != {}:
+        raise HTTPException(status_code=400, detail="大模型测试不允许请求参数")
+    # 通道超时设为 75 秒，确保配置最高 60 秒的大模型请求不被提前截断。
+    result = await _try_maintenance_socket("POST", "/api/maintenance/llm-test", {}, timeout=75.0)
+    if result is not None:
+        return result
+    raise HTTPException(status_code=501, detail="直连模式不支持大模型测试，请在飞牛桌面内打开管理台")
 
 
 @app.post("/api/maintenance/scan-user")

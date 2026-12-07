@@ -166,13 +166,13 @@ musicdl 平台编号与短名见 [平台清单](musicdl-service/PLATFORMS.md)。
 <details>
 <summary><strong>可选：大模型推荐</strong></summary>
 
-在「高级 · 大模型」填写 Base URL、API Key 和模型，选择 Chat Completions 或 Responses 协议，然后**独立勾选**「大模型每日推荐」或「大模型猜你喜欢」并保存。仅填写接口不会开启任何用途；接口不完整时不调用模型。
+在「高级 · 大模型」填写 Base URL、API Key 和模型，选择 Chat Completions 或 Responses 协议，可按需展开调整单次请求超时（5–60 秒，默认 20 秒）与输出上限，然后**独立勾选**「大模型每日推荐」或「大模型猜你喜欢」并保存。仅填写接口不会开启任何用途；接口不完整时不调用模型。保存后可点击「大模型测试」，基于当前已保存配置用固定歌曲样例跑一次端到端推荐与 JSON 解析验证，直接查看耗时、超时状态、失败阶段、Token 用量与解析样例；若用于每日推荐且单次超时设为超过 40 秒，请留意 `.env` 中 `FNMUSIC_RECOMMEND_BUDGET_S`（默认 40 秒）总预算。
 
 - **每日推荐：** 显式启用且接口完整时，为每位用户生成个人推荐，并由本地曲库补齐；否则保留音源原生推荐及本地兜底流程。关闭每日推荐总开关会关闭该歌单链路。
 - **猜你喜欢：** 支持个人口味、本地探索与新歌联动；仍要求至少 20 首本地候选。数量可设为 0–100 的整数（默认 20，0 停止该模式的生成与展示），生成间隔默认 0.5 小时，最小 0.5 小时。
 - **批次刷新：** 保存启用后后台预生成；每批首次被客户端获取后才开始计算间隔，达到间隔后预生成下一批。未获取的批次不会仅因时间流逝而轮换，这不是简单的缓存失效时间。
 - **恢复本地模式：** 取消勾选大模型猜你喜欢即可恢复纯本地计算，已保存参数保留。
-- **控制费用：** 可设单次输出 token 上限及每日 token 上限，在管理页查看用量与最近失败。每日上限默认 1000000，0 表示不限制；预算不是第三方账单或费用的保证。
+- **控制费用与排障：** 可设单次输出 token 上限及每日 token 上限，在管理页查看用量与最近失败（代理侧运行日志 `proxy.log` 会脱敏记录每次请求参数、耗时、分阶段超时/HTTP/解析失败原因）。每日上限默认 1000000，0 表示不限制；预算不是第三方账单或费用的保证。
 - **用量口径：** 管理页的「已记录 token」只统计接口明确返回的用量。请求失败（HTTP 错误、超时或网络异常、请求途中取消）以及响应缺失或只返回部分用量，都会单独计为「用量未知」并标明原因，不会估算成 token；每日上限也只按已记录部分计算，所以真实消耗可能高于该上限。这个数字是本扩展的本地记账，不等同于服务商账单。
 - **遇到 `no_provider`：** 服务商返回 HTTP 503 且错误码为 `no_provider` 时，表示所填模型在当前接口没有可用提供者（常见于模型名已下架或拼写不对）。扩展会在这类失败后 5 分钟内暂停对同一配置重试，直接走本地兜底；请核对模型名称、账号权限与服务商路由，改好配置后再试。
 
@@ -268,8 +268,8 @@ native 模式会探测 Node.js、ffmpeg / ffprobe 等依赖；洛雪 v2.2.1 要�
 | 每日 / 热门推荐 | `FNMUSIC_RECOMMEND_DAILY` / `FNMUSIC_RECOMMEND_HOT` | 均为 `true` |
 | 公共 / 全用户同步 / 网易账号 / 网易常驻歌单 | `FNMUSIC_PUBLIC_PLAYLISTS_ENABLED` / `FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL` / `FNMUSIC_NETEASE_MY_PLAYLISTS` / `FNMUSIC_NETEASE_PLAYLIST_RESIDENT` | 均为 `false` |
 | 收藏自动绑定本地 | `FNMUSIC_FAV_AUTO_BIND` | `false` |
-| 大模型连接 | `FNMUSIC_LLM_BASE_URL` / `FNMUSIC_LLM_API_KEY` / `FNMUSIC_LLM_MODEL` | 只填连接不会启用用途 |
-| 大模型用途 | `FNMUSIC_LLM_DAILY_ENABLED` / `FNMUSIC_LLM_LIKED_ENABLED` | 均为 `false`，独立开启 |
+| 大模型连接与超时 | `FNMUSIC_LLM_BASE_URL` / `FNMUSIC_LLM_API_KEY` / `FNMUSIC_LLM_MODEL` / `FNMUSIC_LLM_TIMEOUT_S` | 只填连接不会启用用途；单次超时 5–60 秒（默认 20），支持热重载 |
+| 大模型用途 | `FNMUSIC_LLM_DAILY_ENABLED` / `FNMUSIC_LLM_LIKED_ENABLED` | 均为 `false`，独立开启；可在管理页执行「大模型测试」 |
 
 ### 更新、停止与还原
 

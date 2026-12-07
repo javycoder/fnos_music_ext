@@ -40,6 +40,14 @@ try:
 except ImportError:  # 直跑场景（非包导入）
     import llm_usage
 
+try:
+    from .fnlog import redact as _fnlog_redact
+except ImportError:  # 直跑场景（非包导入）
+    try:
+        from fnlog import redact as _fnlog_redact  # type: ignore
+    except ImportError:
+        _fnlog_redact = None
+
 logger = logging.getLogger("fnmusic_proxy.recommend")
 
 DAILY_GUID_PREFIX = "online:playlist:daily:"
@@ -1024,11 +1032,35 @@ class LLMFailure(Exception):
     reason 以免改变既有 tierFailures 文案。
     """
 
-    def __init__(self, reason: str, detail: str = "", code: str = ""):
+    def __init__(
+        self,
+        reason: str,
+        detail: str = "",
+        code: str = "",
+        *,
+        stage: str = "",
+        elapsed_ms: int = 0,
+        http_status: int | None = None,
+        usage: dict | None = None,
+        timeout_s: float = 0.0,
+        content_chars: int = 0,
+        finish_reason: str = "",
+        status: str = "",
+        json_valid: bool | None = None,
+    ):
         super().__init__(detail or reason)
         self.reason = reason
         self.detail = (detail or reason)[:500]
         self.code = code
+        self.stage = stage or reason
+        self.elapsed_ms = elapsed_ms
+        self.http_status = http_status
+        self.usage = dict(usage) if isinstance(usage, dict) else None
+        self.timeout_s = timeout_s
+        self.content_chars = content_chars
+        self.finish_reason = finish_reason
+        self.status = status
+        self.json_valid = json_valid
 
 
 # 上游明确“无可用提供者”（HTTP 503 + error.code=no_provider）时，同配置在
@@ -1236,33 +1268,121 @@ def _empty_content_detail(protocol: str, finish: str, status: str, usage: dict) 
     return f"{'; '.join(parts)}（{hint}）"
 
 
-async def _llm_complete(
-    http_client: httpx.AsyncClient, prompt: str, *, temperature: float, system: str,
-) -> str:
-    """chat/responses 双协议共享的请求与解析核心（issue #83）。
+_TIMEOUT_PHASE_MAP = (
+    (httpx.ConnectTimeout, "connect_timeout", "连接"),
+    (httpx.ReadTimeout, "read_timeout", "读取响应"),
+    (httpx.WriteTimeout, "write_timeout", "发送请求"),
+    (httpx.PoolTimeout, "pool_timeout", "等待连接池"),
+)
 
-    返回模型正文；失败抛 LLMFailure（稳定 reason 码），由调用方转成
-    tierFailures / None，不再静默空列表。token 用量与失败都记入当日账本，
+_LLM_STAGE_LABELS = {
+    "ok": "完整链路通过",
+    "config": "配置未完整",
+    "quota": "已达每日 Token 上限",
+    "no-provider": "服务商无可用提供者（冷却中）",
+    "connect_timeout": "连接超时",
+    "read_timeout": "读取响应超时",
+    "write_timeout": "发送请求超时",
+    "pool_timeout": "等待连接池超时",
+    "timeout": "请求超时",
+    "network": "网络请求异常",
+    "http": "HTTP 错误",
+    "response": "响应格式无效",
+    "empty": "模型返回空正文",
+    "parse": "推荐 JSON 解析失败",
+    "error": "测试执行异常",
+}
+
+# 手工连通测试使用的固定无隐私曲目种子（模拟真实每日推荐结构，避免暴露个人听歌历史）
+_LLM_TEST_PLAY_SEEDS = [
+    {"title": "晴天", "artist": "周杰伦", "album": "叶惠美", "language": "中文", "genre": "流行", "source": "local"},
+    {"title": "Shape of You", "artist": "Ed Sheeran", "album": "÷", "language": "英文", "genre": "Pop", "source": "local"},
+    {"title": "Lemon", "artist": "米津玄师", "album": "STRAY SHEEP", "language": "日语", "genre": "J-Pop", "source": "local"},
+]
+_LLM_TEST_FAV_SEEDS = [
+    {"title": "海阔天空", "artist": "Beyond", "album": "乐与怒", "language": "中文", "genre": "摇滚", "source": "favorite"},
+    {"title": "平凡之路", "artist": "朴树", "album": "猎户星座", "language": "中文", "genre": "民谣", "source": "favorite"},
+    {"title": "夜空中最亮的星", "artist": "逃跑计划", "album": "世界", "language": "中文", "genre": "摇滚", "source": "favorite"},
+]
+
+
+def _redact_text(text: object, limit: int = 300) -> str:
+    """脱敏并压平换行后截断文本，供 LLM 日志与诊断回执安全使用。"""
+    raw = str(text or "").replace("\r", " ").replace("\n", " ").strip()
+    if not raw:
+        return ""
+    sanitized = llm_usage._sanitize_failure_text(raw)
+    if _fnlog_redact is not None:
+        sanitized = _fnlog_redact(sanitized)
+    return sanitized[:limit]
+
+
+def _elapsed_ms(started_monotonic: float) -> int:
+    return max(0, int((time.monotonic() - started_monotonic) * 1000))
+
+
+def _is_valid_json_text(text: str) -> bool:
+    """判断模型正文（含常见 ```json 围栏）是否为合法 JSON。"""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    fenced = _JSON_BLOCK.search(raw)
+    candidates = [fenced.group(1).strip()] if fenced else []
+    candidates.append(raw)
+    for item in candidates:
+        try:
+            json.loads(item)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def _llm_complete_with_meta(
+    http_client: httpx.AsyncClient,
+    prompt: str,
+    *,
+    temperature: float,
+    system: str,
+    caller: str = "recommend",
+    ignore_no_provider_cooldown: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """chat/responses 双协议共享的请求、解析与诊断日志核心（issue #83 / #167）。
+
+    返回 (content, meta)；失败抛 LLMFailure（携带稳定 reason 码与耗时、阶段、
+    HTTP 状态与 usage 等诊断字段）。token 用量与失败都记入当日账本，
     达到每日上限时请求前即拦截。
     """
     base = llm_base_url()
     key = llm_api_key()
+    model = llm_model()
+    timeout_s = llm_timeout_s()
+    max_tokens = llm_max_tokens()
     if not base or not key:
-        raise LLMFailure("not-configured")
+        logger.info(
+            "[llm] skipped caller=%s reason=not-configured has_base=%s has_key=%s",
+            caller, bool(base), bool(key),
+        )
+        raise LLMFailure("not-configured", stage="config", timeout_s=timeout_s)
     limit = llm_daily_token_limit()
     if not llm_usage.within_limit(limit):
         detail = f"当日 token 已达上限 {limit}，明日自动重置"
         llm_usage.record(None, "token-limit", detail, actual_request=False)
-        raise LLMFailure("token-limit", detail)
+        logger.warning("[llm] blocked caller=%s reason=token-limit limit=%d", caller, limit)
+        raise LLMFailure("token-limit", detail, stage="quota", timeout_s=timeout_s)
     cooldown_key = _no_provider_key()
     cooldown = no_provider_cooldown_remaining(cooldown_key)
-    if cooldown > 0:
+    if cooldown > 0 and not ignore_no_provider_cooldown:
         # 上一轮已确认“无可用提供者”：冷却期内不发请求，也不增加请求计数。
         detail = (f"上游报告无可用提供者（no-provider），约 {int(cooldown) + 1} 秒内不再重试；"
                   "请核对模型名称、账号权限与服务商路由")
-        raise LLMFailure("no-provider", detail, code="no_provider")
+        logger.warning(
+            "[llm] blocked caller=%s reason=no-provider cooldown_s=%.1f model=%s",
+            caller, cooldown, model,
+        )
+        raise LLMFailure("no-provider", detail, code="no_provider", stage="no-provider", timeout_s=timeout_s)
     protocol, url = _llm_endpoint(base)
-    payload: dict = {"model": llm_model()}
+    payload: dict = {"model": model}
     if protocol == "responses":
         # 推理系模型（o 系/gpt-5 等）只接受默认 temperature，默认不发；
         # 确需控制时经 FNMUSIC_LLM_EXTRA_BODY 显式覆盖
@@ -1270,10 +1390,10 @@ async def _llm_complete(
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
         ]
-        payload["max_output_tokens"] = llm_max_tokens()
+        payload["max_output_tokens"] = max_tokens
     else:
         payload["temperature"] = temperature
-        payload["max_tokens"] = llm_max_tokens()
+        payload["max_tokens"] = max_tokens
         payload["messages"] = [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
@@ -1285,37 +1405,60 @@ async def _llm_complete(
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
-    timeout_s = llm_timeout_s()
+    safe_url = _redact_text(url, 240)
+    extra_keys = ",".join(sorted(str(k) for k in extra.keys())) or "-"
+    logger.info(
+        "[llm] request caller=%s protocol=%s model=%s endpoint=%s timeout_s=%g max_tokens=%d extra_keys=%s prompt_chars=%d system_chars=%d",
+        caller, protocol, model, safe_url, timeout_s, max_tokens, extra_keys, len(prompt), len(system),
+    )
+    started = time.monotonic()
     try:
         resp = await http_client.post(url, json=payload, headers=headers, timeout=timeout_s)
     except asyncio.CancelledError:
         # 请求已发出后被取消（配置变更/任务取消）：按实际尝试记一次账后原样抛出，
         # 绝不吞掉取消。取消不是模型失败，不覆盖“最近失败”原因。
+        elapsed_ms = _elapsed_ms(started)
         llm_usage.record(None, actual_request=True, unknown_cause="transportError")
+        logger.info(
+            "[llm] cancelled caller=%s protocol=%s model=%s elapsed_ms=%d",
+            caller, protocol, model, elapsed_ms,
+        )
         raise
     except LLMFailure:
         raise
     except httpx.TimeoutException as e:
-        if isinstance(e, httpx.ConnectTimeout):
-            phase = "连接"
-        elif isinstance(e, httpx.ReadTimeout):
-            phase = "读取响应"
-        elif isinstance(e, httpx.WriteTimeout):
-            phase = "发送请求"
-        elif isinstance(e, httpx.PoolTimeout):
-            phase = "等待连接池"
-        else:
-            phase = "阶段未知"
+        elapsed_ms = _elapsed_ms(started)
+        stage, phase = "timeout", "阶段未知"
+        for exc_cls, stage_name, phase_label in _TIMEOUT_PHASE_MAP:
+            if isinstance(e, exc_cls):
+                stage, phase = stage_name, phase_label
+                break
         detail = f"{phase}超时（配置 {timeout_s:g} 秒）"
         llm_usage.record(None, "timeout", detail, actual_request=True,
                          unknown_cause="transportError")
-        raise LLMFailure("timeout", detail) from e
+        logger.warning(
+            "[llm] timeout caller=%s stage=%s phase=%s configured_s=%g elapsed_ms=%d model=%s endpoint=%s",
+            caller, stage, phase, timeout_s, elapsed_ms, model, safe_url,
+        )
+        raise LLMFailure(
+            "timeout", detail, stage=stage, elapsed_ms=elapsed_ms, timeout_s=timeout_s,
+        ) from e
     except Exception as e:
+        elapsed_ms = _elapsed_ms(started)
+        safe_err = _redact_text(str(e), 240) or type(e).__name__
         llm_usage.record(None, "network", str(type(e).__name__), actual_request=True,
                          unknown_cause="transportError")
-        raise LLMFailure("network", str(e)) from e
+        logger.warning(
+            "[llm] network_error caller=%s exc=%s elapsed_ms=%d model=%s endpoint=%s detail=%s",
+            caller, type(e).__name__, elapsed_ms, model, safe_url, safe_err,
+        )
+        raise LLMFailure(
+            "network", safe_err, stage="network", elapsed_ms=elapsed_ms, timeout_s=timeout_s,
+        ) from e
+
+    elapsed_ms = _elapsed_ms(started)
     if resp.status_code >= 400:
-        snippet = (resp.text or "").strip()[:300]
+        snippet = _redact_text(resp.text, 300)
         error_body: object = None
         try:
             error_body = resp.json()
@@ -1335,18 +1478,41 @@ async def _llm_complete(
         )
         if resp.status_code == 503 and code == "no_provider":
             _mark_no_provider(cooldown_key)
-        raise LLMFailure(f"http-{resp.status_code}", snippet, code=code)
+        logger.warning(
+            "[llm] http_error caller=%s status=%d code=%s elapsed_ms=%d model=%s usage=%s body=%s",
+            caller, resp.status_code, code or "-", elapsed_ms, model, usage, snippet or "-",
+        )
+        raise LLMFailure(
+            f"http-{resp.status_code}", snippet, code=code,
+            stage="http", elapsed_ms=elapsed_ms, http_status=resp.status_code,
+            usage=usage, timeout_s=timeout_s,
+        )
     _clear_no_provider(cooldown_key)
     try:
         body = resp.json()
     except ValueError as e:
+        preview = _redact_text(resp.text, 200)
         llm_usage.record(None, "bad-response", "响应不是合法 JSON", actual_request=True,
                          unknown_cause="invalidResponse")
-        raise LLMFailure("bad-response", "响应不是合法 JSON") from e
+        logger.warning(
+            "[llm] bad_response caller=%s status=%d elapsed_ms=%d reason=invalid-json body=%s",
+            caller, resp.status_code, elapsed_ms, preview or "-",
+        )
+        raise LLMFailure(
+            "bad-response", "响应不是合法 JSON",
+            stage="response", elapsed_ms=elapsed_ms, http_status=resp.status_code, timeout_s=timeout_s,
+        ) from e
     if not isinstance(body, dict):
         llm_usage.record(None, "bad-response", "响应不是 JSON 对象", actual_request=True,
                          unknown_cause="invalidResponse")
-        raise LLMFailure("bad-response", "响应不是 JSON 对象")
+        logger.warning(
+            "[llm] bad_response caller=%s status=%d elapsed_ms=%d reason=non-object-json type=%s",
+            caller, resp.status_code, elapsed_ms, type(body).__name__,
+        )
+        raise LLMFailure(
+            "bad-response", "响应不是 JSON 对象",
+            stage="response", elapsed_ms=elapsed_ms, http_status=resp.status_code, timeout_s=timeout_s,
+        )
     usage = _llm_usage(protocol, body)
     is_unknown = bool(usage.get("unknown", False))
     # 结构损坏与“模型没输出正文”是两件事：前者归响应无效，后者归缺用量。
@@ -1361,43 +1527,289 @@ async def _llm_complete(
         llm_usage.record(usage, "empty-content", detail, actual_request=True,
                          is_unknown_usage=is_unknown,
                          unknown_cause=missing_cause if is_unknown else None)
-        raise LLMFailure("empty-content", detail)
+        logger.warning(
+            "[llm] empty_content caller=%s protocol=%s model=%s elapsed_ms=%d finish=%s status=%s usage=%s detail=%s",
+            caller, protocol, model, elapsed_ms, finish or "-", status or "-", usage, _redact_text(detail, 240),
+        )
+        raise LLMFailure(
+            "empty-content", detail,
+            stage="empty", elapsed_ms=elapsed_ms, http_status=resp.status_code,
+            usage=usage, timeout_s=timeout_s, finish_reason=finish, status=status,
+        )
     llm_usage.record(usage, actual_request=True, is_unknown_usage=is_unknown,
                      unknown_cause=missing_cause if is_unknown else None)
-    logger.debug("llm %s ok: finish=%s status=%s usage=%s",
-                 protocol, finish or "-", status or "-", usage)
+    logger.info(
+        "[llm] response_ok caller=%s protocol=%s model=%s elapsed_ms=%d finish=%s status=%s content_chars=%d prompt_tok=%d completion_tok=%d reasoning_tok=%d total_tok=%d unknown_usage=%s",
+        caller, protocol, model, elapsed_ms, finish or "-", status or "-", len(content),
+        usage.get("prompt", 0), usage.get("completion", 0), usage.get("reasoning", 0),
+        usage.get("total", 0), is_unknown,
+    )
+    meta = {
+        "protocol": protocol,
+        "endpoint": safe_url,
+        "model": model,
+        "timeout_s": timeout_s,
+        "max_tokens": max_tokens,
+        "elapsed_ms": elapsed_ms,
+        "http_status": resp.status_code,
+        "usage": usage,
+        "finish_reason": finish,
+        "status": status,
+        "content_chars": len(content),
+    }
+    return content, meta
+
+
+async def _llm_complete(
+    http_client: httpx.AsyncClient,
+    prompt: str,
+    *,
+    temperature: float,
+    system: str,
+    caller: str = "recommend",
+    ignore_no_provider_cooldown: bool = False,
+) -> str:
+    content, _ = await _llm_complete_with_meta(
+        http_client, prompt, temperature=temperature, system=system,
+        caller=caller, ignore_no_provider_cooldown=ignore_no_provider_cooldown,
+    )
     return content
 
 
-async def call_llm(http_client: httpx.AsyncClient, prompt: str) -> list[dict]:
-    content = await _llm_complete(
-        http_client, prompt,
-        temperature=0.8, system="你只输出合法 JSON 数组，不要 markdown。",
-    )
+def _parse_daily_recommendations_or_raise(
+    content: str, meta: dict[str, Any], caller: str,
+) -> list[dict]:
+    """统一解析推荐数组并记录诊断日志；失败补记 parse 原因并带完整元数据抛出。"""
     recs = parse_llm_recommendations(content)
     if not recs:
         detail = "正文未解析出候选歌曲"
+        json_valid = _is_valid_json_text(content)
         # 正文已记账，这里只补充失败原因：不重复计数请求与 token。
         llm_usage.record(None, "parse", detail, actual_request=False)
-        raise LLMFailure("parse", detail)
+        logger.warning(
+            "[llm] parse_failed caller=%s kind=daily json_valid=%s content_chars=%d preview=%s",
+            caller, json_valid, len(content), _redact_text(content, 180) or "-",
+        )
+        raise LLMFailure(
+            "parse", detail,
+            stage="parse",
+            elapsed_ms=int(meta.get("elapsed_ms") or 0),
+            http_status=meta.get("http_status"),
+            usage=meta.get("usage"),
+            timeout_s=float(meta.get("timeout_s") or 0.0),
+            content_chars=len(content),
+            finish_reason=str(meta.get("finish_reason") or ""),
+            status=str(meta.get("status") or ""),
+            json_valid=json_valid,
+        )
+    logger.info("[llm] parse_ok caller=%s kind=daily candidates=%d", caller, len(recs))
     return recs
 
 
-async def call_llm_json(http_client: httpx.AsyncClient, prompt: str) -> list | dict | None:
-    content = (await _llm_complete(
+async def call_llm(
+    http_client: httpx.AsyncClient,
+    prompt: str,
+    *,
+    caller: str = "daily",
+    ignore_no_provider_cooldown: bool = False,
+) -> list[dict]:
+    content, meta = await _llm_complete_with_meta(
+        http_client, prompt,
+        temperature=0.8, system="你只输出合法 JSON 数组，不要 markdown。",
+        caller=caller, ignore_no_provider_cooldown=ignore_no_provider_cooldown,
+    )
+    return _parse_daily_recommendations_or_raise(content, meta, caller)
+
+
+async def call_llm_json(
+    http_client: httpx.AsyncClient,
+    prompt: str,
+    *,
+    caller: str = "liked",
+) -> list | dict | None:
+    content, meta = await _llm_complete_with_meta(
         http_client, prompt,
         temperature=0.2, system="你只输出合法 JSON，不要 markdown。",
-    )).strip()
-    fenced = _JSON_BLOCK.search(content)
+        caller=caller,
+    )
+    stripped = content.strip()
+    fenced = _JSON_BLOCK.search(stripped)
     if fenced:
-        content = fenced.group(1).strip()
+        stripped = fenced.group(1).strip()
     try:
-        return json.loads(content)
+        parsed = json.loads(stripped)
     except ValueError as error:
         detail = f"正文不是合法 JSON: {error}"
         # 同 call_llm：正文已记账，这里只补充失败原因，不重复计数。
         llm_usage.record(None, "parse", detail, actual_request=False)
-        raise LLMFailure("parse", detail) from error
+        logger.warning(
+            "[llm] parse_failed caller=%s kind=json error=%s content_chars=%d preview=%s",
+            caller, type(error).__name__, len(content), _redact_text(content, 180) or "-",
+        )
+        raise LLMFailure(
+            "parse", detail,
+            stage="parse",
+            elapsed_ms=int(meta.get("elapsed_ms") or 0),
+            http_status=meta.get("http_status"),
+            usage=meta.get("usage"),
+            timeout_s=float(meta.get("timeout_s") or 0.0),
+            content_chars=len(content),
+            finish_reason=str(meta.get("finish_reason") or ""),
+            status=str(meta.get("status") or ""),
+            json_valid=False,
+        ) from error
+    logger.info("[llm] parse_ok caller=%s kind=json type=%s", caller, type(parsed).__name__)
+    return parsed
+
+
+async def test_llm_config(http_client: httpx.AsyncClient) -> dict[str, Any]:
+    """用当前已保存的大模型配置执行一次端到端推荐生成与 JSON 解析诊断。"""
+    base = llm_base_url()
+    protocol, endpoint = _llm_endpoint(base) if base else (llm_protocol(), "")
+    timeout_s = llm_timeout_s()
+    max_tokens = llm_max_tokens()
+    daily_limit = llm_daily_token_limit()
+    extra_keys = sorted(str(k) for k in llm_extra_body().keys())
+    model = llm_model()
+    budget_s = build_budget_s()
+    budget_warning = (
+        f"当前单次超时（{timeout_s:g} 秒）大于每日推荐默认总预算（{budget_s:g} 秒）；"
+        "若用于每日推荐，请同步留意 .env 中的 FNMUSIC_RECOMMEND_BUDGET_S。"
+        if timeout_s > budget_s else ""
+    )
+    config_snapshot = {
+        "protocol": protocol,
+        "base_url": _redact_text(base, 200) if base else "",
+        "endpoint": _redact_text(endpoint, 240) if endpoint else "",
+        "model": model,
+        "timeout_s": timeout_s,
+        "max_tokens": max_tokens,
+        "daily_token_limit": daily_limit,
+        "extra_body_keys": extra_keys,
+    }
+    prompt = build_llm_prompt(_LLM_TEST_PLAY_SEEDS, _LLM_TEST_FAV_SEEDS, count=10)
+    started = time.monotonic()
+    tested_at = time.time()
+    try:
+        content, meta = await _llm_complete_with_meta(
+            http_client, prompt,
+            temperature=0.8,
+            system="你只输出合法 JSON 数组，不要 markdown。",
+            caller="manual-test",
+            ignore_no_provider_cooldown=True,
+        )
+        recs = _parse_daily_recommendations_or_raise(content, meta, "manual-test")
+        elapsed_ms = int(meta.get("elapsed_ms") or _elapsed_ms(started))
+        elapsed_s = round(elapsed_ms / 1000.0, 2)
+        sample = [
+            f"{item['title']} - {item['artist']}" if item.get("artist") else item["title"]
+            for item in recs[:3]
+        ]
+        usage = meta.get("usage")
+        logger.info(
+            "[llm] manual_test_done ok=True stage=ok reason=ok within_timeout=True elapsed_ms=%d timeout_s=%g candidates=%d",
+            elapsed_ms, timeout_s, len(recs),
+        )
+        return {
+            "ok": True,
+            "tested_at": tested_at,
+            "elapsed_ms": elapsed_ms,
+            "elapsed_s": elapsed_s,
+            "timeout_s": timeout_s,
+            "within_timeout": True,
+            "stage": "ok",
+            "phase_label": _LLM_STAGE_LABELS["ok"],
+            "reason": "ok",
+            "code": "",
+            "http_status": meta.get("http_status"),
+            "detail": "",
+            "usage": usage,
+            "parsed": {
+                "json_valid": True,
+                "candidate_count": len(recs),
+                "sample": sample,
+            },
+            "config": config_snapshot,
+            "budget_warning": budget_warning,
+            "message": f"大模型测试通过：在 {elapsed_s:g} 秒内返回（超时上限 {timeout_s:g} 秒），解析出 {len(recs)} 首推荐候选",
+        }
+    except LLMFailure as exc:
+        elapsed_ms = int(exc.elapsed_ms or _elapsed_ms(started))
+        elapsed_s = round(elapsed_ms / 1000.0, 2)
+        stage = exc.stage or exc.reason
+        if exc.reason in ("not-configured", "token-limit", "no-provider"):
+            within_timeout: bool | None = None
+        elif exc.reason == "timeout":
+            within_timeout = False
+        else:
+            within_timeout = True
+        phase_label = (
+            f"HTTP {exc.http_status} 错误"
+            if stage == "http" and exc.http_status is not None
+            else _LLM_STAGE_LABELS.get(stage, stage)
+        )
+        detail = _redact_text(exc.detail, 300)
+        if exc.reason == "not-configured":
+            detail = "Base URL 或 API Key 未保存完整，请填写并点击下方保存并生效后再测试"
+        json_valid = bool(exc.json_valid) if exc.json_valid is not None else False
+        logger.info(
+            "[llm] manual_test_done ok=False stage=%s reason=%s within_timeout=%s elapsed_ms=%d timeout_s=%g candidates=0",
+            stage, exc.reason, within_timeout, elapsed_ms, timeout_s,
+        )
+        return {
+            "ok": False,
+            "tested_at": tested_at,
+            "elapsed_ms": elapsed_ms,
+            "elapsed_s": elapsed_s,
+            "timeout_s": timeout_s,
+            "within_timeout": within_timeout,
+            "stage": stage,
+            "phase_label": phase_label,
+            "reason": exc.reason,
+            "code": exc.code,
+            "http_status": exc.http_status,
+            "detail": detail,
+            "usage": exc.usage,
+            "parsed": {
+                "json_valid": json_valid,
+                "candidate_count": 0,
+                "sample": [],
+            },
+            "config": config_snapshot,
+            "budget_warning": budget_warning,
+            "message": f"大模型测试失败（{phase_label}）：{detail or exc.reason}",
+        }
+    except Exception as exc:
+        elapsed_ms = _elapsed_ms(started)
+        elapsed_s = round(elapsed_ms / 1000.0, 2)
+        detail = _redact_text(str(exc), 300) or type(exc).__name__
+        logger.warning(
+            "[llm] manual_test_unexpected_error exc=%s elapsed_ms=%d detail=%s",
+            type(exc).__name__, elapsed_ms, detail,
+        )
+        return {
+            "ok": False,
+            "tested_at": tested_at,
+            "elapsed_ms": elapsed_ms,
+            "elapsed_s": elapsed_s,
+            "timeout_s": timeout_s,
+            "within_timeout": True,
+            "stage": "error",
+            "phase_label": _LLM_STAGE_LABELS["error"],
+            "reason": type(exc).__name__,
+            "code": "",
+            "http_status": None,
+            "detail": detail,
+            "usage": None,
+            "parsed": {
+                "json_valid": False,
+                "candidate_count": 0,
+                "sample": [],
+            },
+            "config": config_snapshot,
+            "budget_warning": budget_warning,
+            "message": f"大模型测试异常：{detail}",
+        }
 
 
 # ------------------------------------------------------- 音源原生推荐（平台 ID 直连） ---
@@ -2351,17 +2763,23 @@ async def get_or_build_daily(
         # 明确启用时所有用户的第一优先级；否则作为网易日推不可用后的个人化补充。
         if llm_http is None or not llm_daily_enabled() or not recommend_daily:
             return []
+        started = time.monotonic()
         recs = await call_llm(
             llm_http, build_llm_prompt(play_seeds, fav_seeds[:40], llm_candidate_count())
         )
         if not recs or not current():
             return []
-        return await resolve_recommendations(
+        resolved = await resolve_recommendations(
             recs, musicdl_client, musicbox_client, netease_enabled, build_track,
             PLAYLIST_SIZE, exclude_guids, exclude_ta,
             lx_client=lx_client, lx_enabled=lx_enabled, lx_sources=lx_sources,
             on_track=on_track, should_stop=should_stop,
         )
+        logger.info(
+            "[llm] daily_tier_done user=%s play_seeds=%d fav_seeds=%d candidates=%d resolved=%d elapsed_ms=%d",
+            user_guid, len(play_seeds), len(fav_seeds[:40]), len(recs), len(resolved), _elapsed_ms(started),
+        )
+        return resolved
 
     async def from_local_random(on_track=None, should_stop=None) -> list[dict]:
         # 本地曲库兜底：无需网络，只读官方库按账户播放历史随机选"最近没听过"
