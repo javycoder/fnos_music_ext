@@ -193,11 +193,14 @@ musicdl 平台编号与短名见 [平台清单](musicdl-service/PLATFORMS.md)。
 | 设置 | 说明 |
 | :--- | :--- |
 | **下载 / 缓存分离** | 两者不能相同或互为父子；更改缓存目录会迁移去重标记，不搬迁旧音频缓存 |
+| **试听 / 转码缓存清理** | 纯试听音频与完整 HLS 转码缓存共用 512 MB 上限，默认保留 14 天；两项至少开启一项。超限时按最近实际播放时间从旧到新回收，重播不延长保留时间。正在播放、写入中或归属不明的条目会跳过，可能暂时超过上限。 |
 | **文件夹归类方式（Beta）** | 在「实验功能 → 目录归类与整理」设置；歌曲平铺、歌手 / 歌曲、专辑 / 歌曲、歌手 / 专辑 / 歌曲，仅影响后续落盘 |
 | **文件命名** | 支持 `{artist}`、`{title}`、`{source}`，默认 `{artist} - {title}` |
 | **封面 / 歌词** | 默认内嵌封面；同名 `.lrc` 歌词可选开启，默认关闭 |
 | **收藏自动绑定** | 默认关闭；显式收藏后触发后台下载。官方客户端会把整份搜索结果批量写入自动创建的播放列表，该操作与用户主动保存无法可靠区分，因此加入歌单不再触发自动下载，歌单内容照常保存（[issue #120](https://github.com/javycoder/fnos_music_ext/issues/120)） |
 | **远程目录写入** | 可自动判断直接写入或本地中转，避免将远程挂载简单当成本地磁盘 |
+
+「储存」页的「清除试听与转码缓存」可立即删除当前可安全回收的两类缓存，并显示实际释放量、跳过项和错误。它不会触碰曲库、入库暂存、重试文件、App 下载转码、歌词、封面、去重标记或未知文件。原「清理垃圾文件（Beta）」保留用于日志、半成品等维护，不再按曲数或独立 HLS 配额删除完整缓存。
 
 <details>
 <summary><strong>维护前必读：整理已有歌曲与清理文件</strong></summary>
@@ -264,6 +267,7 @@ native 模式会探测 Node.js、ffmpeg / ffprobe 等依赖；洛雪 v2.2.1 要�
 | 直连允许 HTTP | `FNMUSIC_DIRECT_ALLOW_HTTP` | `false`，关闭时 HTTP 直链改由 NAS 中转 |
 | 边听边存 | `FNMUSIC_TEE_SAVE_ENABLED` | `true` |
 | 下载 / 缓存目录 | `FNMUSIC_TEE_SAVE_DIR` / `FNMUSIC_CACHE_DIR` | 留空自动选择；必须分离 |
+| 试听 / 转码缓存 | `FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED` / `FNMUSIC_PLAYBACK_CACHE_MAX_MB` / `FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED` / `FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS` | 默认双开；`512` MB、`14` 天；两项不可同时关闭 |
 | 目录布局 / 文件名 | `FNMUSIC_DOWNLOAD_LAYOUT` / `FNMUSIC_LIBRARY_NAME_PATTERN` | `flat` / `{artist} - {title}` |
 | 封面 / 歌词落盘 | `FNMUSIC_AUTO_COVER` / `FNMUSIC_LYRIC_AUTO_DL` | 分别为 `true` / `false` |
 | 每日 / 热门推荐 | `FNMUSIC_RECOMMEND_DAILY` / `FNMUSIC_RECOMMEND_HOT` | 均为 `true` |

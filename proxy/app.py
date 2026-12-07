@@ -28,6 +28,7 @@ import tempfile
 import time
 import contextlib
 import threading
+import weakref
 from collections import OrderedDict
 from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
@@ -75,8 +76,10 @@ try:
     from . import publicplaylists as pubpl
     from . import playlistsearch
     from . import transcode as tc
+    from . import playback_cache as pbc
+    from . import playback_cache_policy as pbc_policy
     from . import quality_policy as qp
-    from .cache_gc import purge_rolling, sweep_orphan_lyrics
+    from .cache_gc import sweep_orphan_lyrics
     from .env_merge import (
         NETEASE_PLAYLIST_RECIPIENTS_KEY, env_file_lock, parse_env_file, parse_netease_playlist_recipient_guids,
         render_env, resolve_musicdl_official_search, write_env_atomic,
@@ -105,8 +108,10 @@ except ImportError:  # uvicorn --app-dir proxy
     import publicplaylists as pubpl  # type: ignore
     import playlistsearch  # type: ignore
     import transcode as tc  # type: ignore
+    import playback_cache as pbc  # type: ignore
+    import playback_cache_policy as pbc_policy  # type: ignore
     import quality_policy as qp  # type: ignore
-    from cache_gc import purge_rolling, sweep_orphan_lyrics  # type: ignore
+    from cache_gc import sweep_orphan_lyrics  # type: ignore
     from env_merge import (  # type: ignore
         NETEASE_PLAYLIST_RECIPIENTS_KEY, env_file_lock, parse_env_file, parse_netease_playlist_recipient_guids,
         render_env, resolve_musicdl_official_search, write_env_atomic,
@@ -149,6 +154,17 @@ _LX_ALIASES = {
     "kuwo": "kw",
 }
 _LIBRARY_FILE_LOCK = threading.RLock()
+
+
+def _initial_playback_cache_policy():
+    values = {key: value for key, value in os.environ.items() if key in pbc_policy.WEBUI_SCHEMA}
+    try:
+        return pbc_policy.parse_playback_cache_policy(values), ""
+    except ValueError as exc:
+        return None, str(exc)
+
+
+_INITIAL_PLAYBACK_CACHE_POLICY, _INITIAL_PLAYBACK_CACHE_ERROR = _initial_playback_cache_policy()
 
 
 def _normalize_lx_sources(raw: str) -> list[str]:
@@ -278,8 +294,7 @@ CONF = {
     "music_db": os.environ.get(
         "FNMUSIC_MUSIC_DB", "/usr/local/apps/@appdata/trim.music/db/music.db"
     ),
-    # 边听边存：默认开；保存路径空=自动探测飞牛共享曲库，不可用自动回退；
-    # tee_cache_max 仅在关闭边听边存时生效（滚动保留最新 N 首试听缓存）
+    # 边听边存：默认开；保存路径空=自动探测飞牛共享曲库，不可用自动回退
     "tee_save_enabled": os.environ.get("FNMUSIC_TEE_SAVE_ENABLED", "true").lower() in ("true", "1", "yes"),
     "tee_save_dir": os.environ.get("FNMUSIC_TEE_SAVE_DIR", ""),
     "tee_save_by_user": os.environ.get("FNMUSIC_TEE_SAVE_BY_USER", "false").lower() in ("true", "1", "yes"),
@@ -290,7 +305,8 @@ CONF = {
     # 落盘方式（WebUI「目录设置」可改）：auto 按目标目录自动判定，direct 直写，
     # staged 本地中转；非法值回落 auto（tee_save_mode() 内兜底）
     "tee_save_mode": os.environ.get("FNMUSIC_TEE_SAVE_MODE", "auto").strip().lower(),
-    "tee_cache_max": int(os.environ.get("FNMUSIC_TEE_CACHE_MAX", "2")),
+    "playback_cache_policy": _INITIAL_PLAYBACK_CACHE_POLICY,
+    "playback_cache_policy_error": _INITIAL_PLAYBACK_CACHE_ERROR,
     # 收藏/加入歌单自动绑定本地：默认关；在线歌曲收藏后后台自动整轨下载并绑定本地文件，
     # 官方曲库收录后再把收藏/歌单写进官方（成功后删本地映射，避免双列表重复显示）
     "fav_auto_bind": os.environ.get("FNMUSIC_FAV_AUTO_BIND", "false").lower() in ("true", "1", "yes"),
@@ -320,7 +336,6 @@ CONF = {
     "transcode_hls_time": float(os.environ.get("FNMUSIC_TRANSCODE_HLS_TIME", "10")),
     "transcode_max_sessions": int(os.environ.get("FNMUSIC_TRANSCODE_MAX_SESSIONS", "2")),
     "transcode_ttl_s": float(os.environ.get("FNMUSIC_TRANSCODE_TTL_S", "90")),
-    "transcode_cache_max_mb": int(os.environ.get("FNMUSIC_TRANSCODE_CACHE_MAX_MB", "512")),
     # 下载"标准"档目标码率：官方实测 MP3 320k（prepare quality=standard, FLAC 源 → 320067bps）
     "transcode_dl_bitrate": os.environ.get("FNMUSIC_TRANSCODE_DL_BITRATE", "320k"),
     # 落盘进曲库后通知官方重扫的接口路径（POST）；空=禁用。官方无公开文档，
@@ -732,7 +747,10 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_TEE_SAVE_DIR_BY_USER": ("tee_save_dir_by_user", "str"),
     "FNMUSIC_DOWNLOAD_LAYOUT": ("download_layout", "download_layout"),
     "FNMUSIC_TEE_SAVE_MODE": ("tee_save_mode", "tee_save_mode"),
-    "FNMUSIC_TEE_CACHE_MAX": ("tee_cache_max", "tee_cache_max"),
+    "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED": ("", "str"),
+    "FNMUSIC_PLAYBACK_CACHE_MAX_MB": ("", "str"),
+    "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED": ("", "str"),
+    "FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS": ("", "str"),
     # 歌曲缓存目录（WebUI「储存 → 目录设置」可改）：变更时把已落库歌曲的
     # .ref 去重标记迁到新目录，避免换目录后同一首歌重新出网、曲库重复
     "FNMUSIC_CACHE_DIR": ("cache_dir", "cache_dir"),
@@ -764,9 +782,8 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_TRANSCODE_ENABLED": ("transcode_enabled", "bool"),
     "FNMUSIC_TRANSCODE_BITRATE": ("transcode_bitrate", "str"),
     "FNMUSIC_TRANSCODE_HLS_TIME": ("transcode_hls_time", "seconds"),
-    "FNMUSIC_TRANSCODE_MAX_SESSIONS": ("transcode_max_sessions", "tee_cache_max"),
+    "FNMUSIC_TRANSCODE_MAX_SESSIONS": ("transcode_max_sessions", "session_limit"),
     "FNMUSIC_TRANSCODE_TTL_S": ("transcode_ttl_s", "ttl_seconds"),
-    "FNMUSIC_TRANSCODE_CACHE_MAX_MB": ("transcode_cache_max_mb", "mb_int"),
     "FNMUSIC_TRANSCODE_DL_BITRATE": ("transcode_dl_bitrate", "str"),
     "FNMUSIC_LLM_BASE_URL": ("llm_base_url", "llm_url"),
     "FNMUSIC_LLM_API_KEY": ("", "str"),
@@ -831,7 +848,7 @@ def _env_watch_parse(raw: str, kind: str):
         return raw or os.path.join(dailyrec.home_dir(), "cache")
     if kind == "download_layout":
         return raw if raw in DOWNLOAD_LAYOUTS else None
-    if kind == "tee_cache_max":
+    if kind == "session_limit":
         try:
             return max(1, min(100, int(raw)))
         except (TypeError, ValueError):
@@ -1027,12 +1044,30 @@ def _apply_env_hot_reload(env_path: "str | None" = None) -> list[str]:
             # API keys and runtime budgets are not stored in CONF. They still
             # need to reach the reload handler, even in an otherwise unchanged save.
             changed.append(env_key)
+    try:
+        playback_policy = pbc_policy.parse_playback_cache_policy(kv)
+    except ValueError as exc:
+        # 手改 .env 产生非法策略时保留上一组有效设置；没有上一组时暂停自动回收。
+        playback_policy_error = str(exc)
+        if CONF.get("playback_cache_policy_error") != playback_policy_error:
+            CONF["playback_cache_policy_error"] = playback_policy_error
+            changed.append("playback_cache_policy_error")
+        logger.warning("Invalid playback cache policy in %s: %s", path, playback_policy_error)
+    else:
+        if CONF.get("playback_cache_policy") != playback_policy:
+            CONF["playback_cache_policy"] = playback_policy
+            changed.append("playback_cache_policy")
+        if CONF.get("playback_cache_policy_error"):
+            CONF["playback_cache_policy_error"] = ""
+            changed.append("playback_cache_policy_error")
     if "cache_dir" in changed:
         _migrate_media_refs(old_cache_dir or "", CONF["cache_dir"])
     if set(changed) & {"tee_save_mode", "cache_dir", "tee_save_dir", "tee_save_by_user", "tee_save_dir_by_user"}:
         # 落盘方式/目标目录/缓存目录任一变化，此前的 staged 判定全部作废，
         # 不清空的话旧判定会一直复用到重启
         _TEE_STAGED_CACHE.clear()
+    if set(changed) & {"playback_cache_policy", "cache_dir"}:
+        request_playback_cache_sweep()
     if set(changed) & {"scan_admin_username", "scan_admin_password", "scan_admin_device_id"}:
         _scan_admin_session.invalidate()
     if set(changed) & _DL_CONFIG_KEYS:
@@ -5983,6 +6018,74 @@ _maintenance_task: asyncio.Task | None = None
 _organize_jobs: dict[str, dict] = {}
 _organize_task: asyncio.Task | None = None
 _last_organize_job: dict | None = None
+_playback_cache_jobs: dict[str, dict] = {}
+_playback_cache_manual_task: asyncio.Task | None = None
+_playback_cache_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+_playback_cache_wakeup_lock = threading.Lock()
+_playback_cache_wakeup_loop: asyncio.AbstractEventLoop | None = None
+_playback_cache_wakeup_event: asyncio.Event | None = None
+
+
+def _playback_cache_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _playback_cache_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _playback_cache_locks[loop] = lock
+    return lock
+
+
+def _register_playback_cache_scheduler() -> asyncio.Event:
+    """登记清理循环的事件，供工作线程安全唤醒。"""
+    global _playback_cache_wakeup_loop, _playback_cache_wakeup_event
+    loop = asyncio.get_running_loop()
+    event = asyncio.Event()
+    with _playback_cache_wakeup_lock:
+        _playback_cache_wakeup_loop = loop
+        _playback_cache_wakeup_event = event
+    return event
+
+
+def _unregister_playback_cache_scheduler(event: asyncio.Event) -> None:
+    global _playback_cache_wakeup_loop, _playback_cache_wakeup_event
+    with _playback_cache_wakeup_lock:
+        if _playback_cache_wakeup_event is event:
+            _playback_cache_wakeup_loop = None
+            _playback_cache_wakeup_event = None
+
+
+def request_playback_cache_sweep() -> None:
+    """合并触发一次自动清理；允许从工作线程调用。"""
+    with _playback_cache_wakeup_lock:
+        loop = _playback_cache_wakeup_loop
+        event = _playback_cache_wakeup_event
+    if loop is None or event is None:
+        return
+    try:
+        if asyncio.get_running_loop() is loop:
+            event.set()
+            return
+    except RuntimeError:
+        pass
+    try:
+        loop.call_soon_threadsafe(event.set)
+    except RuntimeError:
+        pass
+
+
+def _publish_hls_to_playback_cache(directory: str, guid: str) -> None:
+    """完整 HLS 会话发布到统一回收器；失败不影响播放。"""
+    try:
+        pbc.publish_hls(CONF["cache_dir"], directory)
+    except Exception:  # noqa: BLE001
+        logger.warning("playback cache publish failed for hls %s", guid, exc_info=True)
+    request_playback_cache_sweep()
+
+
+tc.set_completion_hook(_publish_hls_to_playback_cache)
+pbc.set_release_hook(request_playback_cache_sweep)
 
 
 def list_music_users(db_path: str = "") -> list[dict]:
@@ -6560,11 +6663,134 @@ async def _maintenance_scan_user(user_guid: str) -> tuple[int, dict]:
                  "outcome": outcome, "tested_at": time.time()}
 
 
+def _playback_cache_protected(candidate) -> bool:
+    """完整 HLS 正在生成、租约播放或发送分片时不可回收。"""
+    if candidate.kind != pbc.HLS:
+        return False
+    directory = os.path.abspath(candidate.path)
+    if tc.playback_in_use(directory):
+        return True
+    return any(os.path.abspath(session.directory) == directory
+               for session in tc._SESSIONS.values())
+
+
+def _official_library_paths() -> set[str]:
+    """只读快照官方曲库音频路径，用于确认旧试听缓存未被曲库引用。"""
+    try:
+        from . import maintenance
+    except ImportError:
+        import maintenance
+    paths, _token = maintenance._db_paths(sys.modules[__name__])
+    return paths
+
+
+async def _run_playback_cache_cleanup(*, manual: bool, job: dict | None = None) -> None:
+    async with _playback_cache_lock():
+        policy = CONF.get("playback_cache_policy")
+        if not manual and policy is None:
+            if job is not None:
+                job.update(status="done", phase="自动清理已暂停")
+            return
+        root = CONF.get("cache_dir") or ""
+        root_abs = os.path.abspath(root)
+        forbidden = [detect_library_dir(), str(CONF.get("tee_save_dir") or "").strip()]
+        forbidden.extend(parse_user_map(CONF.get("tee_save_dir_by_user"), kind="下载目录映射").values())
+        if job is not None:
+            job.update(phase="扫描试听与转码缓存")
+        result = await pbc.sweep(
+            root,
+            policy,
+            manual=manual,
+            forbidden_roots=forbidden,
+            official_paths_provider=_official_library_paths,
+            protected=_playback_cache_protected,
+            library_lock=_LIBRARY_FILE_LOCK,
+            should_continue=lambda: os.path.abspath(CONF.get("cache_dir") or "") == root_abs,
+        )
+        if job is not None:
+            job.update(
+                status="done",
+                phase="清理完成",
+                removed_entries=result.removed_entries,
+                reclaimed_bytes=result.reclaimed_bytes,
+                skipped_in_use=result.skipped_in_use,
+                skipped_unsafe=result.skipped_unsafe,
+                error_count=result.error_count,
+                details=result.details,
+            )
+        logger.info(
+            "playback cache cleanup manual=%s removed=%d bytes=%d in_use=%d unsafe=%d errors=%d",
+            manual, result.removed_entries, result.reclaimed_bytes,
+            result.skipped_in_use, result.skipped_unsafe, result.error_count,
+        )
+
+
+async def _playback_cache_auto_loop() -> None:
+    wakeup = _register_playback_cache_scheduler()
+    try:
+        while True:
+            wakeup.clear()
+            try:
+                await _run_playback_cache_cleanup(manual=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                logger.warning("playback cache auto cleanup failed", exc_info=True)
+            try:
+                await asyncio.wait_for(wakeup.wait(), timeout=60.0)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        _unregister_playback_cache_scheduler(wakeup)
+
+
+async def _start_playback_cache_manual_clear() -> tuple[int, dict]:
+    global _playback_cache_manual_task
+    if _maintenance_task is not None and not _maintenance_task.done():
+        return 409, {"ok": False, "error": "垃圾清理任务进行中，请稍后再试"}
+    if _organize_task is not None and not _organize_task.done():
+        return 409, {"ok": False, "error": "整理任务进行中，请稍后再试"}
+    if _playback_cache_manual_task is not None and not _playback_cache_manual_task.done():
+        running = next((job for job in _playback_cache_jobs.values()
+                        if job.get("status") == "running"), None)
+        if running:
+            return 202, {"ok": True, "job": dict(running), "reused": True}
+    job = {
+        "id": uuid4().hex, "status": "running", "phase": "准备清理",
+        "removed_entries": 0, "reclaimed_bytes": 0, "skipped_in_use": 0,
+        "skipped_unsafe": 0, "error_count": 0, "details": [],
+        "started_at": time.time(),
+    }
+    while len(_playback_cache_jobs) >= 10:
+        _playback_cache_jobs.pop(next(iter(_playback_cache_jobs)))
+    _playback_cache_jobs[job["id"]] = job
+
+    async def run_manual():
+        try:
+            await _run_playback_cache_cleanup(manual=True, job=job)
+        except asyncio.CancelledError:
+            job.update(status="failed", phase="服务停止，清理已中断")
+            raise
+        except Exception as exc:  # noqa: BLE001
+            job["error_count"] += 1
+            job.update(status="failed", phase="清理失败")
+        finally:
+            job["finished_at"] = time.time()
+
+    _playback_cache_manual_task = asyncio.create_task(run_manual(), name=job["id"])
+    return 202, {"ok": True, "job": dict(job)}
+
+
 async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int, dict]:
     global _maintenance_task, _organize_task, _last_organize_job
     if method == "GET":
         if path == "/api/diagnostics/status":
             return 200, await _proxy_diagnostic_status()
+        if path.startswith("/api/maintenance/playback-cache/clear/"):
+            job = _playback_cache_jobs.get(path.rsplit("/", 1)[-1])
+            if not job:
+                return 404, {"ok": False, "error": "任务不存在或服务已重启，请重新执行清理"}
+            return 200, {"ok": True, "job": dict(job)}
         if path == "/api/maintenance/music-users":
             try:
                 users = await asyncio.to_thread(list_music_users)
@@ -6624,6 +6850,8 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
     if path == "/api/maintenance/cleanup":
         if body != {"confirm_beta": True}:
             return 400, {"ok": False, "error": "必须明确确认 Beta 风险"}
+        if _playback_cache_manual_task is not None and not _playback_cache_manual_task.done():
+            return 409, {"ok": False, "error": "试听与转码缓存清理进行中，请稍后再试"}
         if _maintenance_task is not None and not _maintenance_task.done():
             job = next(j for j in _maintenance_jobs.values() if j["status"] == "running")
             return 200, {"ok": True, "job": dict(job)}
@@ -6650,6 +6878,11 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
 
         _maintenance_task = asyncio.create_task(run_cleanup_task())
         return 200, {"ok": True, "job": dict(job)}
+
+    if path == "/api/maintenance/playback-cache/clear":
+        if body != {"confirm": True} or type(body.get("confirm")) is not bool:
+            return 400, {"ok": False, "error": "必须明确确认清理试听与转码缓存"}
+        return await _start_playback_cache_manual_clear()
 
     if path != "/api/maintenance/organize":
         return 400, {"ok": False, "error": "不支持的维护请求"}
@@ -6749,6 +6982,7 @@ async def lifespan(fastapi_app: FastAPI):
     liked_task = None
     migration_task = None
     migration_stop = threading.Event()
+    playback_cache_task = None
     created_upstream = False
     created_musicdl = False
     created_musicbox = False
@@ -6834,6 +7068,7 @@ async def lifespan(fastapi_app: FastAPI):
         if CONF.get("env_watch", True):
             env_task = asyncio.create_task(_env_watch_loop())
         liked_task = asyncio.create_task(_liked_scheduler_loop(fastapi_app))
+        playback_cache_task = asyncio.create_task(_playback_cache_auto_loop())
 
     # 预热 平台→激活脚本名 映射：首次搜索的标记渲染是同步读缓存，映射刷新又是
     # 搜索触发的后台任务，冷启动时来不及完成，第一屏会全部退回 [lx-平台]。
@@ -6895,6 +7130,12 @@ async def lifespan(fastapi_app: FastAPI):
         if sweeper_task:
             sweeper_task.cancel()
             await asyncio.gather(sweeper_task, return_exceptions=True)
+        if playback_cache_task:
+            playback_cache_task.cancel()
+            await asyncio.gather(playback_cache_task, return_exceptions=True)
+        if _playback_cache_manual_task is not None and not _playback_cache_manual_task.done():
+            _playback_cache_manual_task.cancel()
+            await asyncio.gather(_playback_cache_manual_task, return_exceptions=True)
         if env_task:
             env_task.cancel()
             await asyncio.gather(env_task, return_exceptions=True)
@@ -8163,6 +8404,9 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
         # 边听边存关闭：只写滚动缓存（cache_safe_guid 命名，find_cache_file 精确名可命中）
         dest = os.path.join(CONF["cache_dir"], f"{cache_safe_guid(guid)}.{ext}")
         os.replace(part, dest)
+        # 只有纯试听分支登记为可回收缓存；入库暂存、下载与收藏转存不登记。
+        pbc.publish_rolling(CONF["cache_dir"], dest)
+        request_playback_cache_sweep()
     logger.info("tee finalize done for %s: dest=%s", guid, dest)
     # issue #52 重复曲目/未知歌手-未知曲目：留档标题/歌手/格式，配合 missing metadata
     # 告警可定位重复文件对与元数据缺失来源；reused=1 表示复用已有文件未重复落盘
@@ -8178,11 +8422,6 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
         lyric = str(src.get("lyric") or src.get("lrc") or "")
         if lyric.strip():
             write_lyric_cache(guid, lyric, title, artist)
-    if not tee_enabled:
-        try:
-            purge_rolling(CONF["cache_dir"], keep=int(CONF.get("tee_cache_max", 2)))
-        except Exception as e:
-            logger.warning("Rolling cache purge failed: %s", e)
     result = {"dest": dest, "title": title, "artist": artist, "album": album}
     if save_user:
         _wait_migrating_user(save_user)
@@ -8235,10 +8474,11 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
     # 器 open(cached)——本任务与那次 open 并发。先让出事件循环一段，确保 open 已
     # 完成（fd 打开后 os.replace 不影响已打开句柄），再动文件；否则极端调度顺序
     # 下 replace 先于 open，当次响应体拿不到文件（重试可自愈，但没必要让它发生）。
-    await asyncio.sleep(0.5)
-    if not CONF.get("tee_save_enabled"):
-        return
+    release_cache = pbc.pin(os.path.basename(cached))
     try:
+        await asyncio.sleep(0.5)
+        if not CONF.get("tee_save_enabled"):
+            return
         src = dict(retained or {})
         title, artist, album = _tag_fields(src)
         title, artist, album = _tee_metadata_fallback(guid, title, artist, album, src, retained=retained)
@@ -8266,6 +8506,8 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
         raise
     except Exception as e:
         logger.warning("deferred cache promote failed for %s: %s", guid, type(e).__name__)
+    finally:
+        release_cache()
 
 
 _rolling_promote_active: "set[object]" = set()
@@ -8287,6 +8529,7 @@ async def _promote_rolling_cache(guid: str, headers: "dict | None",
         if not cached or not _is_rolling_cache_stem(cached, guid):
             _dispatch_official_binding(guid, headers, None)
             return
+        release_cache = pbc.pin(os.path.basename(cached))
         src: dict = {}
         title, artist, album = _tee_metadata_fallback(guid, "", "", "", src)
         title = strip_source_tag(title)
@@ -8317,6 +8560,8 @@ async def _promote_rolling_cache(guid: str, headers: "dict | None",
     except Exception as e:
         logger.warning("rolling cache promote failed for %s: %s", guid, type(e).__name__)
     finally:
+        if "release_cache" in locals():
+            release_cache()
         scope = _storage_scope(headers) if CONF.get("tee_save_by_user") else ""
         _rolling_promote_active.discard(_save_task_key(guid, scope))
 
@@ -11306,7 +11551,6 @@ async def _ensure_local_transcode(guid: str, match: dict) -> "tc.Session | None"
             bitrate=str(CONF.get("transcode_bitrate") or "128k"),
             hls_time=float(CONF.get("transcode_hls_time") or 10),
             max_active=max(1, int(CONF.get("transcode_max_sessions") or 2)),
-            max_cache_bytes=max(16, int(CONF.get("transcode_cache_max_mb") or 512)) * 1024 * 1024,
             headers=None, source_fingerprint=fingerprint,
             on_failure=lambda failed: _on_hls_segment_failure(guid, failed),
         )
@@ -11427,8 +11671,9 @@ async def stream_track(request: Request, subpath: str = ""):
         ext = os.path.splitext(cached)[1].lstrip(".") or "mp3"
         localmatch.clear_served(guid)
         _ONLINE_PLAYBACK.pop(playback_key, None)
-        return serve_file_with_range(cached, range_header, media_type_for_ext(ext),
-                                     delivery_kind="cached", delivery_guid=guid)
+        response = serve_file_with_range(cached, range_header, media_type_for_ext(ext),
+                                         delivery_kind="cached", delivery_guid=guid)
+        return pbc.protect_response(response, CONF["cache_dir"], os.path.basename(cached))
     if online_playback is None and not policy_relay_range:
         direct = await _direct_redirect_response(request, guid)
         if direct is not None:
@@ -11642,7 +11887,6 @@ async def _start_transcode_session(request: Request, guid: str) -> "tc.Session |
             bitrate=str(CONF.get("transcode_bitrate") or "128k"),
             hls_time=float(CONF.get("transcode_hls_time") or 10),
             max_active=max(1, int(CONF.get("transcode_max_sessions") or 2)),
-            max_cache_bytes=max(16, int(CONF.get("transcode_cache_max_mb") or 512)) * 1024 * 1024,
             headers=headers,
         )
     except Exception as e:  # noqa: BLE001
@@ -11703,6 +11947,7 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
         if filename != "preset.m3u8" and rendition != sess.rendition:
             return JSONResponse(content={"code": 404, "msg": "segment unavailable", "data": None}, status_code=404)
         tc.lease_playback(sess, float(CONF.get("transcode_ttl_s") or 90))
+        hls_cache_rel = "hls/" + os.path.basename(sess.directory)
         if filename == "preset.m3u8":
             # 新播放过程从此固定实际音频版本（本地/在线），分片不得跨版本混供
             playlist = tc.playlist_text(sess)
@@ -11735,8 +11980,9 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
                 return Response(status_code=404)
             paths = [os.path.join(sess.directory, segment.filename) for segment in segments]
             try:
-                return serve_segment_sequence_with_range(
+                response = serve_segment_sequence_with_range(
                     paths, request.headers.get("range"), "video/iso.segment")
+                return pbc.protect_response(response, CONF["cache_dir"], hls_cache_rel)
             except OSError:
                 _on_hls_segment_failure(guid, sess)
                 return Response(status_code=404)
@@ -11760,9 +12006,10 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
                 if "fp" in locals():
                     fp.close()
                 return Response(status_code=404)
-            return serve_file_with_range(path, request.headers.get("range"), media,
-                                         delivery_kind="hls", delivery_guid=guid,
-                                         opened_file=fp, first_chunk=first)
+            response = serve_file_with_range(path, request.headers.get("range"), media,
+                                             delivery_kind="hls", delivery_guid=guid,
+                                             opened_file=fp, first_chunk=first)
+            return pbc.protect_response(response, CONF["cache_dir"], hls_cache_rel)
         _on_hls_segment_failure(guid, sess)
         return JSONResponse(content={"code": 404, "msg": "segment unavailable", "data": None}, status_code=404)
 
@@ -11782,8 +12029,7 @@ async def track_transcode_session(request: Request):
     if request.url.path.endswith("/heartbeat"):
         tc.heartbeat(guid)
         try:
-            await tc.maintain(CONF["cache_dir"], float(CONF.get("transcode_ttl_s") or 90),
-                              max(16, int(CONF.get("transcode_cache_max_mb") or 512)) * 1024 * 1024)
+            await tc.maintain(CONF["cache_dir"], float(CONF.get("transcode_ttl_s") or 90))
         except Exception:  # noqa: BLE001
             pass
     else:

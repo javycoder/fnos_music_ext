@@ -4570,6 +4570,49 @@ test("大模型测试按钮：成功、失败与超时报告渲染（含 XSS 转
   assert.ok(report.innerHTML.includes("&lt;img onerror=1&gt;") && !report.innerHTML.includes("<img onerror=1>"), report.innerHTML);
 });
 
+test("缓存清理表单：数值随开关启用，最后一项不能取消", () => {
+  reset();
+  vm.runInThisContext(`
+    configSchema = {
+      FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED: {},
+      FNMUSIC_PLAYBACK_CACHE_MAX_MB: {},
+      FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED: {},
+      FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS: {},
+    };
+    configValues = {
+      FNMUSIC_CACHE_DIR: "",
+      FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED: "true",
+      FNMUSIC_PLAYBACK_CACHE_MAX_MB: "512",
+      FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED: "true",
+      FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS: "14",
+    };
+    dirty = false;
+    $("#dir-cache").value = "";
+    $("#pb-cache-size-enabled").checked = true;
+    $("#pb-cache-age-enabled").checked = true;
+    updatePlaybackCacheForm();
+  `);
+  assert.strictEqual(els.get("#pb-cache-max-mb").disabled, false);
+  assert.strictEqual(els.get("#pb-cache-age-days").disabled, false);
+  assert.strictEqual(els.get("#pb-cache-size-enabled").disabled, false);
+  assert.strictEqual(els.get("#pb-cache-age-enabled").disabled, false);
+  assert.strictEqual(els.get("#pb-cache-clear").disabled, false);
+
+  vm.runInThisContext(`
+    $("#pb-cache-size-enabled").checked = false;
+    updatePlaybackCacheForm();
+  `);
+  assert.strictEqual(els.get("#pb-cache-max-mb").disabled, true);
+  assert.strictEqual(els.get("#pb-cache-age-days").disabled, false);
+  assert.strictEqual(els.get("#pb-cache-age-enabled").disabled, true);
+  assert.strictEqual(els.get("#pb-cache-size-enabled").disabled, false);
+
+  vm.runInThisContext(`dirty = true; updatePlaybackCacheForm();`);
+  assert.strictEqual(els.get("#pb-cache-clear").disabled, true);
+  vm.runInThisContext(`dirty = false; $("#dir-cache").value = "/new/cache"; updatePlaybackCacheForm();`);
+  assert.strictEqual(els.get("#pb-cache-clear").disabled, true);
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;

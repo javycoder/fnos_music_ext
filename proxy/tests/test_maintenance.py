@@ -389,7 +389,7 @@ def test_log_cleanup_rejects_links_and_replacements(env, monkeypatch, tmp_path):
     assert replaceable.exists()
 
 
-def test_rolling_only_excess_no_refs_no_library_audio(env):
+def test_rolling_cache_is_left_to_unified_cleanup(env):
     old = put(env.cache / 'online_old.mp3', age=4 * m.DAY)
     new = put(env.cache / 'online_new.mp3')
     owned = put(env.cache / 'online_owned.mp3', age=5 * m.DAY)
@@ -397,8 +397,8 @@ def test_rolling_only_excess_no_refs_no_library_audio(env):
     ordinary = put(env.cache / 'personal.mp3', age=5 * m.DAY)
     library = put(env.library / 'online_old.mp3', age=5 * m.DAY)
     run(env)
-    assert not old.exists()
-    assert all(p.exists() for p in (new, owned, ordinary, library))
+    # Beta 垃圾清理不再按曲数删除完整试听缓存，交给统一回收器按容量/时间处理。
+    assert all(p.exists() for p in (old, new, owned, ordinary, library))
 
 
 def test_rolling_disabled_when_saving_or_db_unknown(env):
@@ -563,17 +563,16 @@ def test_hls_incomplete_age_session_policy(env, status, age, active, keep):
     assert folder.exists()  # No recursive deletion.
 
 
-def test_complete_hls_quota_uses_oldest_state_mtime(env):
-    env.runtime.CONF['transcode_cache_max_mb'] = 16
+def test_complete_hls_is_left_to_unified_cleanup(env):
     old = hls(env, 'old', age=3 * m.DAY, size=9 * 1024 * 1024)
     new = hls(env, 'new', age=2 * m.DAY, size=9 * 1024 * 1024)
     run(env)
-    assert not any(p.exists() for p in old[1:])
+    # 完整 HLS 不再由 Beta 垃圾清理按独立配额删除。
+    assert all(p.exists() for p in old[1:])
     assert all(p.exists() for p in new)
 
 
-def test_hls_quota_active_and_unknown_directory_protection(env):
-    env.runtime.CONF['transcode_cache_max_mb'] = 16
+def test_hls_active_and_unknown_directory_protection(env):
     paths = hls(env, 'large', size=17 * 1024 * 1024)
     env.runtime.tc._SESSIONS['anything'] = object()
     run(env)
@@ -602,10 +601,9 @@ def test_hls_known_files_without_state_can_be_cleaned(env):
 
 
 @pytest.mark.parametrize('release', ['quit', 'expire'])
-def test_completed_hls_playback_lease_protects_manual_and_automatic_cleanup(env, monkeypatch, release):
+def test_completed_hls_survives_beta_cleanup(env, monkeypatch, release):
     from proxy import transcode as tc
     env.runtime.tc = tc
-    env.runtime.CONF['transcode_cache_max_mb'] = 16
     folder, state, init, segment = hls(env, 'large', size=17 * 1024 * 1024)
     # Read-only cache inspection must not pin it indefinitely.
     sess = tc.Session('online:large', str(folder), 10, 10, 1, status='done')
@@ -615,7 +613,6 @@ def test_completed_hls_playback_lease_protects_manual_and_automatic_cleanup(env,
     tc.lease_playback(sess, 10)
     assert not tc._SESSIONS
     run(env)
-    asyncio.run(tc._enforce_quota(str(env.cache), 1))
     assert all(p.exists() for p in (state, init, segment))
     now[0] = 109
     tc.heartbeat(sess.guid)
@@ -627,19 +624,19 @@ def test_completed_hls_playback_lease_protects_manual_and_automatic_cleanup(env,
         now[0] = 120
     assert not tc.playback_in_use()
     run(env)
-    assert not any(p.exists() for p in (state, init, segment))
+    assert all(p.exists() for p in (state, init, segment))
 
 
-def test_automatic_quota_evicts_after_playback_lease_release(env):
+def test_complete_hls_not_evicted_by_transcode_maintenance(env):
     from proxy import transcode as tc
     folder, state, init, segment = hls(env, 'complete')
     sess = tc.Session('online:complete', str(folder), 10, 10, 1, status='done')
     tc.lease_playback(sess)
-    asyncio.run(tc._enforce_quota(str(env.cache), 0))
+    asyncio.run(tc.maintain(str(env.cache), 1))
     assert segment.exists()
     asyncio.run(tc.quit_session(sess.guid))
-    asyncio.run(tc._enforce_quota(str(env.cache), 0))
-    assert not folder.exists()
+    asyncio.run(tc.maintain(str(env.cache), 1))
+    assert folder.exists()
 
 
 def test_configured_cache_directories_and_default_both_scanned(env, tmp_path):

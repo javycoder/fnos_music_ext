@@ -60,6 +60,7 @@ from proxy.fnlog import (  # noqa: E402
 )
 from proxy import llm_usage  # noqa: E402  # 每日大模型 token 账本（纯 stdlib）
 from proxy import publicplaylists as pubpl
+from proxy import playback_cache_policy as pbc_policy
 from config_jobs import ConfigJobStore
 
 job_store = ConfigJobStore()
@@ -188,8 +189,12 @@ PROVIDERS = _ProvidersDict({
     "lxmusic": "FNMUSIC_LX_ENABLED",
 })
 
-# #98：仅兼容旧客户端仍会提交的退休键；不进入公开配置 Schema。
-RETIRED_CONFIG_KEYS = frozenset({"FNMUSIC_SEARCH_PROBE"})
+# #98/#142：仅兼容旧客户端仍会提交的退休键；不进入公开配置 Schema。
+RETIRED_CONFIG_KEYS = frozenset({
+    "FNMUSIC_SEARCH_PROBE",
+    "FNMUSIC_TEE_CACHE_MAX",
+    "FNMUSIC_TRANSCODE_CACHE_MAX_MB",
+})
 
 # WebUI 可管理的配置键与元数据（kind/default/reload 驱动前端渲染与校验）。
 # reload: hot=proxy 热重载即生效；process=需要切换/重启对应音源进程。
@@ -231,7 +236,6 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_DOWNLOAD_LAYOUT": {"kind": "enum", "values": ["flat", "artist", "album", "artist_album"], "default": "flat", "group": "storage", "reload": "hot", "label": "存放方式（beta）"},
     "FNMUSIC_TEE_SAVE_MODE": {"kind": "enum", "values": ["auto", "direct", "staged"], "default": "auto", "group": "storage", "reload": "hot", "label": "落盘方式"},
     "FNMUSIC_CACHE_DIR": {"kind": "dir", "default": "", "group": "storage", "reload": "hot", "label": "歌曲缓存目录（留空=安装目录 cache）"},
-    "FNMUSIC_TEE_CACHE_MAX": {"kind": "int", "default": "2", "min": 1, "max": 100, "group": "tee", "reload": "hot", "label": "关闭时滚动缓存数"},
     "FNMUSIC_FAV_AUTO_BIND": {"kind": "bool", "default": "false", "group": "tee", "reload": "hot", "label": "收藏自动绑定本地"},
     "FNMUSIC_AUTO_COVER": {"kind": "bool", "default": "true", "group": "tee", "reload": "hot", "label": "自动下载封面"},
     "FNMUSIC_LYRIC_AUTO_DL": {"kind": "bool", "default": "false", "group": "tee", "reload": "hot", "label": "自动下载歌词"},
@@ -265,6 +269,7 @@ SCHEMA: dict[str, dict] = {
     NETEASE_PLAYLIST_RECIPIENTS_KEY: {"kind": "str", "default": "", "group": "source", "reload": "hot", "label": "网易账号歌单接收用户"},
     "FNMUSIC_NETEASE_PLAYLIST_RESIDENT": {"kind": "bool", "default": "false", "group": "source", "reload": "hot", "label": "网易云歌单常驻"},
 }
+SCHEMA.update(pbc_policy.WEBUI_SCHEMA)
 
 _PROVIDER_KEYS = set(PROVIDERS.values())
 _USER_MAP_KINDS = {
@@ -311,6 +316,13 @@ def write_env(updates: dict[str, str]) -> list[str]:
                 if key in updates:
                     updates[key] = preview[key]
             _validate_user_directory_overlap(preview)
+        if updates.keys() & set(pbc_policy.WEBUI_SCHEMA):
+            final = dict(read_env())
+            final.update(updates)
+            try:
+                pbc_policy.parse_playback_cache_policy(final)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
         return _write_env_unlocked(updates)
 
 
@@ -1244,6 +1256,8 @@ def validate_updates(values: dict) -> dict[str, str]:
     # 三选一互斥：以"应用后的最终状态"判断
     final = dict(existing)
     final.update(updates)
+    if updates.keys() & set(pbc_policy.WEBUI_SCHEMA):
+        pbc_policy.parse_playback_cache_policy(final)
     # 储存目录互斥：缓存目录与下载目录不能相同或互为父子（否则滚动缓存被官方扫描进曲库）
     if updates.keys() & {"FNMUSIC_CACHE_DIR", "FNMUSIC_TEE_SAVE_DIR"}:
         final_cache = _normalize_dir_path("歌曲缓存目录", final.get("FNMUSIC_CACHE_DIR"))
@@ -2918,6 +2932,26 @@ async def api_maintenance_cleanup(request: Request, job_id: str = ""):
     if result is not None:
         return result
     raise HTTPException(status_code=501, detail="直连模式不支持清理垃圾文件，请在飞牛桌面内打开管理台")
+
+
+@app.post("/api/maintenance/playback-cache/clear")
+@app.get("/api/maintenance/playback-cache/clear/{job_id}")
+async def api_maintenance_playback_cache_clear(request: Request, job_id: str = ""):
+    """清除试听与转码缓存；只转发管理员维护通道。"""
+    if job_id:
+        result = await _try_maintenance_socket(
+            "GET", f"/api/maintenance/playback-cache/clear/{job_id}")
+    else:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        result = await _try_maintenance_socket(
+            "POST", "/api/maintenance/playback-cache/clear", body)
+    if result is not None:
+        return result
+    raise HTTPException(
+        status_code=501, detail="直连模式不支持清除试听与转码缓存，请在飞牛桌面内打开管理台")
 
 
 @app.get("/api/maintenance/music-users")

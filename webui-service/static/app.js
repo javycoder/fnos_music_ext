@@ -374,6 +374,7 @@ function toast(message, kind) {
 function markDirty(note) {
   dirty = true;
   editRevision++;
+  if (typeof updatePlaybackCacheForm === "function") updatePlaybackCacheForm();
   const bar = $("#save-bar");
   if (bar) bar.classList.add("show");
   const noteEl = $("#save-note");
@@ -382,6 +383,7 @@ function markDirty(note) {
 
 function clearDirty() {
   dirty = false;
+  if (typeof updatePlaybackCacheForm === "function") updatePlaybackCacheForm();
   const bar = $("#save-bar");
   if (bar) bar.classList.remove("show");
   const noteEl = $("#save-note");
@@ -874,14 +876,17 @@ function applyConfigToForm() {
   $("#tee-save-mode").value = ["auto", "direct", "staged"].includes(v.FNMUSIC_TEE_SAVE_MODE) ? v.FNMUSIC_TEE_SAVE_MODE : "auto";
   $("#tee-save-mode").disabled = !configSchema.FNMUSIC_TEE_SAVE_MODE;
   $("#dir-cache").value = v.FNMUSIC_CACHE_DIR || "";
-  $("#tee-max").value = v.FNMUSIC_TEE_CACHE_MAX || "2";
+  $("#pb-cache-size-enabled").checked = v.FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED !== "false";
+  $("#pb-cache-max-mb").value = v.FNMUSIC_PLAYBACK_CACHE_MAX_MB || "512";
+  $("#pb-cache-age-enabled").checked = v.FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED !== "false";
+  $("#pb-cache-age-days").value = v.FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS || "14";
+  updatePlaybackCacheForm();
   $("#bind-timeout").value = v.FNMUSIC_OFFICIAL_BIND_TIMEOUT_S || "120";
   $("#handoff-max").value = v.FNMUSIC_TEE_HANDOFF_MAX != null ? v.FNMUSIC_TEE_HANDOFF_MAX : "3";
   $("#scan-path").value = v.FNMUSIC_LIBRARY_SCAN_PATH || "";
   $("#scan-delay").value = v.FNMUSIC_SCAN_DELAY_S ?? "3";
   $("#scan-cooldown").value = v.FNMUSIC_SCAN_COOLDOWN_S ?? "90";
   updateScanLabels();
-  updateTeeCountLabel();
   updateBindTimeoutLabel();
   if ($("#tee-save-by-user")) {
     $("#tee-save-by-user").checked = v.FNMUSIC_TEE_SAVE_BY_USER === "true";
@@ -1006,7 +1011,14 @@ function collectConfig() {
     ...(configSchema.FNMUSIC_DOWNLOAD_LAYOUT ? { FNMUSIC_DOWNLOAD_LAYOUT: $("#download-layout").value } : {}),
     ...(configSchema.FNMUSIC_TEE_SAVE_MODE ? { FNMUSIC_TEE_SAVE_MODE: ["auto", "direct", "staged"].includes($("#tee-save-mode").value) ? $("#tee-save-mode").value : "auto" } : {}),
     FNMUSIC_CACHE_DIR: $("#dir-cache").value.trim(),
-    FNMUSIC_TEE_CACHE_MAX: parseInt($("#tee-max").value || "2", 10),
+    ...(configSchema.FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED ? {
+      FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED: $("#pb-cache-size-enabled").checked,
+      FNMUSIC_PLAYBACK_CACHE_MAX_MB: parseInt($("#pb-cache-max-mb").value || "512", 10),
+    } : {}),
+    ...(configSchema.FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED ? {
+      FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED: $("#pb-cache-age-enabled").checked,
+      FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS: parseInt($("#pb-cache-age-days").value || "14", 10),
+    } : {}),
     FNMUSIC_OFFICIAL_BIND_TIMEOUT_S: parseInt($("#bind-timeout").value || "120", 10) || 120,
     FNMUSIC_TEE_HANDOFF_MAX: parseInt($("#handoff-max").value || "3", 10) || 0,
     FNMUSIC_LIBRARY_SCAN_PATH: $("#scan-path").value.trim(),
@@ -3938,7 +3950,7 @@ DIR_FIELDS.forEach(bindDirField);
 })();
 
 /* -------------------------------------------------------------- 表单脏标记 */
-["#tee-max", "#llm-base", "#llm-key", "#llm-model", "#llm-timeout", "#llm-max-tokens", "#llm-daily-limit", "#llm-extra-body", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#search-web-limit", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
+["#pb-cache-max-mb", "#pb-cache-age-days", "#llm-base", "#llm-key", "#llm-model", "#llm-timeout", "#llm-max-tokens", "#llm-daily-limit", "#llm-extra-body", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#search-web-limit", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
   $(sel).addEventListener("input", () => markDirty()));
 $("#llm-protocol")?.addEventListener("change", () => markDirty());
 $("#llm-test")?.addEventListener("click", () => testLlmConfig());
@@ -3961,16 +3973,25 @@ $("#lx-auto-switch").addEventListener("change", () => {
   markDirty("洛雪自动切源设置需保存后生效");
 });
 $("#lx-platform-preferred").addEventListener("change", () => markDirty("洛雪平台优选设置需保存后生效"));
-["#recommend-hot", "#recommend-daily", "#search-deep", "#search-show-source", "#tee-enabled", "#fav-autobind", "#auto-cover", "#lyric-auto-dl", "#netease-my-playlists", "#netease-playlist-resident"].forEach((sel) =>
+["#recommend-hot", "#recommend-daily", "#search-deep", "#search-show-source", "#tee-enabled", "#fav-autobind", "#auto-cover", "#lyric-auto-dl", "#netease-my-playlists", "#netease-playlist-resident", "#pb-cache-size-enabled", "#pb-cache-age-enabled"].forEach((sel) =>
   $(sel).addEventListener("change", () => markDirty()));
 ["#direct-netease", "#direct-musicdl", "#direct-lx", "#direct-allow-http"].forEach((sel) =>
   $(sel).addEventListener("change", () => markDirty("播放直连策略需保存后生效")));
 
-function updateTeeCountLabel() {
-  const n = $("#tee-max").value || configValues.FNMUSIC_TEE_CACHE_MAX || "2";
-  $("#tee-count-label").textContent = `（缓存数 ${n} 首）`;
+function updatePlaybackCacheForm() {
+  if (!$("#pb-cache-size-enabled")) return;
+  const sizeOn = $("#pb-cache-size-enabled").checked;
+  const ageOn = $("#pb-cache-age-enabled").checked;
+  $("#pb-cache-max-mb").disabled = !sizeOn;
+  $("#pb-cache-age-days").disabled = !ageOn;
+  // 不能取消最后一项已启用的策略；另一项仍可随时开启。
+  $("#pb-cache-size-enabled").disabled = sizeOn && !ageOn;
+  $("#pb-cache-age-enabled").disabled = ageOn && !sizeOn;
+  const dirChanged = $("#dir-cache").value.trim() !== (configValues.FNMUSIC_CACHE_DIR || "");
+  const clearBtn = $("#pb-cache-clear");
+  clearBtn.disabled = dirty || dirChanged;
+  clearBtn.title = clearBtn.disabled ? "请先保存目录和清理规则" : "删除当前可安全回收的试听与转码缓存";
 }
-$("#tee-max").addEventListener("input", updateTeeCountLabel);
 
 function updateBindTimeoutLabel() {
   const n = $("#bind-timeout").value || configValues.FNMUSIC_OFFICIAL_BIND_TIMEOUT_S || "120";
@@ -4515,6 +4536,70 @@ function formatCleanupBytes(size) {
   if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
   return `${(value / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
+
+
+function renderPlaybackCacheJob(job) {
+  const status = $("#pb-cache-status");
+  const details = $("#pb-cache-details");
+  if (!job) {
+    status.textContent = "";
+    details.hidden = true;
+    return;
+  }
+  const partial = Number(job.error_count || 0) > 0 || Number(job.skipped_unsafe || 0) > 0;
+  const label = job.status === "running" ? "清理中"
+    : job.status === "failed" ? "清理失败" : partial ? "部分完成" : "清理完成";
+  status.textContent =
+    `${label} · 删除 ${job.removed_entries || 0} 项 · 释放 ${formatCleanupBytes(job.reclaimed_bytes || 0)}` +
+    ` · 跳过使用中 ${job.skipped_in_use || 0} · 跳过不安全 ${job.skipped_unsafe || 0}` +
+    ` · 错误 ${job.error_count || 0}`;
+  const lines = (Array.isArray(job.details) ? job.details : []).map((item) => (
+    typeof item === "string" ? item : JSON.stringify(item)
+  ));
+  details.textContent = lines.join("\n");
+  details.hidden = !lines.length;
+}
+
+
+async function clearPlaybackCache() {
+  const btn = $("#pb-cache-clear");
+  if (btn.disabled) {
+    toast("请先保存缓存目录和清理规则", "fail");
+    return;
+  }
+  if (!window.confirm("确定清除当前可安全回收的试听与 HLS 转码缓存吗？正在播放、归属不明或入库中的文件会被跳过。")) {
+    return;
+  }
+  btn.disabled = true;
+  const status = $("#pb-cache-status");
+  status.textContent = "正在提交清理任务…";
+  $("#pb-cache-details").hidden = true;
+  try {
+    const response = await api("/api/maintenance/playback-cache/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    });
+    let job = response && response.job;
+    if (!job || !job.id) throw new Error("清理任务响应格式无效");
+    renderPlaybackCacheJob(job);
+    for (let attempt = 0; job.status === "running" && attempt < 120; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const result = await api("/api/maintenance/playback-cache/clear/" + encodeURIComponent(job.id));
+      job = result && result.job;
+      renderPlaybackCacheJob(job);
+    }
+    if (!job || job.status === "running") throw new Error("清理任务仍在运行，请稍后刷新查看结果");
+    if (job.status === "failed") throw new Error("清理失败，请查看详情");
+  } catch (exc) {
+    status.textContent = "清理请求失败：" + exc.message;
+  } finally {
+    btn.disabled = false;
+    updatePlaybackCacheForm();
+  }
+}
+$("#pb-cache-clear").addEventListener("click", clearPlaybackCache);
+
 
 function renderCleanupJob(job) {
   const labels = { running: "清理中", completed: "清理完成", failed: "清理失败" };

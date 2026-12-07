@@ -510,7 +510,10 @@ def _maintenance_request(method="POST", path="/api/maintenance/cleanup",
 
 
 @pytest.mark.parametrize("admin", ["false", "", "1"])
-@pytest.mark.parametrize("path", ["/api/maintenance/cleanup", "/api/maintenance/music-users"])
+@pytest.mark.parametrize("path", [
+    "/api/maintenance/cleanup", "/api/maintenance/music-users",
+    "/api/maintenance/playback-cache/clear",
+])
 def test_maintenance_requires_admin(tmp_path, admin, path):
     sock = _start_gateway(tmp_path, 1)
     data = _request(sock, _maintenance_request(admin=admin, path=path))
@@ -522,6 +525,16 @@ def test_maintenance_requires_admin(tmp_path, admin, path):
 def test_maintenance_requires_only_explicit_confirmation(tmp_path, body):
     sock = _start_gateway(tmp_path, 1)
     assert _request(sock, _maintenance_request(body=body)).startswith(b"HTTP/1.1 400")
+
+
+@pytest.mark.parametrize("body", [
+    b'{}', b'{"confirm":false}', b'{"confirm":1}', b'{"confirm":true,"path":"/tmp"}',
+    b'[]', b'null',
+])
+def test_playback_cache_clear_requires_only_explicit_confirmation(tmp_path, body):
+    sock = _start_gateway(tmp_path, 1)
+    assert _request(sock, _maintenance_request(
+        path="/api/maintenance/playback-cache/clear", body=body)).startswith(b"HTTP/1.1 400")
 
 
 @pytest.mark.parametrize("layout", [[], {}, None, 1, "../escape"])
@@ -592,6 +605,15 @@ def test_maintenance_real_unix_delegation(tmp_path, monkeypatch, prefix):
             assert json.loads(data.split(b"\r\n\r\n")[1]) == {"job_id": job, "state": "done", "deleted": 7}
             assert calls == [("POST", "/api/maintenance/cleanup", {"confirm_beta": True}),
                              ("GET", "/api/maintenance/cleanup/" + job, {})]
+            data = await asyncio.to_thread(_request, gateway_path, _maintenance_request(
+                path=prefix + "/api/maintenance/playback-cache/clear",
+                body=b'{"confirm":true}'))
+            assert data.startswith(b"HTTP/1.1 202")
+            assert calls[-1] == ("POST", "/api/maintenance/playback-cache/clear", {"confirm": True})
+            data = await asyncio.to_thread(_request, gateway_path, _maintenance_request(
+                "GET", prefix + "/api/maintenance/playback-cache/clear/" + job, b""))
+            assert data.startswith(b"HTTP/1.1 200")
+            assert calls[-1] == ("GET", "/api/maintenance/playback-cache/clear/" + job, {})
             organize_body = json.dumps({
                 "confirm_beta": True, "root": "/vol1/music", "layout": "artist"
             }).encode("utf-8")

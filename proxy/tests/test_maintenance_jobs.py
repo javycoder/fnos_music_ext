@@ -129,6 +129,55 @@ def test_failed_cover_write_cleans_actual_temp(tmp_path, monkeypatch, kind):
 
 
 @pytest.mark.anyio
+async def test_playback_cache_clear_confirmation_dedup_status(monkeypatch):
+    monkeypatch.setattr(runtime, "_playback_cache_jobs", {})
+    monkeypatch.setattr(runtime, "_playback_cache_manual_task", None)
+    monkeypatch.setattr(runtime, "_maintenance_task", None)
+    monkeypatch.setattr(runtime, "_organize_task", None)
+    assert (await runtime._maintenance_request(
+        "POST", "/api/maintenance/playback-cache/clear", {}))[0] == 400
+    assert (await runtime._maintenance_request(
+        "POST", "/api/maintenance/playback-cache/clear", {"confirm": 1}))[0] == 400
+
+    async def cleanup(*, manual, job=None):
+        assert manual is True and job is not None
+        job.update(removed_entries=2, reclaimed_bytes=1234, status="done")
+
+    monkeypatch.setattr(runtime, "_run_playback_cache_cleanup", cleanup)
+    status, first = await runtime._maintenance_request(
+        "POST", "/api/maintenance/playback-cache/clear", {"confirm": True})
+    assert status == 202 and first["job"]["status"] == "running"
+    _, second = await runtime._maintenance_request(
+        "POST", "/api/maintenance/playback-cache/clear", {"confirm": True})
+    assert second["job"]["id"] == first["job"]["id"]
+    await runtime._playback_cache_manual_task
+    _, result = await runtime._maintenance_request(
+        "GET", "/api/maintenance/playback-cache/clear/" + first["job"]["id"], {})
+    assert result["job"]["status"] == "done"
+    assert result["job"]["removed_entries"] == 2
+    assert result["job"]["reclaimed_bytes"] == 1234
+    assert (await runtime._maintenance_request(
+        "GET", "/api/maintenance/playback-cache/clear/" + "0" * 32, {}))[0] == 404
+
+
+@pytest.mark.anyio
+async def test_playback_cache_clear_conflicts_with_beta_cleanup(monkeypatch):
+    monkeypatch.setattr(runtime, "_playback_cache_jobs", {})
+    monkeypatch.setattr(runtime, "_playback_cache_manual_task", None)
+    monkeypatch.setattr(runtime, "_maintenance_task", None)
+    monkeypatch.setattr(runtime, "_organize_task", None)
+
+    class Running:
+        def done(self):
+            return False
+
+    monkeypatch.setattr(runtime, "_maintenance_task", Running())
+    status, payload = await runtime._maintenance_request(
+        "POST", "/api/maintenance/playback-cache/clear", {"confirm": True})
+    assert status == 409 and "垃圾清理" in payload["error"]
+
+
+@pytest.mark.anyio
 async def test_organize_confirmation_conflict_dedup_and_status(tmp_path, monkeypatch):
     gate = asyncio.Event()
 

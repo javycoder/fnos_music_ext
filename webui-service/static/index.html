@@ -456,9 +456,7 @@
           <details class="adv-fold">
             <summary>高级：缓存参数</summary>
             <div class="adv-body">
-              <label class="field"><span>关闭边听边存时的临时缓存曲数 <b id="tee-count-label"></b></span>
-                <input class="input" id="tee-max" type="number" min="1" max="100">
-              </label>
+              <p class="hint">试听与转码缓存的容量上限和保留时间已在「储存」页统一设置。</p>
             </div>
           </details>
         </div>
@@ -601,6 +599,23 @@
             <button class="btn" id="dir-cache-pick" hidden>从 NAS 选择</button>
             <span id="dir-cache-check" class="dir-check" hidden></span>
           </div>
+        </div>
+        <div class="card" id="playback-cache-card">
+          <div class="card-title"><span>缓存清理</span><button class="help-btn" type="button" data-help="cache-cleanup" aria-label="缓存清理帮助">?</button></div>
+          <label class="switch-row"><span>按容量上限清理<span class="sub">试听与 HLS 转码缓存合计超过上限时，优先删除最久未播放的缓存</span></span><input type="checkbox" id="pb-cache-size-enabled"></label>
+          <label class="field"><span>容量上限（MB）</span>
+            <input class="input" id="pb-cache-max-mb" type="number" min="1" max="102400" step="1">
+          </label>
+          <label class="switch-row"><span>按存活时间清理<span class="sub">缓存完整生成超过设定天数后自动删除；重播不会延长保留时间</span></span><input type="checkbox" id="pb-cache-age-enabled"></label>
+          <label class="field"><span>保留天数</span>
+            <input class="input" id="pb-cache-age-days" type="number" min="1" max="3650" step="1">
+          </label>
+          <p class="hint">两项至少开启一项。修改后点击页面底部「保存并生效」，清理规则会立即应用。</p>
+          <div class="btn-row">
+            <button class="btn" id="pb-cache-clear" type="button">清除试听与转码缓存</button>
+          </div>
+          <p class="hint" id="pb-cache-status" role="status" aria-live="polite"></p>
+          <pre id="pb-cache-details" class="log-view" hidden></pre>
         </div>
       </section>
 
@@ -896,6 +911,11 @@
   <template data-help-id="cache-dir">
     <p>存放试听滚动缓存、转码过渡文件与去重标记。<b>一般留空即可</b>，默认使用安装目录下的 <code>cache</code>。</p>
     <p>注意：缓存目录不能与下载目录相同，也不能互为父子目录；更换目录后旧缓存不会自动迁移。</p>
+  </template>
+  <template data-help-id="cache-cleanup">
+    <p><b>容量上限：</b>纯试听音频与完整 HLS 转码缓存共用一个额度。超过上限时优先删除最久未实际播放的缓存；正在播放或正在使用的缓存会跳过，因此可能暂时超过上限。</p>
+    <p><b>存活时间：</b>从缓存完整生成开始计算，重播只刷新最近使用顺序，不延长保留时间。两项至少开启一项。</p>
+    <p><b>手动清理：</b>会删除当前可安全回收的试听与 HLS 缓存，不触碰曲库、入库暂存、下载转码、歌词、封面和去重标记。结果中的释放量是实际删除的文件大小。</p>
   </template>
   <template data-help-id="download-dir">
     <p><b>下载保存目录：</b>边听边存、收藏或歌单自动下载的歌曲都存到这里。建议留空由系统自动探测飞牛官方共享曲库，便于音乐自动扫描入库。</p>

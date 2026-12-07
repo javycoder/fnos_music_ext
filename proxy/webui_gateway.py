@@ -71,6 +71,7 @@ LOG_EXPORT_VOLUME = re.compile(r"/vol[1-9][0-9]*(?:/.+)?\Z")
 LOG_EXPORT_FILENAME = re.compile(r"fnmusic-logs-[0-9]{14}-[0-9a-f]{8}\.zip\Z")
 MAINTENANCE_SOCKET = "/run/fnmusic-ext/maintenance.sock"
 MAINTENANCE_ROOT = "/api/maintenance"
+PLAYBACK_CLEAR_PATH = MAINTENANCE_ROOT + "/playback-cache/clear"
 MAINTENANCE_MAX_HEADER = 16 * 1024
 MAINTENANCE_MAX_BODY = 4096
 MAINTENANCE_TIMEOUT = 35
@@ -555,6 +556,9 @@ def handle_maintenance(client: socket.socket, head_raw: bytes, method: str, targ
         cleanup = MAINTENANCE_ROOT + "/cleanup"
         cleanup_route = ((method == "POST" and target == cleanup) or
                          (method == "GET" and re.fullmatch(cleanup + r"/[0-9a-fA-F]{32}", target)))
+        playback_clear_route = ((method == "POST" and target == PLAYBACK_CLEAR_PATH) or
+                                 (method == "GET" and re.fullmatch(
+                                     PLAYBACK_CLEAR_PATH + r"/[0-9a-fA-F]{32}", target)))
         organize_route = ((method == "POST" and target == ORGANIZE_PATH) or
                           (method == "GET" and (target == ORGANIZE_PATH or
                            re.fullmatch(ORGANIZE_PATH + r"/[0-9a-fA-F]{32}", target) is not None)))
@@ -564,7 +568,7 @@ def handle_maintenance(client: socket.socket, head_raw: bytes, method: str, targ
         scan_admin_test_route = method == "POST" and target == SCAN_ADMIN_TEST_PATH
         scan_user_route = method == "POST" and target == SCAN_USER_PATH
         llm_test_route = method == "POST" and target == LLM_TEST_PATH
-        if not (cleanup_route or organize_route or users_route or user_storage_route
+        if not (cleanup_route or playback_clear_route or organize_route or users_route or user_storage_route
                 or scan_admin_test_route or scan_user_route or llm_test_route):
             client.sendall(_json_response(404, {"ok": False, "error": "未知维护接口"}))
             return
@@ -590,6 +594,10 @@ def handle_maintenance(client: socket.socket, head_raw: bytes, method: str, targ
                 if req != {"confirm_beta": True} or type(req.get("confirm_beta")) is not bool:
                     raise ValueError("仅允许 confirm_beta: true 确认字段")
                 body = b'{"confirm_beta":true}'
+            elif target == PLAYBACK_CLEAR_PATH:
+                if req != {"confirm": True} or type(req.get("confirm")) is not bool:
+                    raise ValueError("仅允许 confirm: true 确认字段")
+                body = b'{"confirm":true}'
             elif target == SCAN_ADMIN_TEST_PATH:
                 if req != {} or not isinstance(req, dict):
                     raise ValueError("管理员扫描测试不允许请求参数")

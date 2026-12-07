@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""在线试听滚动缓存清理，运行时淘汰与 restore 还原共用；孤儿歌词清扫。
+"""在线试听滚动缓存的离线清理（restore 还原）与孤儿歌词清扫。
 
 滚动缓存产物 = cache 目录下 online_*.<音频扩展名>（cache_safe_guid 命名）及同名 .lrc。
+运行期间的容量与存活时间清理由 playback_cache 统一负责，本模块不再按曲数淘汰。
 .ref 只在目标文件（音频或 .lrc）已不存在时删除：指向飞牛曲库中仍存在文件的 .ref
 必须保留，否则 restore 后重播同曲会重新出网，在曲库里产生重复文件。
 
@@ -60,14 +61,14 @@ def _ref_stem(ref_path: str) -> str:
     return stem
 
 
-def purge_rolling(cache_dir: str, keep: int = 0) -> list[str]:
-    """保留最新 keep 条滚动音频，删除其余音频与同名 .lrc，并清理目标已消失的 .ref。
+def purge_rolling(cache_dir: str) -> list[str]:
+    """删除全部滚动音频与同名 .lrc，并清理目标已消失的 .ref。
 
     返回被删除的文件路径列表（用于日志）。
     """
     removed: list[str] = []
     audio = _rolling_audio_files(cache_dir)
-    for path in audio[max(0, int(keep)):]:
+    for path in audio:
         _safe_remove(path, removed)
         _safe_remove(os.path.splitext(path)[0] + ".lrc", removed)
     _purge_dead_refs(cache_dir, removed)
@@ -165,10 +166,9 @@ def _cache_dir_from_env(base: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="清理在线试听滚动缓存（曲库引用与其余数据不受影响）")
     parser.add_argument("--base", default=os.getcwd(), help="项目根目录（从 .env 读取 FNMUSIC_CACHE_DIR，缺省 <base>/cache）")
-    parser.add_argument("--keep", type=int, default=0, help="保留最新 N 条滚动音频（默认 0 即全清）")
     args = parser.parse_args(argv)
     cache_dir = _cache_dir_from_env(args.base)
-    removed = purge_rolling(cache_dir, keep=args.keep)
+    removed = purge_rolling(cache_dir)
     print(f"rolling-cache purge: dir={cache_dir} removed={len(removed)}")
     for path in removed:
         print(f"  removed: {path}")

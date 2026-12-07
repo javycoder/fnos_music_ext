@@ -18,6 +18,7 @@ CALLBACK_TIMEOUT = 30
 # 大模型测试允许配置最长 60 秒请求，留出热重载与解析余量避免通道先超时
 LLM_TEST_CALLBACK_TIMEOUT = 75
 CLEANUP_PATH = "/api/maintenance/cleanup"
+PLAYBACK_CLEAR_PATH = "/api/maintenance/playback-cache/clear"
 ORGANIZE_PATH = "/api/maintenance/organize"
 USER_STORAGE_PATH = "/api/maintenance/user-storage"
 SCAN_ADMIN_TEST_PATH = "/api/maintenance/scan-admin-test"
@@ -49,6 +50,7 @@ def _parent(path: Path) -> None:
 
 def _route(method: str, path: str) -> bool:
     return ((method == "POST" and path == CLEANUP_PATH)
+            or (method == "POST" and path == PLAYBACK_CLEAR_PATH)
             or (method == "GET" and path == DIAGNOSTICS_PATH)
             or (method == "GET" and path == "/api/maintenance/music-users")
             or (method == "GET" and path == USER_STORAGE_PATH)
@@ -56,6 +58,7 @@ def _route(method: str, path: str) -> bool:
             or (method == "POST" and path == SCAN_USER_PATH)
             or (method == "POST" and path == LLM_TEST_PATH)
             or (method == "GET" and re.fullmatch(CLEANUP_PATH + r"/[0-9a-fA-F]{32}", path) is not None)
+            or (method == "GET" and re.fullmatch(PLAYBACK_CLEAR_PATH + r"/[0-9a-fA-F]{32}", path) is not None)
             or (method == "POST" and path == ORGANIZE_PATH)
             or (method == "GET" and (path == ORGANIZE_PATH or
                 re.fullmatch(ORGANIZE_PATH + r"/[0-9a-fA-F]{32}", path) is not None))
@@ -69,6 +72,10 @@ def _validate_body(method: str, path: str, body):
         if body != {"confirm_beta": True} or type(body.get("confirm_beta")) is not bool:
             raise ValueError("Explicit confirmation required")
         return {"confirm_beta": True}
+    if path == PLAYBACK_CLEAR_PATH:
+        if body != {"confirm": True} or type(body.get("confirm")) is not bool:
+            raise ValueError("Explicit playback cache confirmation required")
+        return {"confirm": True}
     if path == FS_CHECK_PATH:
         if (not isinstance(body, dict) or set(body) != {"path"} or
                 not isinstance(body.get("path"), str)):

@@ -690,14 +690,14 @@ def _mk_done_cache(root: str, guid: str, size: int, age_s: float) -> str:
     return directory
 
 
-def test_enforce_quota_evicts_lru_oldest_first(tmp_path):
+def test_maintain_keeps_complete_cache(tmp_path):
     root = str(tmp_path / "cache")
     old = _mk_done_cache(root, "g-old", 10000, age_s=3600)
     mid = _mk_done_cache(root, "g-mid", 10000, age_s=600)
     new = _mk_done_cache(root, "g-new", 10000, age_s=60)
-    # 总量约 30KB，配额 25KB：只淘汰最旧的一份即回到配额内
-    asyncio.run(tc._enforce_quota(root=root, max_bytes=25000))
-    assert not os.path.exists(old)
+    # 完整缓存只由统一回收器按容量/存活时间处理，转码维护不再独立淘汰。
+    asyncio.run(tc.maintain(root=root, ttl_s=1))
+    assert os.path.exists(old)
     assert os.path.exists(mid) and os.path.exists(new)
 
 

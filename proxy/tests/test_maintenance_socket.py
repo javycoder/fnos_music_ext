@@ -34,6 +34,13 @@ def test_fs_check_body_accepts_absolute_path():
         "path": "/vol1/music"}
 
 
+def test_playback_cache_clear_body_requires_explicit_boolean():
+    assert m._validate_body("POST", m.PLAYBACK_CLEAR_PATH, {"confirm": True}) == {"confirm": True}
+    for body in ({}, {"confirm": 1}, {"confirm": "true"}, {"confirm": True, "path": "/tmp"}):
+        with pytest.raises(ValueError):
+            m._validate_body("POST", m.PLAYBACK_CLEAR_PATH, body)
+
+
 @pytest.mark.parametrize("body", [
     {}, {"path": 1}, {"path": None}, {"path": "/x", "extra": 1},
     {"path": "relative"}, {"path": "/a/../b"}, {"path": "/a\n"}, {"path": "/a\x00"},
@@ -84,6 +91,14 @@ def test_private_permissions_delegation_and_stop(tmp_path):
             status, _ = await exchange(path, request("GET", m.CLEANUP_PATH + "/" + "a" * 32, b""))
             assert status == 202
             assert calls[-1][2] == {}
+            status, _ = await exchange(path, request(
+                "POST", m.PLAYBACK_CLEAR_PATH, b'{"confirm":true}'))
+            assert status == 202
+            assert calls[-1] == ("POST", m.PLAYBACK_CLEAR_PATH, {"confirm": True})
+            status, _ = await exchange(path, request(
+                "GET", m.PLAYBACK_CLEAR_PATH + "/" + "a" * 32, b""))
+            assert status == 202
+            assert calls[-1] == ("GET", m.PLAYBACK_CLEAR_PATH + "/" + "a" * 32, {})
             with pytest.raises(FileExistsError):
                 await m.start(loop, callback, path)
             assert (await exchange(path, request()))[0] == 202
