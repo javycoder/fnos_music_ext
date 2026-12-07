@@ -652,6 +652,7 @@ def wait_official_target(state, budget):
 def supervise(state, base):
     env = environment(base)
     env['FNMUSIC_UPSTREAM_SOCK'] = str(state.upstream)
+    env['FNMUSIC_TAKEOVER_MANAGED'] = '1'
     preflight(base, env)
     child = None
     log_thread = None

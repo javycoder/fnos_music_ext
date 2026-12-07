@@ -6206,6 +6206,18 @@ def _is_user_migrating(user_guid: str) -> bool:
         return user_guid in _MIGRATING_USER_EVENTS
 
 
+@contextmanager
+def _library_write_for_user(user_guid: str):
+    while True:
+        _wait_migrating_user(user_guid)
+        with _LIBRARY_FILE_LOCK:
+            # 等待文件锁期间可能刚开始迁移；不能持着文件锁等待确认或回退。
+            if _is_user_migrating(user_guid):
+                continue
+            yield
+            return
+
+
 def _user_dir_migration_log_path() -> str:
     """迁移记录文件：与歌单、收藏同在扩展主目录，不随缓存目录被清理。"""
     return os.path.join(_HOME, "user_dir_migration.json")
@@ -6982,6 +6994,12 @@ async def lifespan(fastapi_app: FastAPI):
     liked_task = None
     migration_task = None
     migration_stop = threading.Event()
+    startup_stopping = asyncio.Event()
+    listener_ready = asyncio.Event()
+    takeover_managed = os.environ.get("FNMUSIC_TAKEOVER_MANAGED") == "1"
+    fastapi_app.state.takeover_listener_ready = listener_ready
+    if not takeover_managed:
+        listener_ready.set()
     playback_cache_task = None
     created_upstream = False
     created_musicdl = False
@@ -7032,6 +7050,33 @@ async def lifespan(fastapi_app: FastAPI):
         created_llm = True
 
     maintenance_server = None
+
+    async def after_listen(action, *args):
+        # 读官方库会临时改变进程有效身份，不能与 Uvicorn 创建和设置监听套接字并发。
+        await listener_ready.wait()
+        if not startup_stopping.is_set():
+            await action(*args)
+
+    async def migrate_after_takeover(users):
+        if takeover_managed and users:
+            # 首次探活时官方套接字可能还未移动到上游位置，等待接管发布后再判断曲库能否跟随。
+            deadline = time.monotonic() + 45
+            while not migration_stop.is_set() and time.monotonic() < deadline:
+                if await asyncio.to_thread(_official_music_reachable):
+                    break
+                try:
+                    await asyncio.wait_for(startup_stopping.wait(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    pass
+        if not migration_stop.is_set():
+            await _migrate_user_dirs_on_startup(users, stop_event=migration_stop)
+
+    async def maintenance_after_listen(method, path, body):
+        await listener_ready.wait()
+        if startup_stopping.is_set():
+            return 503, {"ok": False, "error": "服务正在停止"}
+        return await _maintenance_request(method, path, body)
+
     if _background_jobs_enabled():
         try:
             from . import maintenance_socket
@@ -7039,7 +7084,7 @@ async def lifespan(fastapi_app: FastAPI):
             import maintenance_socket
         try:
             maintenance_server = await maintenance_socket.start(
-                asyncio.get_running_loop(), _maintenance_request)
+                asyncio.get_running_loop(), maintenance_after_listen)
         except OSError as exc:
             logger.warning("Maintenance socket unavailable: %s", exc)
 
@@ -7060,15 +7105,13 @@ async def lifespan(fastapi_app: FastAPI):
                 "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [],
                 "rewritten_refs": 0, "scan_requested": False,
             }
-        migration_task = asyncio.create_task(
-            _migrate_user_dirs_on_startup(users, stop_event=migration_stop)
-        )
-        sweeper_task = asyncio.create_task(_lyric_orphan_sweeper())
-        log_task = asyncio.create_task(_log_retention_loop())
+        migration_task = asyncio.create_task(after_listen(migrate_after_takeover, users))
+        sweeper_task = asyncio.create_task(after_listen(_lyric_orphan_sweeper))
+        log_task = asyncio.create_task(after_listen(_log_retention_loop))
         if CONF.get("env_watch", True):
-            env_task = asyncio.create_task(_env_watch_loop())
-        liked_task = asyncio.create_task(_liked_scheduler_loop(fastapi_app))
-        playback_cache_task = asyncio.create_task(_playback_cache_auto_loop())
+            env_task = asyncio.create_task(after_listen(_env_watch_loop))
+        liked_task = asyncio.create_task(after_listen(_liked_scheduler_loop, fastapi_app))
+        playback_cache_task = asyncio.create_task(after_listen(_playback_cache_auto_loop))
 
     # 预热 平台→激活脚本名 映射：首次搜索的标记渲染是同步读缓存，映射刷新又是
     # 搜索触发的后台任务，冷启动时来不及完成，第一屏会全部退回 [lx-平台]。
@@ -7084,6 +7127,8 @@ async def lifespan(fastapi_app: FastAPI):
     finally:
         # 在恢复 root 之前唤醒并等待后台迁移线程优雅结束，保证必要回退在运行身份下完成
         migration_stop.set()
+        startup_stopping.set()
+        listener_ready.set()
         if migration_task is not None and not migration_task.done():
             await asyncio.gather(migration_task, return_exceptions=True)
         if hasattr(os, "seteuid") and os.geteuid() != 0:
@@ -7273,7 +7318,10 @@ async def log_client_requests(request: Request, call_next):
 
 
 @app.get("/_ext/livez")
-async def ext_livez():
+async def ext_livez(request: Request):
+    ready = getattr(request.app.state, "takeover_listener_ready", None)
+    if ready is not None:
+        ready.set()
     return {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}
 
 
@@ -8293,9 +8341,7 @@ def _install_library_audio(part: str, guid: str, ext: str, title: str, artist: s
     """
     if user_guid and not CONF.get("tee_save_by_user"):
         user_guid = ""
-    if user_guid:
-        _wait_migrating_user(user_guid)
-    with _LIBRARY_FILE_LOCK:
+    with _library_write_for_user(user_guid):
         root = tee_save_dir(user_guid=user_guid) if user_guid else tee_save_dir()
         dest = library_media_path(guid, title, ext, artist=artist, album=album,
                                   directory=root, user_guid=user_guid)
@@ -9921,6 +9967,9 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
         if not decision.ok:
             fn_diag(logger, "direct_rejected", guid=guid, reason=decision.reason, host=decision.host)
             return _direct_error(502, decision.reason)
+        if (generation != _DIRECT_PLAY_GENERATIONS[provider] or config != _direct_source_config()
+                or not CONF.get(_DIRECT_PLAY_CONF_KEYS[provider]) or not _source_enabled(guid)):
+            return _direct_error(409, "generation_changed")
         if _direct_http_blocked(target.url):
             # 按策略跳过直连，不属于直连失败：地址已通过公网校验，只是协议不符合
             # 当前设置。不建立绑定并返回 None，由调用方沿用 NAS 中转链路。
@@ -9928,9 +9977,6 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
                     reason="http_disabled", host=hostname_for_log(target.url))
             _remember_direct_policy_relay(scope, guid)
             return None
-        if (generation != _DIRECT_PLAY_GENERATIONS[provider] or config != _direct_source_config()
-                or not CONF.get(_DIRECT_PLAY_CONF_KEYS[provider]) or not _source_enabled(guid)):
-            return _direct_error(409, "generation_changed")
         binding = _DIRECT_TARGET_BINDINGS.put(
             scope, guid, target, generation,
             min(300.0, target.reuse_deadline - time.monotonic()),

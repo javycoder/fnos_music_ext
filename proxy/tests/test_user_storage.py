@@ -988,6 +988,52 @@ def test_migration_wait_releases_library_lock_and_isolates_inflight_user(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_library_write_rechecks_migration_after_acquiring_file_lock(monkeypatch):
+    import threading
+
+    writer_queued = threading.Event()
+    pending_write = threading.Event()
+    directory_checked = threading.Event()
+    real_lock = threading.RLock()
+
+    class ObservedLock:
+        def __enter__(self):
+            writer_queued.set()
+            real_lock.acquire()
+
+        def __exit__(self, *_):
+            real_lock.release()
+
+    class StopBeforeWrite(Exception):
+        pass
+
+    def resolve_directory(*, user_guid):
+        if not pending_write.is_set():
+            directory_checked.set()
+        raise StopBeforeWrite
+
+    monkeypatch.setattr(runtime, "_LIBRARY_FILE_LOCK", ObservedLock())
+    monkeypatch.setitem(runtime.CONF, "tee_save_by_user", True)
+    monkeypatch.setattr(runtime, "tee_save_dir", resolve_directory)
+
+    def write():
+        with pytest.raises(StopBeforeWrite):
+            runtime._install_library_audio("part", "guid", "flac", "", "", "", {}, user_guid="u")
+
+    with real_lock:
+        writer = asyncio.create_task(asyncio.to_thread(write))
+        assert await asyncio.to_thread(writer_queued.wait, 2)
+        with runtime._hold_migrating_user("u"):
+            real_lock.release()
+            try:
+                assert not await asyncio.to_thread(directory_checked.wait, 0.15)
+                pending_write.set()
+            finally:
+                real_lock.acquire()
+    await asyncio.wait_for(writer, 2)
+
+
+@pytest.mark.asyncio
 async def test_lifespan_starts_without_blocking_on_slow_migration_and_cancels_on_shutdown(tmp_path, monkeypatch):
     """启动时不等待迁移完成即可就绪，关闭时立刻中断等待并干净回退。"""
     import threading
@@ -1024,13 +1070,15 @@ async def test_lifespan_starts_without_blocking_on_slow_migration_and_cancels_on
     }.items():
         monkeypatch.setitem(runtime.CONF, key, value)
     monkeypatch.setenv("FNMUSIC_BACKGROUND_JOBS", "1")
+    monkeypatch.setenv("FNMUSIC_TAKEOVER_MANAGED", "1")
     monkeypatch.setattr(runtime, "_HOME", str(home))
     monkeypatch.setattr(runtime, "detect_library_dir", lambda: str(library))
     monkeypatch.setattr(runtime, "_drop_privileges", lambda: None)
     monkeypatch.setattr(runtime, "initialize_netease_playlist_users", lambda: None)
     monkeypatch.setattr(runtime, "migrate_public_playlist_users", lambda *a, **k: None)
     monkeypatch.setattr(runtime, "apply_env_hot_reload", lambda *a, **k: [])
-    monkeypatch.setattr(runtime, "_official_music_reachable", lambda: True)
+    official_reachable = threading.Event()
+    monkeypatch.setattr(runtime, "_official_music_reachable", official_reachable.is_set)
     monkeypatch.setattr(runtime, "_USER_DIR_MIGRATION", {})
 
     # 防止本地 sqlite 没更新导致 followed() 真等 20 秒
@@ -1052,6 +1100,15 @@ async def test_lifespan_starts_without_blocking_on_slow_migration_and_cancels_on
         startup_elapsed = _time.monotonic() - t0
         assert startup_elapsed < 1.5, f"服务启动被目录迁移阻塞了 {startup_elapsed:.2f}s"
         assert runtime._user_storage_status([])["dir_migration"].get("running") is True
+        await asyncio.sleep(0.05)
+        assert legacy.is_dir() and not entered_wait.is_set()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runtime.app), base_url="http://local.test",
+        ) as client:
+            assert (await client.get("/_ext/livez")).status_code == 200
+        await asyncio.sleep(0.05)
+        assert legacy.is_dir() and not entered_wait.is_set()
+        official_reachable.set()
         # 等到后台迁移确实进入了 followed 等待，再退出 lifespan 测试快速取消
         for _ in range(50):
             if entered_wait.is_set():

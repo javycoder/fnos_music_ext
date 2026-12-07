@@ -215,6 +215,20 @@ async def test_unsafe_http_target_is_rejected_before_allow_http_policy(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_stale_http_target_does_not_register_relay(monkeypatch):
+    configure_http_target(monkeypatch)
+
+    async def validate_during_reload(*args, **kwargs):
+        proxy_app._DIRECT_PLAY_GENERATIONS["lx"] += 1
+        return MediaURLDecision(True, host="cdn.example")
+
+    monkeypatch.setattr(proxy_app.asyncio, "to_thread", validate_during_reload)
+    response = await proxy_app._direct_redirect_response(make_request(), "online:lx:kg:1")
+    assert response.status_code == 409
+    assert not proxy_app._DIRECT_POLICY_RELAY
+
+
+@pytest.mark.asyncio
 async def test_https_target_still_redirects_when_allow_http_disabled(monkeypatch):
     """「允许 HTTP」只拦 http：https 直链照常下发，续传照常复用。"""
     configure_direct(monkeypatch)
