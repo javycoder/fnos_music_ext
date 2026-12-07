@@ -29,7 +29,7 @@ import time
 import contextlib
 import threading
 from collections import OrderedDict
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any, AsyncGenerator, Callable, Coroutine, NamedTuple
@@ -50,10 +50,10 @@ except Exception:  # noqa: BLE001
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-try:  # 飞牛卷本地/远程判定：staged 落盘的开关依据
-    from .tee_save_mode import should_stage as _should_stage
+try:  # 飞牛卷本地/远程判定：staged 落盘与远程目录迁移跳过的开关依据
+    from .tee_save_mode import is_remote_mount as _is_remote_mount, should_stage as _should_stage
 except ImportError:  # 兼容脚本式启动（无包上下文）
-    from tee_save_mode import should_stage as _should_stage
+    from tee_save_mode import is_remote_mount as _is_remote_mount, should_stage as _should_stage
 
 try:
     from . import recommend as dailyrec
@@ -6002,6 +6002,44 @@ def migrate_public_playlist_users(users: list[dict] | None = None) -> None:
 
 # 最近一次启动时的用户目录改名结果，供管理页展示；每次启动覆盖。
 _USER_DIR_MIGRATION: dict = {}
+_USER_DIR_MIGRATION_LOCK = threading.Lock()
+# 仅保护正在等待官方曲库确认改名的单个用户目录，不阻塞主事件循环与其它用户
+_MIGRATING_USER_EVENTS: dict[str, threading.Event] = {}
+
+
+@contextmanager
+def _hold_migrating_user(user_guid: str):
+    """在单用户改名与等待官方曲库跟随期间占位，防止同一用户并发落盘写入冲突。"""
+    event = threading.Event()
+    with _USER_DIR_MIGRATION_LOCK:
+        _MIGRATING_USER_EVENTS[user_guid] = event
+    try:
+        yield
+    finally:
+        with _USER_DIR_MIGRATION_LOCK:
+            if _MIGRATING_USER_EVENTS.get(user_guid) is event:
+                _MIGRATING_USER_EVENTS.pop(user_guid, None)
+        event.set()
+
+
+def _wait_migrating_user(user_guid: str) -> None:
+    """供工作线程等待正在改名确认中的目标用户完成（绝不在异步事件循环直接调用）。"""
+    if not user_guid or user_guid == "shared":
+        return
+    while True:
+        with _USER_DIR_MIGRATION_LOCK:
+            event = _MIGRATING_USER_EVENTS.get(user_guid)
+        if event is None:
+            return
+        event.wait()
+
+
+def _is_user_migrating(user_guid: str) -> bool:
+    """非阻塞检查该用户是否正处于目录改名与官方曲库确认窗口。"""
+    if not user_guid or user_guid == "shared":
+        return False
+    with _USER_DIR_MIGRATION_LOCK:
+        return user_guid in _MIGRATING_USER_EVENTS
 
 
 def _user_dir_migration_log_path() -> str:
@@ -6030,6 +6068,7 @@ def _save_user_dir_migration(result: dict) -> None:
         "records": records,
         "conflicts": [{"at": now, "path": item} for item in result.get("conflicts") or []],
         "deferred": [{"at": now, "path": item} for item in result.get("deferred") or []],
+        "skipped_remote": [{"at": now, "path": item} for item in result.get("skipped_remote") or []],
         "rewritten_refs": int(result.get("rewritten_refs") or 0),
         "updated_at": now,
     }
@@ -6101,14 +6140,17 @@ class _OfficialLibraryBindings:
     宁可不改名。
     """
 
-    def __init__(self, *, wait_s: float = 20.0) -> None:
+    def __init__(self, *, wait_s: float = 20.0, stop_event: threading.Event | None = None) -> None:
         self._wait_s = max(float(wait_s), 0.0)
+        self._stop_event = stop_event
         self._following = True  # 本次启动里官方库是否一直跟随改名
         self._snapshot: tuple[str, set[tuple[str, int, int | None]]] | None = None
 
     def can_rename(self, old_path: str) -> bool:
         """官方曲库没有这个目录的登记时随时可改；有登记时要求飞牛音乐正在运行且仍在跟随。"""
         self._snapshot = None
+        if self._stop_event is not None and self._stop_event.is_set():
+            return False
         try:
             old, _ = _official_audio_bindings(os.path.basename(old_path))
         except Exception:
@@ -6119,7 +6161,7 @@ class _OfficialLibraryBindings:
         return True
 
     def followed(self, old_path: str, new_path: str) -> bool:
-        """等待官方库把登记从旧目录换到新目录，返回是否换完。"""
+        """等待官方库把登记从旧目录换到新目录，返回是否换完；支持停服信号立即唤醒。"""
         old_name = os.path.basename(old_path)
         new_name = os.path.basename(new_path)
         snapshot, self._snapshot = self._snapshot, None
@@ -6130,6 +6172,9 @@ class _OfficialLibraryBindings:
             return True
         deadline = time.monotonic() + self._wait_s
         while True:
+            if self._stop_event is not None and self._stop_event.is_set():
+                self._following = False
+                return False
             try:
                 remaining, moved = _official_audio_bindings(old_name, new_name)
             except Exception:
@@ -6141,48 +6186,91 @@ class _OfficialLibraryBindings:
             if time.monotonic() >= deadline:
                 self._following = False
                 return False
-            time.sleep(0.5)
+            if self._stop_event is not None:
+                if self._stop_event.wait(0.5):
+                    self._following = False
+                    return False
+            else:
+                time.sleep(0.5)
 
 
-def _run_user_dir_migration(users: list[dict]) -> dict:
-    """在线程里执行的改名主体：与热重载共用文件锁，避免同时改写引用文件。"""
-    with _LIBRARY_FILE_LOCK:
-        explicit = str(CONF.get("tee_save_dir") or "").strip()
-        global_root = explicit or detect_library_dir()
-        result = migrate_user_dirs(global_root, CONF["cache_dir"], users,
-                                   official=_OfficialLibraryBindings())
+def _run_user_dir_migration(
+    users: list[dict],
+    *,
+    stop_event: threading.Event | None = None,
+    official=None,
+) -> dict:
+    """在后台线程里执行的改名主体：仅在原子改名与引用更新阶段持文件锁，避免长时间阻塞业务。"""
+    explicit = str(CONF.get("tee_save_dir") or "").strip()
+    global_root = explicit or detect_library_dir()
+    try:
+        custom_map = parse_user_map(CONF.get("tee_save_dir_by_user"), kind="下载目录映射")
+    except ValueError:
+        custom_map = {}
+    if official is None:
+        official = _OfficialLibraryBindings(stop_event=stop_event) if stop_event is not None else _OfficialLibraryBindings()
+    result = migrate_user_dirs(
+        global_root,
+        CONF["cache_dir"],
+        users,
+        official=official,
+        custom_user_guids=set(custom_map),
+        is_remote=lambda path: _is_remote_mount(path)[0],
+        file_lock=_LIBRARY_FILE_LOCK,
+        pending_user=_hold_migrating_user,
+    )
     _save_user_dir_migration(result)
     return result
 
 
-async def _migrate_user_dirs_on_startup(users: list[dict]) -> None:
-    """启动时把旧的自动用户目录改名为「用户名.归属码」，并同步歌曲引用。
+async def _migrate_user_dirs_on_startup(
+    users: list[dict],
+    *,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """启动就绪后在后台把旧自动用户目录改名为「用户名.归属码」，并同步歌曲引用。
 
-    只在启动阶段、服务开始处理请求之前执行一次，改名不会与下载写入并发。
-    官方库读不到（users 为空）时无事可做。旧目录的歌在飞牛音乐里有登记时，
-    由 _OfficialLibraryBindings 保证官方库跟着更新路径；没跟上的目录改回原名，
-    留到下次启动再试。
+    不阻塞 uvicorn 绑定套接字与健康检查；跳过网络挂载及已配置自定义目录的用户。
+    本地目录的歌在飞牛音乐里有登记时，由 _OfficialLibraryBindings 在锁外轮询确认
+    官方库已换到新路径；同一时间只通过单用户门控保护当前改名用户，没跟上则改回原名。
     """
     global _USER_DIR_MIGRATION
     if not users:
+        _USER_DIR_MIGRATION = {}
         return
+    _USER_DIR_MIGRATION = {
+        "running": True, "at": time.time(),
+        "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [],
+        "rewritten_refs": 0, "scan_requested": False,
+    }
     try:
-        result = await asyncio.to_thread(_run_user_dir_migration, users)
+        result = await asyncio.to_thread(_run_user_dir_migration, users, stop_event=stop_event)
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:  # 改名是启动的附属步骤，任何失败都不能挡住服务启动
+        _USER_DIR_MIGRATION = {}
         logger.warning("用户目录改名未完成，保留原目录: %s", type(exc).__name__)
         return
     migrated = list(result.get("migrated") or [])
     conflicts = list(result.get("conflicts") or [])
     deferred = list(result.get("deferred") or [])
+    skipped_remote = list(result.get("skipped_remote") or [])
     rewritten = int(result.get("rewritten_refs") or 0)
-    _USER_DIR_MIGRATION = {"at": time.time(), "migrated": migrated, "conflicts": conflicts,
-                           "deferred": deferred, "rewritten_refs": rewritten, "scan_requested": False}
+    _USER_DIR_MIGRATION = {
+        "running": False, "at": time.time(),
+        "migrated": migrated, "conflicts": conflicts, "deferred": deferred,
+        "skipped_remote": skipped_remote, "rewritten_refs": rewritten, "scan_requested": False,
+    }
     if migrated:
         logger.info("用户目录已改为「用户名.标识」命名: %d 个，更新歌曲引用 %d 条", len(migrated), rewritten)
+    if skipped_remote:
+        logger.info("下载目录位于网络挂载，已跳过 %d 个用户目录自动改名（原有目录可照常使用）", len(skipped_remote))
     if deferred:
         logger.info("有 %d 个用户目录本次未改名（飞牛音乐未运行或曲库未能确认），下次启动再试", len(deferred))
     if conflicts:
         logger.warning("有 %d 个用户目录未能自动改名，文件原样保留，请在管理页查看", len(conflicts))
+    if stop_event is not None and stop_event.is_set():
+        return
     try:
         _request_scan_for_migrated_users(migrated)
     except Exception as exc:  # 扫描只是通知官方，失败不影响已完成的改名
@@ -6500,8 +6588,11 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
             or len(user_guid.strip()) > 256
             or any(ord(char) < 32 or ord(char) == 127 for char in user_guid)):
         return 400, {"ok": False, "error": "整理用户无效"}
+    normalized_user = user_guid.strip() if isinstance(user_guid, str) else ""
+    if CONF.get("tee_save_by_user") and _is_user_migrating(normalized_user):
+        return 409, {"ok": False, "error": "该用户目录正在迁移确认中，请稍后再整理"}
     try:
-        root, layout = _organize_target(user_guid.strip() if isinstance(user_guid, str) else "")
+        root, layout = _organize_target(normalized_user)
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)}
     if body["root"] != root or body["layout"] != layout:
@@ -6546,7 +6637,7 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
 
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
-    global _LX_SCRIPT_MAP_TASK, _LIKED_EPOCH, _LIKED_BUILD_LOCK
+    global _LX_SCRIPT_MAP_TASK, _LIKED_EPOCH, _LIKED_BUILD_LOCK, _USER_DIR_MIGRATION
     # 安装/升级期间 venv 里包目录可能被原子替换；Python 3.11 的 FileFinder 仅按秒级
     # mtime 判断目录缓存是否过期，替换发生在同一秒内会保留缺子包的旧清单（症状：
     # 首个请求期 "No module named anyio._backends"，重试进程则正常）。服务开始对外
@@ -6580,6 +6671,8 @@ async def lifespan(fastapi_app: FastAPI):
     log_task = None
     env_task = None
     liked_task = None
+    migration_task = None
+    migration_stop = threading.Event()
     created_upstream = False
     created_musicdl = False
     created_musicbox = False
@@ -6648,10 +6741,18 @@ async def lifespan(fastapi_app: FastAPI):
 
     # 后台任务在降权之后创建，避免首个 await 期间以 root 写用户目录。
     if _background_jobs_enabled():
-        # 目录名表在降权后读取：读库会临时提权，写下载目录仍用运行身份；此时尚无请求
+        # 目录名表在降权后同步读取（毫秒级只读库），确保首笔保存即掌握期望目录名
         users = await _load_user_dir_names_on_startup()
-        # 旧目录改名同样放在服务开始处理请求之前，不会与下载写入并发
-        await _migrate_user_dirs_on_startup(users)
+        # 目录迁移移到后台任务，避免网络挂载改名或官方库等待阻塞 uvicorn 就绪检查
+        if users:
+            _USER_DIR_MIGRATION = {
+                "running": True, "at": time.time(),
+                "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [],
+                "rewritten_refs": 0, "scan_requested": False,
+            }
+        migration_task = asyncio.create_task(
+            _migrate_user_dirs_on_startup(users, stop_event=migration_stop)
+        )
         sweeper_task = asyncio.create_task(_lyric_orphan_sweeper())
         log_task = asyncio.create_task(_log_retention_loop())
         if CONF.get("env_watch", True):
@@ -6670,6 +6771,10 @@ async def lifespan(fastapi_app: FastAPI):
     try:
         yield
     finally:
+        # 在恢复 root 之前唤醒并等待后台迁移线程优雅结束，保证必要回退在运行身份下完成
+        migration_stop.set()
+        if migration_task is not None and not migration_task.done():
+            await asyncio.gather(migration_task, return_exceptions=True)
         if hasattr(os, "seteuid") and os.geteuid() != 0:
             try:
                 os.setegid(0)
@@ -7871,6 +7976,8 @@ def _install_library_audio(part: str, guid: str, ext: str, title: str, artist: s
     """
     if user_guid and not CONF.get("tee_save_by_user"):
         user_guid = ""
+    if user_guid:
+        _wait_migrating_user(user_guid)
     with _LIBRARY_FILE_LOCK:
         root = tee_save_dir(user_guid=user_guid) if user_guid else tee_save_dir()
         dest = library_media_path(guid, title, ext, artist=artist, album=album,
@@ -8002,6 +8109,7 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
             logger.warning("Rolling cache purge failed: %s", e)
     result = {"dest": dest, "title": title, "artist": artist, "album": album}
     if save_user:
+        _wait_migrating_user(save_user)
         result.update(user_guid=save_user, root=tee_save_dir(user_guid=save_user))
     return result
 

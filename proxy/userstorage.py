@@ -1,6 +1,7 @@
 """Validation and naming helpers for per-user download directories."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -245,6 +246,8 @@ def repair_user_refs(cache_dir: str, global_root: str, users: list[dict]) -> int
     except (OSError, ValueError):
         return 0
     rewritten = 0
+    # 同一旧目录名可能被大量 .ref 指向，缓存存在性探测以减少对网络挂载的重复 stat
+    owner_exists: dict[str, bool] = {}
     for name in names:
         if not name.endswith(".ref"):
             continue
@@ -255,8 +258,12 @@ def repair_user_refs(cache_dir: str, global_root: str, users: list[dict]) -> int
         except (OSError, ValueError):
             continue
         owner = _ref_owner(stem, users_dir)
+        if not owner:
+            continue
+        if owner not in owner_exists:
+            owner_exists[owner] = os.path.lexists(os.path.join(users_dir, owner))
         # 旧目录还在，说明改名没有发生或已回退；同名目标可能包含别的歌曲。
-        if not owner or os.path.lexists(os.path.join(users_dir, owner)):
+        if owner_exists[owner]:
             continue
         current = _current_dir_name(owner, users, users_dir)
         if not current:
@@ -285,10 +292,23 @@ def _confirmed(check) -> bool:
         return False
 
 
-def migrate_user_dirs(global_root: str, cache_dir: str, users: list[dict], official=None) -> dict:
+def migrate_user_dirs(
+    global_root: str,
+    cache_dir: str,
+    users: list[dict],
+    official=None,
+    *,
+    custom_user_guids=None,
+    is_remote=None,
+    file_lock=None,
+    pending_user=None,
+) -> dict:
     """把用户的旧目录改名为当前期望名，再修复歌曲引用。幂等，可重复执行。
 
     只改能确认归属的目录：目录名等于该用户的完整摘要，或以该用户的归属码结尾。
+    已配置自定义目录的用户不需要使用公共自动目录，跳过改名；位于网络挂载上的
+    users 容器或用户目录不支持低延迟原子改名，同样跳过并记入 skipped_remote，
+    仅保留本地歌曲引用修复。
     目标名已被占用、同一用户有多个归属目录、改名失败时一律不动文件，记入 conflicts
     交管理员处理。已删除用户的目录找不到对应用户，保持原样。目录内的文件只随目录
     整体改名，内容不变。
@@ -299,17 +319,25 @@ def migrate_user_dirs(global_root: str, cache_dir: str, users: list[dict], offic
     飞牛音乐按文件路径登记歌曲，收藏和歌单再按曲目关联。旧目录的歌有登记时，
     改名必须让官方库跟着更新路径，否则收藏和歌单会对不上。
     """
-    result: dict = {"migrated": [], "conflicts": [], "deferred": [], "rewritten_refs": 0}
+    result: dict = {
+        "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [], "rewritten_refs": 0,
+    }
+    lock_ctx = file_lock if file_lock is not None else nullcontext()
+    user_guard = pending_user if pending_user is not None else (lambda _guid: nullcontext())
+    custom_guids = {str(item).strip() for item in (custom_user_guids or ()) if str(item).strip()}
     try:
         users_dir = os.path.join(_absolute_path(global_root, "下载目录"), "users")
     except ValueError:
         return result
     if os.path.islink(users_dir) or not os.path.isdir(users_dir):
         return result
+    root_is_remote = bool(is_remote(users_dir)) if is_remote is not None else False
     for user in users or []:
         try:
             guid = _guid(str((user or {}).get("guid") or ""))
         except ValueError:
+            continue
+        if guid in custom_guids:
             continue
         target_name = _USER_DIR_NAMES.get(guid)
         if not target_name:
@@ -322,6 +350,9 @@ def migrate_user_dirs(global_root: str, cache_dir: str, users: list[dict], offic
             continue
         if not owned:
             continue
+        if root_is_remote or (is_remote is not None and any(is_remote(path) for path in owned)):
+            result["skipped_remote"].extend(owned)
+            continue
         target = os.path.join(users_dir, target_name)
         if len(owned) > 1 or os.path.lexists(target):
             result["conflicts"].extend(owned)
@@ -329,24 +360,36 @@ def migrate_user_dirs(global_root: str, cache_dir: str, users: list[dict], offic
         if official is not None and not _confirmed(lambda: official.can_rename(owned[0])):
             result["deferred"].append(owned[0])
             continue
-        try:
-            os.rename(owned[0], target)
-        except OSError:
-            result["conflicts"].append(owned[0])
-            continue
-        if official is not None and not _confirmed(lambda: official.followed(owned[0], target)):
-            # 官方库没有跟着更新路径：立刻改回原名，歌曲与收藏保持原状，下次启动再试。
-            # 极少数情况下改不回去，目录留在新名，由后面的引用修复兜底，并记入冲突。
-            old_path = owned[0]
-            try:
-                os.rename(target, old_path)
-            except OSError:
-                pass
-            result["conflicts"].append(old_path)
-            continue
+        # 按单用户加门控并释放全局文件锁后再轮询官方曲库，避免等待期间阻塞其它业务
+        with user_guard(guid):
+            renamed = False
+            with lock_ctx:
+                if not os.path.isdir(owned[0]):
+                    continue
+                if os.path.lexists(target):
+                    result["conflicts"].append(owned[0])
+                    continue
+                try:
+                    os.rename(owned[0], target)
+                    renamed = True
+                except OSError:
+                    result["conflicts"].append(owned[0])
+                    continue
+            if renamed and official is not None and not _confirmed(lambda: official.followed(owned[0], target)):
+                # 官方库没有跟着更新路径：重新持文件锁改回原名，歌曲与收藏保持原状，下次启动再试。
+                # 极少数情况下改不回去，目录留在新名，由后面的引用修复兜底，并记入冲突。
+                old_path = owned[0]
+                with lock_ctx:
+                    try:
+                        os.rename(target, old_path)
+                    except OSError:
+                        pass
+                result["conflicts"].append(old_path)
+                continue
         result["migrated"].append({"guid": guid, "from": owned[0], "to": target})
     # 引用修复独立于改名：上次中途退出时目录已是新名而引用还指旧路径，这里补齐
-    result["rewritten_refs"] = repair_user_refs(cache_dir, global_root, users)
+    with lock_ctx:
+        result["rewritten_refs"] = repair_user_refs(cache_dir, global_root, users)
     return result
 
 

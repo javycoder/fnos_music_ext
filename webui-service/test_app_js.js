@@ -4330,6 +4330,38 @@ test("按用户保存：本次启动没有改名时不显示改名提示", async
   assert.strictEqual(els.get("#user-storage-stale").innerHTML, "");
 });
 
+test("按用户保存：后台检查中与网络挂载跳过时给出对应提示并转义路径", async () => {
+  reset();
+  vm.runInThisContext("configSchema={FNMUSIC_TEE_SAVE_BY_USER:{}};");
+  els.get("#tee-save-by-user").checked = true;
+  enqueue(USER_STORAGE_PATH, {
+    ok: true, enabled: true, global_root: "/vol02/cloud", layout: "flat",
+    users: [{ guid: "u1", name: "张三", root: "/vol02/cloud/users/0f1e2d3c4b5a6978" }],
+    stale_user_guids: [],
+    dir_migration: { running: true, migrated: [], conflicts: [], deferred: [], skipped_remote: [] },
+  });
+  await global.loadUserStorage();
+  assert.ok(els.get("#user-storage-stale").innerHTML.includes("正在后台检查"), "running 状态应提示后台检查中");
+
+  reset();
+  enqueue(USER_STORAGE_PATH, {
+    ok: true, enabled: true, global_root: "/vol02/cloud", layout: "flat",
+    users: [{ guid: "u1", name: "张三", root: "/vol02/cloud/users/0f1e2d3c4b5a6978" }],
+    stale_user_guids: [],
+    dir_migration: {
+      running: false, migrated: [], conflicts: [], deferred: [],
+      skipped_remote: ["/vol02/cloud/users/<script>bad</script>"],
+      rewritten_refs: 0, scan_requested: false,
+    },
+  });
+  await global.loadUserStorage();
+  const html = els.get("#user-storage-stale").innerHTML;
+  assert.ok(html.includes("网络挂载"), html);
+  assert.ok(html.includes("已跳过 1 个"), html);
+  assert.ok(!html.includes("warning"), "跳过网络挂载不应显示红色警告样式");
+  assert.ok(html.includes("&lt;script&gt;bad&lt;/script&gt;") && !html.includes("<script>bad"), html);
+});
+
 test("loadStatus：musicdl 可达但搜索健康为 warn 时，概览改黄点并写明原因", async () => {
   reset();
   enqueue("/app/fnmusic-ext/api/status", {

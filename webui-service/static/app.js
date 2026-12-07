@@ -4628,21 +4628,31 @@ function scanStatusLine(user) {
   return `扫描失败：${text}${time}`;
 }
 
-// 升级后启动时自动改名的结果（#154）。本次启动没有改名、冲突或推迟时返回空串。
+// 升级后后台执行自动改名的结果（#154/#166）。不在后台运行中且没有改名、冲突、推迟或跳过时返回空串。
 // 路径来自服务端记录，按文本转义后再拼进页面。
 function renderUserDirMigration(migration) {
   if (!migration || typeof migration !== "object") return "";
+  const running = Boolean(migration.running);
   const migrated = Array.isArray(migration.migrated) ? migration.migrated : [];
   const conflicts = Array.isArray(migration.conflicts) ? migration.conflicts : [];
   const deferred = Array.isArray(migration.deferred) ? migration.deferred : [];
-  if (!migrated.length && !conflicts.length && !deferred.length) return "";
+  const skippedRemote = Array.isArray(migration.skipped_remote) ? migration.skipped_remote : [];
+  if (!running && !migrated.length && !conflicts.length && !deferred.length && !skippedRemote.length) return "";
   let html = "";
+  if (running) {
+    html += `<p class="hint">正在后台检查并迁移旧版用户目录，请稍后刷新查看结果；期间服务可正常使用。</p>`;
+  }
   if (migrated.length) {
-    // 目录改名后飞牛音乐登记的旧路径会失效，必须重扫曲库；启动时只有管理员扫描能自动触发
+    // 目录改名后飞牛音乐登记的旧路径会失效，必须重扫曲库；只有管理员扫描能自动触发
     const scan = migration.scan_requested
       ? "已自动请求飞牛音乐重新扫描曲库。"
       : "请手动在飞牛音乐中重新扫描曲库。";
     html += `<p class="hint">升级后已把 ${migrated.length} 个用户目录改为「用户名.标识」命名，已保存的歌曲引用同步更新。${scan}</p>`;
+  }
+  if (skippedRemote.length) {
+    // 网络挂载目录不支持低延迟原子改名，跳过迁移以保障服务及时就绪与曲库关联安全；原目录兼容可用
+    html += `<p class="hint">检测到下载目录位于网络挂载，已跳过 ${skippedRemote.length} 个旧用户目录的自动改名，原有目录与歌曲照常使用：</p>` +
+      `<p class="hint">${skippedRemote.map((path) => escapeHtml(String(path))).join("<br>")}</p>`;
   }
   if (deferred.length) {
     // 飞牛音乐没运行或曲库未能确认时本次不改名，下次启动自动继续；目录照常可用

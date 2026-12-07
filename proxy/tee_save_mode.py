@@ -96,6 +96,34 @@ def _st_dev(path: str):
 
 # ---------------------------------------------------------------- 模式选择
 
+
+def _probe_location(path: str):
+    """解析路径真实位置并判别是否位于远程卷或网络文件系统。"""
+    real = os.path.realpath(path)
+    kind, why = classify_fnos_path(real)
+    if kind == "remote":
+        return "remote", f"飞牛规则判定远程({why})"
+
+    fstype = mount_fstype(real)
+    if fstype in REMOTE_FS:
+        return "remote", f"挂载类型 {fstype} 属网络文件系统"
+    if kind == "local":
+        return "local", f"飞牛规则判定本地({why})"
+    return None, f"挂载类型 {fstype or '未知'} 非网络文件系统"
+
+
+def is_remote_mount(path: str):
+    """判定目录的物理位置是否位于远程卷或网络挂载。
+
+    不考虑显式 direct/staged 模式或跨盘 st_dev：仅用于判断原地目录改名等
+    操作是否会落到远程文件系统上。
+    """
+    if not path:
+        return False, "空路径"
+    status, reason = _probe_location(path)
+    return status == "remote", reason
+
+
 def should_stage(target_dir: str, cache_dir: str, mode: str = "auto"):
     """返回 (use_staged, reason)。
 
@@ -120,18 +148,12 @@ def should_stage(target_dir: str, cache_dir: str, mode: str = "auto"):
     if not target_dir or not cache_dir:
         return True, "路径缺失，兜底 staged"
 
-    # 符号链接可能把本地卷内的目录指到远程卷。
-    target_dir = os.path.realpath(target_dir)
-    kind, why = classify_fnos_path(target_dir)
-    if kind == "remote":
-        return True, f"飞牛规则判定远程({why})"
-
-    # 3. 文件系统类型
-    fstype = mount_fstype(target_dir)
-    if fstype in REMOTE_FS:
-        return True, f"挂载类型 {fstype} 属网络文件系统"
-    if kind == "local":
-        return False, f"飞牛规则判定本地({why})"
+    # 2 & 3. 符号链接可能把本地卷内的目录指到远程卷，故先解析真实路径。
+    status, reason = _probe_location(target_dir)
+    if status == "remote":
+        return True, reason
+    if status == "local":
+        return False, reason
 
     # 4. st_dev 比较
     a, b = _st_dev(target_dir), _st_dev(cache_dir)

@@ -50,3 +50,18 @@ def test_mount_probe_uses_longest_prefix_and_escaped_spaces(monkeypatch):
     monkeypatch.setattr(mode, "open", lambda *a, **kw: io.StringIO(mounts), raising=False)
     assert mode.mount_fstype("/music disk/album") == "fuse.rclone"
     assert mode.mount_fstype("/music diskette/album") == "ext4"
+
+
+def test_is_remote_mount_detects_remote_without_cross_device_false_positive(monkeypatch):
+    """物理远程挂载判定只看飞牛远程卷与网络文件系统类型，不被本地跨盘 st_dev 误判。"""
+    monkeypatch.setattr(mode.os.path, "realpath", lambda p: p)
+    monkeypatch.setattr(mode, "mount_fstype", lambda p: "fuse.rclone" if "/cloud" in p else "ext4")
+    monkeypatch.setattr(mode, "_st_dev", lambda p: 100 if "/other-local" in p else 1)
+
+    assert mode.is_remote_mount("/vol02/1000-1-abcdef/music")[0] is True
+    assert mode.is_remote_mount("/vol1/1000/cloud/music")[0] is True
+    assert mode.is_remote_mount("/vol1/1000/music")[0] is False
+    assert mode.is_remote_mount("/other-local/music")[0] is False
+
+    monkeypatch.setattr(mode.os.path, "realpath", lambda _: "/vol02/1000-1-abcdef/music")
+    assert mode.is_remote_mount("/vol1/1000/link")[0] is True
