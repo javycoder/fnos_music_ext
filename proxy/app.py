@@ -7057,6 +7057,11 @@ async def lifespan(fastapi_app: FastAPI):
         if not startup_stopping.is_set():
             await action(*args)
 
+    def start_background(action, *args):
+        if takeover_managed:
+            return asyncio.create_task(after_listen(action, *args))
+        return asyncio.create_task(action(*args))
+
     async def migrate_after_takeover(users):
         if takeover_managed and users:
             # 首次探活时官方套接字可能还未移动到上游位置，等待接管发布后再判断曲库能否跟随。
@@ -7105,13 +7110,13 @@ async def lifespan(fastapi_app: FastAPI):
                 "migrated": [], "conflicts": [], "deferred": [], "skipped_remote": [],
                 "rewritten_refs": 0, "scan_requested": False,
             }
-        migration_task = asyncio.create_task(after_listen(migrate_after_takeover, users))
-        sweeper_task = asyncio.create_task(after_listen(_lyric_orphan_sweeper))
-        log_task = asyncio.create_task(after_listen(_log_retention_loop))
+        migration_task = start_background(migrate_after_takeover, users)
+        sweeper_task = start_background(_lyric_orphan_sweeper)
+        log_task = start_background(_log_retention_loop)
         if CONF.get("env_watch", True):
-            env_task = asyncio.create_task(after_listen(_env_watch_loop))
-        liked_task = asyncio.create_task(after_listen(_liked_scheduler_loop, fastapi_app))
-        playback_cache_task = asyncio.create_task(after_listen(_playback_cache_auto_loop))
+            env_task = start_background(_env_watch_loop)
+        liked_task = start_background(_liked_scheduler_loop, fastapi_app)
+        playback_cache_task = start_background(_playback_cache_auto_loop)
 
     # 预热 平台→激活脚本名 映射：首次搜索的标记渲染是同步读缓存，映射刷新又是
     # 搜索触发的后台任务，冷启动时来不及完成，第一屏会全部退回 [lx-平台]。
