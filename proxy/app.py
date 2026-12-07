@@ -247,6 +247,8 @@ CONF = {
     # 实验开关：新版 musicdl 官方聚合搜索。代理只按它清搜索缓存，不改请求目标。
     "musicdl_official_search": _initial_musicdl_official_search(),
     "lx_direct_play": os.environ.get("FNMUSIC_LX_DIRECT_PLAY", "false").strip().lower() in ("true", "1", "yes", "on"),
+    # 「允许 HTTP」：播放直连是否允许下发 http 直链。默认关闭，http 直链改走 NAS 中转。
+    "direct_allow_http": os.environ.get("FNMUSIC_DIRECT_ALLOW_HTTP", "false").strip().lower() in ("true", "1", "yes", "on"),
     "lx_search_limit": int(os.environ.get("FNMUSIC_LX_SEARCH_LIMIT", "20")),
     "lx_quality": os.environ.get("FNMUSIC_LX_QUALITY", "lossless"),
     "netease_wait_s": float(os.environ.get("FNMUSIC_NETEASE_WAIT_S", "3.0")),
@@ -707,6 +709,7 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_MUSICDL_DIRECT_PLAY": ("musicdl_direct_play", "direct_bool"),
     "FNMUSIC_MUSICDL_OFFICIAL_SEARCH": ("musicdl_official_search", "bool"),
     "FNMUSIC_LX_DIRECT_PLAY": ("lx_direct_play", "direct_bool"),
+    "FNMUSIC_DIRECT_ALLOW_HTTP": ("direct_allow_http", "direct_bool"),
     "FNMUSIC_ONLINE_SOURCES": ("online_sources", "str"),
     "LX_SOURCES": ("lx_sources", "lx_sources"),
     "LX_SOURCE_URL": ("lx_source_url", "str"),
@@ -1043,8 +1046,9 @@ def _apply_env_hot_reload(env_path: "str | None" = None) -> list[str]:
         global _LX_RESOLVE_EPOCH
         _LX_RESOLVE_EPOCH += 1
         _LX_FRESH_COOLDOWN.clear()
+    # 「允许 HTTP」对三个音源同时生效：切换后旧直链绑定全部作废，重新起播按新策略执行
     for provider, conf_name in _DIRECT_PLAY_CONF_KEYS.items():
-        if conf_name in changed or set(changed) & (
+        if conf_name in changed or "direct_allow_http" in changed or set(changed) & (
                 _SOURCE_CONF_KEYS | {"quality_mode", "netease_quality", "lx_quality", "play_quality", "netease_playlist_resident"}):
             _DIRECT_PLAY_GENERATIONS[provider] += 1
             _DIRECT_TARGET_BINDINGS.invalidate_source(provider, _DIRECT_PLAY_GENERATIONS[provider])
@@ -1126,6 +1130,35 @@ _DIRECT_PLAY_CONF_KEYS = {
 _DIRECT_PLAY_GENERATIONS = {provider: 0 for provider in _DIRECT_PLAY_CONF_KEYS}
 _DIRECT_TARGET_BINDINGS = DirectTargetBindings()
 _DIRECT_FILE_BINDINGS = FileTargetBindings()
+# 「允许 HTTP」关闭时被改走 NAS 中转的登记：键为凭据作用域摘要与歌曲 GUID，
+# 值为主机单调时钟下的过期时间。只存摘要与 GUID，不保存直链地址。
+# 直连开关仍开启时，登记命中的非零 Range 请求按「直连关闭」处理。
+_DIRECT_POLICY_RELAY_TTL_S = 3600.0
+_DIRECT_POLICY_RELAY_MAX = 512
+_DIRECT_POLICY_RELAY: OrderedDict[str, float] = OrderedDict()
+
+
+def _remember_direct_policy_relay(scope: str, guid: str) -> None:
+    """登记一次策略改道并刷新有效期；超出上限时淘汰最旧的条目。"""
+    key = f"{scope}\0{guid}"
+    _DIRECT_POLICY_RELAY.pop(key, None)
+    _DIRECT_POLICY_RELAY[key] = time.monotonic() + _DIRECT_POLICY_RELAY_TTL_S
+    while len(_DIRECT_POLICY_RELAY) > _DIRECT_POLICY_RELAY_MAX:
+        _DIRECT_POLICY_RELAY.popitem(last=False)
+
+
+def _direct_policy_relayed(scope: str, guid: str) -> bool:
+    """判断该客户端作用域下的这首歌是否处于策略改道状态；命中即续期，过期即清除。"""
+    key = f"{scope}\0{guid}"
+    deadline = _DIRECT_POLICY_RELAY.get(key)
+    if deadline is None:
+        return False
+    if deadline <= time.monotonic():
+        _DIRECT_POLICY_RELAY.pop(key, None)
+        return False
+    _remember_direct_policy_relay(scope, guid)
+    return True
+
 _LIKED_TASKS: dict[str, asyncio.Task] = {}
 _LIKED_WAKEUP: asyncio.Event | None = None
 _LIKED_BUILD_LOCK: asyncio.Lock | None = None
@@ -9549,6 +9582,17 @@ def _direct_source_config() -> str:
                       sort_keys=True, default=str)
 
 
+def _direct_http_blocked(url: str) -> bool:
+    """「允许 HTTP」关闭时，非 https 的直链不下发给客户端。
+
+    只看地址自身的协议：lx 回传的 protocol 字段默认 https，musicdl 的 protocol
+    字段表示媒体类型（普通流或 HLS），都不能用来判断传输协议。
+    """
+    if CONF.get("direct_allow_http"):
+        return False
+    return urlsplit(str(url)).scheme.lower() != "https"
+
+
 def _direct_file_response_guard(request: Request, guid: str, path: str) -> Response | None:
     if request.query_params.get("_ext_hls_stub") == "1":
         return None
@@ -9558,7 +9602,9 @@ def _direct_file_response_guard(request: Request, guid: str, path: str) -> Respo
         return None
     scope = _direct_scope(request)
     if _nonzero_range(request.headers.get("range")):
-        if not _DIRECT_FILE_BINDINGS.matches(scope, guid, path):
+        # 策略改道期间的续传按「直连关闭」处理：不因缺少文件指纹而拒绝
+        if (not _DIRECT_FILE_BINDINGS.matches(scope, guid, path)
+                and not _direct_policy_relayed(scope, guid)):
             return _direct_error(409, "range_identity_unavailable")
     else:
         try:
@@ -9630,6 +9676,13 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
         if not decision.ok:
             fn_diag(logger, "direct_rejected", guid=guid, reason=decision.reason, host=decision.host)
             return _direct_error(502, decision.reason)
+        if _direct_http_blocked(target.url):
+            # 按策略跳过直连，不属于直连失败：地址已通过公网校验，只是协议不符合
+            # 当前设置。不建立绑定并返回 None，由调用方沿用 NAS 中转链路。
+            fn_diag(logger, "direct_bypassed", guid=guid, provider=provider,
+                    reason="http_disabled", host=hostname_for_log(target.url))
+            _remember_direct_policy_relay(scope, guid)
+            return None
         if (generation != _DIRECT_PLAY_GENERATIONS[provider] or config != _direct_source_config()
                 or not CONF.get(_DIRECT_PLAY_CONF_KEYS[provider]) or not _source_enabled(guid)):
             return _direct_error(409, "generation_changed")
@@ -9637,6 +9690,8 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
             scope, guid, target, generation,
             min(300.0, target.reuse_deadline - time.monotonic()),
         )
+        # 恢复直连后，这个客户端的续传重新按直连规则处理
+        _DIRECT_POLICY_RELAY.pop(f"{scope}\0{guid}", None)
         _DIRECT_FILE_BINDINGS.forget(scope, guid)
     else:
         decision = await asyncio.to_thread(validate_media_url, binding.target.url, require_https=False)
@@ -11296,12 +11351,20 @@ async def stream_track(request: Request, subpath: str = ""):
     online_playback = (
         _active_online_playback(playback_key) if range_header is not None or request.method == "HEAD" else None
     )
+    # 被「允许 HTTP」改走 NAS 中转的续传按「直连关闭」处理：不查直链绑定，也不因缺少
+    # 续传记录返回 409，长时间暂停后的拖动进度与直连关闭时一致。
+    policy_relay_range = (
+        online_playback is None and _nonzero_range(range_header)
+        and request.query_params.get("_ext_hls_stub") != "1"
+        and _direct_policy_relayed(_direct_scope(request), guid))
     if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+            and not policy_relay_range
             and _DIRECT_TARGET_BINDINGS.known(_direct_scope(request), guid)):
         return await _direct_redirect_response(request, guid)
     source = source_from_online_guid(guid)
     provider = source if source in ("netease", "lx") else "musicdl"
     if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+            and not policy_relay_range
             and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
             and not _DIRECT_FILE_BINDINGS.matches(_direct_scope(request), guid)):
         return _direct_error(409, "range_identity_unavailable")
@@ -11325,9 +11388,10 @@ async def stream_track(request: Request, subpath: str = ""):
                 return guarded
             fn_diag(logger, "direct_bypassed", guid=guid, reason="cache_hit")
             return await _stream_head_response(request, guid, cached, range_header)
-        direct = await _direct_redirect_response(request, guid)
-        if direct is not None:
-            return direct
+        if not policy_relay_range:
+            direct = await _direct_redirect_response(request, guid)
+            if direct is not None:
+                return direct
         return await _stream_head_response(request, guid, cached, range_header)
     # 本地曲库命中优先于普通试听缓存（规格）：命中且可播则完全不触在线链路
     # Active online requests must keep their byte layout after a library file appears.
@@ -11365,7 +11429,7 @@ async def stream_track(request: Request, subpath: str = ""):
         _ONLINE_PLAYBACK.pop(playback_key, None)
         return serve_file_with_range(cached, range_header, media_type_for_ext(ext),
                                      delivery_kind="cached", delivery_guid=guid)
-    if online_playback is None:
+    if online_playback is None and not policy_relay_range:
         direct = await _direct_redirect_response(request, guid)
         if direct is not None:
             if direct.status_code == 302:

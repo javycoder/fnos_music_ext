@@ -1348,6 +1348,8 @@ ENV_DESIRED="$(mktemp)"
     echo "FNMUSIC_NETEASE_DIRECT_PLAY='false'"
     echo "FNMUSIC_MUSICDL_DIRECT_PLAY='false'"
     echo "FNMUSIC_LX_DIRECT_PLAY='false'"
+    # 「允许 HTTP」与三个直连键一样不进 ENV_EXPLICIT：升级不覆盖用户保存过的选择
+    echo "FNMUSIC_DIRECT_ALLOW_HTTP='false'"
     echo "FNMUSIC_MUSICDL_URL='http://127.0.0.1:8768'"
     echo "FNMUSIC_MUSICBOX_URL='http://127.0.0.1:8770'"
     if [ "${MDL_EXPLICIT}" -eq 1 ]; then

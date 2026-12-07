@@ -203,6 +203,8 @@ SCHEMA: dict[str, dict] = {
     # 文档兜底；GET /api/config 用 resolve_musicdl_official_search 按存量/新装给出真实默认。
     "FNMUSIC_MUSICDL_OFFICIAL_SEARCH": {"kind": "bool", "default": "true", "group": "musicdl", "reload": "hot", "label": "新版 musicdl 聚合搜索"},
     "FNMUSIC_LX_DIRECT_PLAY": {"kind": "bool", "default": "false", "group": "direct", "reload": "hot", "label": "洛雪播放直连"},
+    # 播放直连是否允许下发 http 直链：默认关闭，http 直链改由 NAS 中转；对三个音源同时生效。
+    "FNMUSIC_DIRECT_ALLOW_HTTP": {"kind": "bool", "default": "false", "group": "direct", "reload": "hot", "label": "直连允许 HTTP"},
     "FNMUSIC_ONLINE_SOURCES": {"kind": "csv", "default": "", "group": "musicdl", "reload": "process", "label": "musicdl 启用平台"},
     "MUSICDL_SOURCES": {"kind": "csv", "default": "", "group": "musicdl", "reload": "process", "label": "musicdl 服务白名单（联动）"},
     "LX_SOURCE_URL": {"kind": "str", "default": "", "group": "lx", "reload": "process", "label": "洛雪源脚本地址（http(s) URL 或 file:// 上传地址）"},

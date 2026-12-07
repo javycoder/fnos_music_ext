@@ -825,6 +825,7 @@ function applyConfigToForm() {
     ["#direct-netease", "FNMUSIC_NETEASE_DIRECT_PLAY"],
     ["#direct-musicdl", "FNMUSIC_MUSICDL_DIRECT_PLAY"],
     ["#direct-lx", "FNMUSIC_LX_DIRECT_PLAY"],
+    ["#direct-allow-http", "FNMUSIC_DIRECT_ALLOW_HTTP"],
     ["#musicdl-official-search", "FNMUSIC_MUSICDL_OFFICIAL_SEARCH"],
   ].forEach(([selector, key]) => {
     const el = $(selector);
@@ -977,6 +978,8 @@ function collectConfig() {
     ...(configSchema.FNMUSIC_NETEASE_DIRECT_PLAY ? { FNMUSIC_NETEASE_DIRECT_PLAY: $("#direct-netease").checked } : {}),
     ...(configSchema.FNMUSIC_MUSICDL_DIRECT_PLAY ? { FNMUSIC_MUSICDL_DIRECT_PLAY: $("#direct-musicdl").checked } : {}),
     ...(configSchema.FNMUSIC_LX_DIRECT_PLAY ? { FNMUSIC_LX_DIRECT_PLAY: $("#direct-lx").checked } : {}),
+    // 「允许 HTTP」：旧后端不下发该键时控件禁用，提交时不带上
+    ...(configSchema.FNMUSIC_DIRECT_ALLOW_HTTP ? { FNMUSIC_DIRECT_ALLOW_HTTP: $("#direct-allow-http").checked } : {}),
     ...(configSchema.FNMUSIC_MUSICDL_OFFICIAL_SEARCH
       ? { FNMUSIC_MUSICDL_OFFICIAL_SEARCH: $("#musicdl-official-search").checked } : {}),
     ...(configSchema.FNMUSIC_PLAY_QUALITY ? {
@@ -3960,7 +3963,7 @@ $("#lx-auto-switch").addEventListener("change", () => {
 $("#lx-platform-preferred").addEventListener("change", () => markDirty("洛雪平台优选设置需保存后生效"));
 ["#recommend-hot", "#recommend-daily", "#search-deep", "#search-show-source", "#tee-enabled", "#fav-autobind", "#auto-cover", "#lyric-auto-dl", "#netease-my-playlists", "#netease-playlist-resident"].forEach((sel) =>
   $(sel).addEventListener("change", () => markDirty()));
-["#direct-netease", "#direct-musicdl", "#direct-lx"].forEach((sel) =>
+["#direct-netease", "#direct-musicdl", "#direct-lx", "#direct-allow-http"].forEach((sel) =>
   $(sel).addEventListener("change", () => markDirty("播放直连策略需保存后生效")));
 
 function updateTeeCountLabel() {

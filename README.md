@@ -125,7 +125,7 @@ musicdl 平台编号与短名见 [平台清单](musicdl-service/PLATFORMS.md)。
 <details>
 <summary><strong>可选：播放直连（实验功能 · Beta）</strong></summary>
 
-在「实验功能 → 播放直连」中，网易、musicdl、洛雪分别提供独立开关，默认关闭。开启后，符合条件的原文件在线播放可通过 HTTPS 或 HTTP 302 交给客户端向源站取流；本地文件和完整缓存仍优先由 NAS 供流，HLS 与 App 下载不受此开关影响。HTTP 地址仍会拦截私网与非法目标，但客户端到源站的传输不加密，可能暴露播放请求或被网络中间人篡改。
+在「实验功能 → 播放直连」中，网易、musicdl、洛雪分别提供独立开关，默认关闭。开启后，符合条件的原文件在线播放可通过 302 交给客户端向源站取流；本地文件和完整缓存仍优先由 NAS 供流，HLS 与 App 下载不受此开关影响。同页的「允许 HTTP」默认关闭：关闭时只下发 HTTPS 直链，拿到的 HTTP 直链改由 NAS 中转；开启后 HTTP 与 HTTPS 均可直连。直链地址仍会拦截私网与非法目标；HTTP 直连的传输不加密，可能暴露播放请求或被网络中间人篡改。
 
 直连受客户端出口 IP、UA、Referer、CORS、临时链接和平台限制影响，不能保证所有资源或客户端可用。出现无法播放时，先关闭对应直连开关，再重新起播，回到 NAS 代理交付。
 
@@ -261,6 +261,7 @@ native 模式会探测 Node.js、ffmpeg / ffprobe 等依赖；洛雪 v2.2.1 要�
 | 洛雪自动切源 / 平台优选 | `FNMUSIC_LX_AUTO_SWITCH` / `FNMUSIC_LX_PLATFORM_PREFERRED` | 分别为 `true` / `false` |
 | 洛雪脚本顺序 | `FNMUSIC_LX_SOURCE_ORDER` | 稳定脚本 ID 的 JSON 数组，建议在管理页排序 |
 | 三类音源直连 | `FNMUSIC_NETEASE_DIRECT_PLAY` / `FNMUSIC_MUSICDL_DIRECT_PLAY` / `FNMUSIC_LX_DIRECT_PLAY` | 均为 `false`，Beta |
+| 直连允许 HTTP | `FNMUSIC_DIRECT_ALLOW_HTTP` | `false`，关闭时 HTTP 直链改由 NAS 中转 |
 | 边听边存 | `FNMUSIC_TEE_SAVE_ENABLED` | `true` |
 | 下载 / 缓存目录 | `FNMUSIC_TEE_SAVE_DIR` / `FNMUSIC_CACHE_DIR` | 留空自动选择；必须分离 |
 | 目录布局 / 文件名 | `FNMUSIC_DOWNLOAD_LAYOUT` / `FNMUSIC_LIBRARY_NAME_PATTERN` | `flat` / `{artist} - {title}` |

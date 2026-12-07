@@ -416,7 +416,7 @@
           <div class="card-title"><span>播放直连（302 重定向 · Beta）</span><button class="help-btn" type="button" data-help="direct-play" aria-label="播放直连帮助">?</button></div>
           <div class="direct-list">
             <div class="direct-option">
-              <label for="direct-netease">网易云音乐<span class="sub">优先 HTTPS，升级不可用时回退合规 HTTP</span></label>
+              <label for="direct-netease">网易云音乐<span class="sub">优先 HTTPS，不可升级时地址仍是 HTTP</span></label>
               <input type="checkbox" id="direct-netease">
               <button class="help-btn" type="button" data-help="direct-netease" aria-label="网易云音乐盒子播放直连帮助">?</button>
             </div>
@@ -426,9 +426,14 @@
               <button class="help-btn" type="button" data-help="direct-musicdl" aria-label="musicdl 播放直连帮助">?</button>
             </div>
             <div class="direct-option">
-              <label for="direct-lx">洛雪自定义源<span class="sub">支持合规 HTTP，兼容性取决于脚本与 CDN</span></label>
+              <label for="direct-lx">洛雪自定义源<span class="sub">地址可能是 HTTP，兼容性取决于脚本与 CDN</span></label>
               <input type="checkbox" id="direct-lx">
               <button class="help-btn" type="button" data-help="direct-lx" aria-label="洛雪播放直连帮助">?</button>
+            </div>
+            <div class="direct-option">
+              <label for="direct-allow-http">允许 HTTP<span class="sub">关闭时 HTTP 直链改由 NAS 中转</span></label>
+              <input type="checkbox" id="direct-allow-http">
+              <button class="help-btn" type="button" data-help="direct-allow-http" aria-label="允许 HTTP 直链帮助">?</button>
             </div>
           </div>
           <p class="hint">测试功能；HTTP 音频为明文传输，如遇播放异常可以关闭</p>
@@ -850,6 +855,11 @@
   </template>
   <template data-help-id="direct-lx">
     <p>兼容性取决于你用的洛雪脚本与目标 CDN。换脚本后若出现「能搜到但播不出」，优先关闭此项。</p>
+  </template>
+  <template data-help-id="direct-allow-http">
+    <p><b>关闭（默认）：</b>只把 HTTPS 直链交给播放器。拿到的地址是 HTTP 时不走直连，改由 NAS 中转，拖动进度也按 NAS 中转处理。</p>
+    <p><b>开启：</b>HTTP 与 HTTPS 直链都会交给播放器。HTTP 为明文传输，不提供加密和防篡改保护。</p>
+    <p>这项对三个音源同时生效，需要至少打开一个音源的直连开关才有效果；改动保存后立即生效。</p>
   </template>
   <template data-help-id="quality">
     <p><b>在线播放音质</b>只影响在线听歌取哪个档位（保存后立即生效）：从「标准」到「沉浸声」共七档，默认「无损」。</p>

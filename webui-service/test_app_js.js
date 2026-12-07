@@ -2609,6 +2609,29 @@ test("播放直连：八种组合与手工布尔别名独立回填", async () =>
   assert.ok(!("FNMUSIC_NETEASE_DIRECT_PLAY" in vm.runInThisContext("collectConfig()")));
 });
 
+test("允许 HTTP：新后端回填、收集并可兼容旧 schema", async () => {
+  const schema = { FNMUSIC_NETEASE_DIRECT_PLAY: {}, FNMUSIC_DIRECT_ALLOW_HTTP: {} };
+  enqueue("/app/fnmusic-ext/api/config", { values: {
+    FNMUSIC_NETEASE_DIRECT_PLAY: "true",
+    FNMUSIC_DIRECT_ALLOW_HTTP: "on",
+  }, schema });
+  await global.loadConfig();
+  const box = els.get("#direct-allow-http");
+  assert.strictEqual(box.disabled, false);
+  // 布尔别名按「开启」回填，默认关闭
+  assert.strictEqual(box.checked, true);
+  box.checked = false;
+  assert.strictEqual(vm.runInThisContext("collectConfig()").FNMUSIC_DIRECT_ALLOW_HTTP, false);
+  box.checked = true;
+  assert.strictEqual(vm.runInThisContext("collectConfig()").FNMUSIC_DIRECT_ALLOW_HTTP, true);
+
+  // 旧后端不下发这个键：控件禁用，提交时不带上
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: {} });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#direct-allow-http").disabled, true);
+  assert.ok(!("FNMUSIC_DIRECT_ALLOW_HTTP" in vm.runInThisContext("collectConfig()")));
+});
+
 test("帮助弹窗：滚动恢复、焦点往返且不标脏", async () => {
   const template = stubEl();
   template.dataset.helpId = "direct-play";

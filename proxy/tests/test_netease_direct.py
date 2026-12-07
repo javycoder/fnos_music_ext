@@ -1,6 +1,7 @@
 import asyncio
 import socket
 import ssl
+from collections import OrderedDict
 import pytest
 import httpx
 
@@ -660,11 +661,13 @@ async def test_app_resolve_direct_target_netease_falls_back_on_unavailable_https
 
 @pytest.mark.asyncio
 async def test_app_direct_redirect_response_netease_falls_back_on_unavailable_https(monkeypatch):
+    # 「允许 HTTP」需显式开启：开启后 HTTPS 升级不可用时保留原有的 http 直连回退
     song_id = "4040404"
     guid = f"online:netease:{song_id}"
     http_url = "http://m701.music.126.net/audio.mp3"
 
     monkeypatch.setitem(proxy_app.CONF, "netease_direct_play", True)
+    monkeypatch.setitem(proxy_app.CONF, "direct_allow_http", True)
     monkeypatch.setattr(proxy_app, "_DIRECT_TARGET_BINDINGS", DirectTargetBindings())
     monkeypatch.setattr(proxy_app, "_DIRECT_FILE_BINDINGS", FileTargetBindings())
     monkeypatch.setattr(proxy_app, "_source_enabled", lambda _guid: True)
@@ -689,6 +692,41 @@ async def test_app_direct_redirect_response_netease_falls_back_on_unavailable_ht
     assert resp is not None
     assert resp.status_code == 302
     assert resp.headers["Location"] == http_url
+
+
+@pytest.mark.asyncio
+async def test_app_direct_redirect_response_netease_relays_when_allow_http_disabled(monkeypatch):
+    """「允许 HTTP」默认关闭：HTTPS 升级不可用时不下发 http 直链，交回 NAS 中转。"""
+    song_id = "4040404"
+    guid = f"online:netease:{song_id}"
+    http_url = "http://m701.music.126.net/audio.mp3"
+
+    monkeypatch.setitem(proxy_app.CONF, "netease_direct_play", True)
+    monkeypatch.setitem(proxy_app.CONF, "direct_allow_http", False)
+    monkeypatch.setattr(proxy_app, "_DIRECT_TARGET_BINDINGS", DirectTargetBindings())
+    monkeypatch.setattr(proxy_app, "_DIRECT_FILE_BINDINGS", FileTargetBindings())
+    monkeypatch.setattr(proxy_app, "_DIRECT_POLICY_RELAY", OrderedDict())
+    monkeypatch.setattr(proxy_app, "_source_enabled", lambda _guid: True)
+    async def auth(_req): return True
+    monkeypatch.setattr(proxy_app, "_strict_direct_play_auth", auth)
+    monkeypatch.setattr(proxy_app, "resolve_netease_url", lambda _c, _id: _async_val(http_url))
+    monkeypatch.setattr(proxy_app, "validate_media_url", lambda url, **_: MediaURLDecision(True, host="m701.music.126.net"))
+
+    def probe_handler(_req):
+        # 地址属于可升级的网易 CDN，但 HTTPS 探测返回 404：升级不可用
+        return httpx.Response(404, text="Not Found")
+
+    real_upgrade = netease_direct_mod.upgrade_netease_media_url
+    monkeypatch.setattr(
+        netease_direct_mod,
+        "upgrade_netease_media_url",
+        lambda raw, **kw: real_upgrade(
+            raw, resolver=public_dns_resolver(), transport=httpx.MockTransport(probe_handler)
+        ),
+    )
+
+    resp = await proxy_app._direct_redirect_response(make_request(), guid)
+    assert resp is None
 
 
 @pytest.mark.asyncio

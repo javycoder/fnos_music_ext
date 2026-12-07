@@ -1,5 +1,7 @@
 import time
 import asyncio
+import json
+from collections import OrderedDict
 
 import pytest
 import httpx
@@ -73,6 +75,8 @@ def configure_direct(monkeypatch):
     monkeypatch.setitem(proxy_app.CONF, "lx_direct_play", True)
     monkeypatch.setattr(proxy_app, "_DIRECT_TARGET_BINDINGS", DirectTargetBindings(max_entries=8))
     monkeypatch.setattr(proxy_app, "_DIRECT_FILE_BINDINGS", FileTargetBindings(max_entries=8))
+    # 改道登记按用例隔离，避免一条用例的登记影响其它用例的 409 断言
+    monkeypatch.setattr(proxy_app, "_DIRECT_POLICY_RELAY", OrderedDict())
     monkeypatch.setattr(proxy_app, "_DIRECT_PLAY_GENERATIONS", dict(proxy_app._DIRECT_PLAY_GENERATIONS))
     monkeypatch.setattr(proxy_app, "_source_enabled", lambda _guid: True)
     async def auth(_request):
@@ -124,7 +128,9 @@ async def test_nonzero_range_reuses_bound_target(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_public_http_target_redirects_and_range_reuses_it(monkeypatch):
+    # 「允许 HTTP」需显式开启：开启后 http 直链与 https 直链行为一致（原有行为）
     configure_direct(monkeypatch)
+    monkeypatch.setitem(proxy_app.CONF, "direct_allow_http", True)
     selected = direct_target()
     selected.url = "http://cdn.example/a.flac"
     selected.protocol = "http"
@@ -146,6 +152,92 @@ async def test_public_http_target_redirects_and_range_reuses_it(monkeypatch):
     assert first.status_code == 302 and first.headers["location"] == selected.url
     assert second.status_code == 302 and second.headers["location"] == selected.url
     assert validations == [(selected.url, False), (selected.url, False)]
+
+
+def http_direct_target():
+    """「允许 HTTP」关闭时的测试目标：公网 http 直链。
+
+    protocol 字段故意标成 https：lx 回传的该字段默认 https，musicdl 的该字段表示
+    媒体类型，协议闸门只认地址本身的协议。
+    """
+    selected = direct_target()
+    selected.url = "http://cdn.example/a.flac"
+    selected.protocol = "https"
+    return selected
+
+
+def configure_http_target(monkeypatch):
+    """直连开启、「允许 HTTP」关闭、音源给出 http 直链。"""
+    configure_direct(monkeypatch)
+    monkeypatch.setitem(proxy_app.CONF, "direct_allow_http", False)
+    monkeypatch.setattr(
+        proxy_app, "_resolve_direct_target",
+        lambda _request, _guid, _source: _async_result(http_direct_target()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+async def test_http_target_falls_back_to_nas_relay_when_allow_http_disabled(monkeypatch, method):
+    """「允许 HTTP」默认关闭：http 直链不下发、不建立绑定，交回 NAS 中转链路。"""
+    configure_http_target(monkeypatch)
+    validations = []
+    monkeypatch.setattr(
+        proxy_app, "validate_media_url",
+        lambda url, **_kwargs: validations.append(url) or MediaURLDecision(True, host="cdn.example"))
+    events = []
+    monkeypatch.setattr(proxy_app, "fn_diag", lambda _log, event, **fields: events.append((event, fields)))
+    guid = "online:lx:kg:1"
+    assert await proxy_app._direct_redirect_response(make_request(method), guid) is None
+    # 公网地址校验先于协议闸门执行
+    assert validations == ["http://cdn.example/a.flac"]
+    # 未建立绑定：之后的非零 Range 不会被当成「曾经直连」而拒绝
+    assert not proxy_app._DIRECT_TARGET_BINDINGS.known(proxy_app._direct_scope(make_request()), guid)
+    bypassed = [fields for event, fields in events if event == "direct_bypassed"]
+    assert [fields.get("reason") for fields in bypassed] == ["http_disabled"]
+    # 诊断只记主机名，不记完整地址
+    assert bypassed[0]["host"] == "cdn.example"
+
+
+@pytest.mark.asyncio
+async def test_unsafe_http_target_is_rejected_before_allow_http_policy(monkeypatch):
+    """公网地址校验先于协议闸门：私网 http 目标仍然 502，不会借回退让 NAS 去拉取。"""
+    configure_http_target(monkeypatch)
+    monkeypatch.setattr(
+        proxy_app, "validate_media_url",
+        lambda _url, **_kwargs: MediaURLDecision(False, "host_not_public", "127.0.0.1"))
+    events = []
+    monkeypatch.setattr(proxy_app, "fn_diag", lambda _log, event, **fields: events.append((event, fields)))
+    response = await proxy_app._direct_redirect_response(make_request("GET"), "online:lx:kg:1")
+    assert response.status_code == 502
+    assert json.loads(response.body)["data"]["reason"] == "host_not_public"
+    assert [event for event, _fields in events] == ["direct_rejected"]
+    assert not proxy_app._DIRECT_POLICY_RELAY
+
+
+@pytest.mark.asyncio
+async def test_https_target_still_redirects_when_allow_http_disabled(monkeypatch):
+    """「允许 HTTP」只拦 http：https 直链照常下发，续传照常复用。"""
+    configure_direct(monkeypatch)
+    monkeypatch.setitem(proxy_app.CONF, "direct_allow_http", False)
+    guid = "online:lx:kg:1"
+    first = await proxy_app._direct_redirect_response(make_request("GET"), guid)
+    assert first.status_code == 302 and first.headers["location"] == "https://cdn.example/a.flac"
+    second = await proxy_app._direct_redirect_response(make_request("GET", headers={"Range": "bytes=100-200"}), guid)
+    assert second.status_code == 302 and second.headers["location"] == "https://cdn.example/a.flac"
+
+
+@pytest.mark.asyncio
+async def test_direct_binding_clears_policy_relay_registry(monkeypatch):
+    """音源之后给出 https 地址时恢复直连，同时清除改道登记，续传回到直连规则。"""
+    configure_http_target(monkeypatch)
+    guid = "online:lx:kg:1"
+    assert await proxy_app._direct_redirect_response(make_request(), guid) is None
+    scope = proxy_app._direct_scope(make_request())
+    assert proxy_app._direct_policy_relayed(scope, guid) is True
+    monkeypatch.setattr(proxy_app, "_resolve_direct_target", lambda *_args: _async_result(direct_target()))
+    response = await proxy_app._direct_redirect_response(make_request(), guid)
+    assert response.status_code == 302
+    assert proxy_app._direct_policy_relayed(scope, guid) is False
 
 @pytest.mark.asyncio
 async def test_nonzero_range_without_identity_is_rejected(monkeypatch):
@@ -285,6 +377,43 @@ def test_hot_reload_changes_direct_generation_and_handles_boolean_aliases(monkey
 
 
 @pytest.mark.asyncio
+async def test_hot_reload_toggling_allow_http_invalidates_every_direct_binding(monkeypatch, tmp_path):
+    """「允许 HTTP」对三个音源同时生效：切换后各音源代号加一，旧绑定作废。"""
+    configure_direct(monkeypatch)
+    for setting in proxy_app._DIRECT_PLAY_CONF_KEYS.values():
+        monkeypatch.setitem(proxy_app.CONF, setting, True)
+    monkeypatch.setitem(proxy_app.CONF, "direct_allow_http", False)
+    monkeypatch.setenv("FNMUSIC_DIRECT_ALLOW_HTTP", "false")
+
+    async def resolve(_request, _guid, source):
+        selected = direct_target()
+        selected.provider = {"netease": "netease", "lx": "lx"}.get(source, "musicdl")
+        selected.source_generation = proxy_app._DIRECT_PLAY_GENERATIONS[selected.provider]
+        return selected
+
+    monkeypatch.setattr(proxy_app, "_resolve_direct_target", resolve)
+    scope = proxy_app._direct_scope(make_request())
+    bindings = proxy_app._DIRECT_TARGET_BINDINGS
+    guids = ("online:netease:1", "online:kuwo:1", "online:lx:kg:1")
+    for guid in guids:
+        assert (await proxy_app._direct_redirect_response(make_request(), guid)).status_code == 302
+        assert bindings.get(scope, guid) is not None
+    before = dict(proxy_app._DIRECT_PLAY_GENERATIONS)
+    config = tmp_path / "allow-http.env"
+    config.write_text("FNMUSIC_DIRECT_ALLOW_HTTP=on\n")
+    proxy_app.apply_env_hot_reload(str(config))
+    assert proxy_app.CONF["direct_allow_http"] is True
+    assert proxy_app._DIRECT_PLAY_GENERATIONS == {provider: count + 1 for provider, count in before.items()}
+    # 旧代号的绑定全部作废：非零续传不再复用切换前的直链
+    for guid in guids:
+        assert bindings.get(scope, guid) is None
+    config.write_text("FNMUSIC_DIRECT_ALLOW_HTTP=false\n")
+    proxy_app.apply_env_hot_reload(str(config))
+    assert proxy_app.CONF["direct_allow_http"] is False
+    assert proxy_app._DIRECT_PLAY_GENERATIONS == {provider: count + 2 for provider, count in before.items()}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", "track_"])
 async def test_registered_path_guid_is_resolved_before_direct_policy(monkeypatch, prefix):
     configure_direct(monkeypatch)
@@ -355,3 +484,123 @@ async def test_generation_change_prevents_stale_publication(monkeypatch):
     monkeypatch.setattr(proxy_app, "_resolve_direct_target", resolve)
     response = await proxy_app._direct_redirect_response(make_request("GET"), "online:lx:kg:1")
     assert response.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_policy_relayed_range_continues_through_nas_instead_of_409(monkeypatch):
+    """被「允许 HTTP」改道的客户端按「直连关闭」处理续传。
+
+    首播走 NAS 中转；续传记录过期后（长时间暂停）非零 Range 仍走中转，
+    不再解析直链，也不返回 409。没有改道登记的客户端仍按直连规则拒绝。
+    """
+    configure_http_target(monkeypatch)
+    monkeypatch.setattr(proxy_app, "_ONLINE_PLAYBACK", OrderedDict())
+    guid = "online:lx:kg:1"
+    opened = []
+    resolved = []
+
+    async def relay(_request, candidate, range_header, **_kwargs):
+        # NAS 中转开流：整轨 1000 字节；Range 请求按区间返回并带一致的总长
+        opened.append((candidate, range_header))
+        headers = {"content-type": "audio/flac", "etag": '"relay"'}
+        if range_header:
+            headers["content-range"] = "bytes 100-199/1000"
+            response = httpx.Response(206, content=b"x" * 100, headers=headers)
+        else:
+            response = httpx.Response(200, content=b"x" * 1000, headers=headers)
+        return response, None, "flac", {}, None, b""
+
+    async def no_local(*_args):
+        return None
+
+    delivered = []
+
+    def relay_delivery(_response, _candidate, range_header, **_kwargs):
+        delivered.append(range_header)
+        return proxy_app.Response(status_code=206 if range_header else 200)
+
+    real_resolve = proxy_app._resolve_direct_target
+
+    async def resolve(request, _guid, source):
+        resolved.append(_guid)
+        return await real_resolve(request, _guid, source)
+
+    monkeypatch.setattr(proxy_app, "_resolve_direct_target", resolve)
+    monkeypatch.setattr(proxy_app, "_open_online_stream", relay)
+    monkeypatch.setattr(proxy_app, "resolve_local_play", no_local)
+    monkeypatch.setattr(proxy_app, "find_cache_file", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(proxy_app, "_register_full_fetch", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(proxy_app, "stream_tee_response", relay_delivery)
+
+    # 首播：http 直链被协议闸门改道，进入 NAS 中转
+    assert (await proxy_app.stream_track(make_request(), guid)).status_code == 200
+    assert opened == [(guid, None)] and resolved == [guid]
+
+    # 长时间暂停：在线播放的续传记录已过期
+    monkeypatch.setattr(proxy_app, "_ONLINE_PLAYBACK", OrderedDict())
+    ranged = await proxy_app.stream_track(make_request(headers={"Range": "bytes=100-"}), guid)
+    assert ranged.status_code == 206
+    assert opened[-1] == (guid, "bytes=100-")
+    assert resolved == [guid]
+    assert delivered == [None, "bytes=100-"]
+
+    # 对照：另一个客户端没有改道登记，直连开启时无续传身份仍被拒绝
+    other = make_request(headers={"Range": "bytes=100-", "Cookie": "session=other"})
+    assert (await proxy_app.stream_track(other, guid)).status_code == 409
+    assert len(opened) == 2
+
+
+@pytest.mark.asyncio
+async def test_policy_relayed_range_reads_local_file_instead_of_409(monkeypatch, tmp_path):
+    """改道期间曲库文件已出现：续传记录过期后，非零 Range 读本地文件而不是 409。"""
+    configure_http_target(monkeypatch)
+    monkeypatch.setattr(proxy_app, "_ONLINE_PLAYBACK", OrderedDict())
+    guid = "online:lx:kg:1"
+    assert await proxy_app._direct_redirect_response(make_request(), guid) is None
+    library = tmp_path / "a.flac"
+    library.write_bytes(b"0123456789")
+
+    async def local_hit(_request, _guid):
+        return {"path": str(library)}
+
+    served = []
+
+    async def serve_local(_guid, _local, range_header):
+        served.append(range_header)
+        return proxy_app.Response(status_code=206)
+
+    monkeypatch.setattr(proxy_app, "resolve_local_play", local_hit)
+    monkeypatch.setattr(proxy_app, "_serve_local_stream", serve_local)
+    ranged = await proxy_app.stream_track(make_request(headers={"Range": "bytes=100-"}), guid)
+    assert ranged.status_code == 206
+    assert served == ["bytes=100-"]
+    # 对照：另一个客户端没有改道登记，本地文件没有指纹记录时仍被拒绝
+    other = make_request(headers={"Range": "bytes=100-", "Cookie": "session=other"})
+    assert (await proxy_app.stream_track(other, guid)).status_code == 409
+    assert served == ["bytes=100-"]
+
+
+def test_policy_relay_registry_slides_expires_and_is_bounded(monkeypatch):
+    """改道登记：命中即续期，空闲超时后失效，超出上限淘汰最旧条目。"""
+    monkeypatch.setattr(proxy_app, "_DIRECT_POLICY_RELAY", OrderedDict())
+    monkeypatch.setattr(proxy_app, "_DIRECT_POLICY_RELAY_MAX", 2)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr("proxy.app.time.monotonic", lambda: clock["now"])
+    remember = proxy_app._remember_direct_policy_relay
+    relayed = proxy_app._direct_policy_relayed
+    remember("user-a", "online:lx:kg:1")
+    assert relayed("user-a", "online:lx:kg:1") is True
+    # 临近过期时命中会续期
+    clock["now"] += proxy_app._DIRECT_POLICY_RELAY_TTL_S - 1
+    assert relayed("user-a", "online:lx:kg:1") is True
+    clock["now"] += proxy_app._DIRECT_POLICY_RELAY_TTL_S - 1
+    assert relayed("user-a", "online:lx:kg:1") is True
+    # 空闲超过有效期后失效并清除
+    clock["now"] += proxy_app._DIRECT_POLICY_RELAY_TTL_S + 1
+    assert relayed("user-a", "online:lx:kg:1") is False
+    assert not proxy_app._DIRECT_POLICY_RELAY
+    for index in range(3):
+        remember(f"user-{index}", "online:lx:kg:1")
+    assert len(proxy_app._DIRECT_POLICY_RELAY) == 2
+    assert relayed("user-0", "online:lx:kg:1") is False
+    assert relayed("user-2", "online:lx:kg:1") is True

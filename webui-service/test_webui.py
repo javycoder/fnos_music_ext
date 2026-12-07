@@ -218,6 +218,10 @@ def test_config_view_merges_defaults(env_file):
         assert rj["values"]["FNMUSIC_NETEASE_DIRECT_PLAY"] == "false"
         assert rj["values"]["FNMUSIC_MUSICDL_DIRECT_PLAY"] == "false"
         assert rj["values"]["FNMUSIC_LX_DIRECT_PLAY"] == "false"
+        # 「允许 HTTP」默认关闭，属于热重载键
+        assert rj["values"]["FNMUSIC_DIRECT_ALLOW_HTTP"] == "false"
+        assert rj["schema"]["FNMUSIC_DIRECT_ALLOW_HTTP"]["kind"] == "bool"
+        assert rj["schema"]["FNMUSIC_DIRECT_ALLOW_HTTP"]["reload"] == "hot"
         # BASE_ENV 未启用 musicdl 且缺实验开关键：默认新版官方聚合
         assert rj["values"]["FNMUSIC_MUSICDL_OFFICIAL_SEARCH"] == "true"
         assert rj["schema"]["FNMUSIC_MUSICDL_OFFICIAL_SEARCH"]["kind"] == "bool"
@@ -320,6 +324,21 @@ def test_put_direct_play_keys_are_independent_hot_settings(env_file, svctl, comb
         assert svctl.calls == []
         values = webui.read_env()
         assert all(values[key] == str(value).lower() for key, value in expected.items())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_put_direct_allow_http_is_independent_hot_setting(env_file, svctl, enabled):
+    """「允许 HTTP」是独立热键：保存即写 .env，不触发音源进程重启。"""
+    with authed_client() as client:
+        assert client.get("/api/config").json()["values"]["FNMUSIC_DIRECT_ALLOW_HTTP"] == "false"
+        r = client.put("/api/config", json={"values": {"FNMUSIC_DIRECT_ALLOW_HTTP": enabled}})
+        assert r.status_code == 200
+        assert r.json()["changed"] == ["FNMUSIC_DIRECT_ALLOW_HTTP"]
+        assert r.json()["actions"] == []
+        assert svctl.calls == []
+        assert webui.read_env()["FNMUSIC_DIRECT_ALLOW_HTTP"] == str(enabled).lower()
+        view = client.get("/api/config").json()["values"]["FNMUSIC_DIRECT_ALLOW_HTTP"]
+        assert view == str(enabled).lower()
 
 
 def test_put_noop_returns_empty_change(env_file):
@@ -2531,7 +2550,10 @@ def test_experimental_features_are_grouped_under_dedicated_menu():
 
     direct = page("exp-direct")
     assert all(f'id="{element}"' in direct for element in
-               ("direct-netease", "direct-musicdl", "direct-lx"))
+               ("direct-netease", "direct-musicdl", "direct-lx", "direct-allow-http"))
+    # 「允许 HTTP」带问号帮助，说明关闭时 HTTP 直链改由 NAS 中转
+    assert 'data-help="direct-allow-http"' in direct
+    assert "NAS 中转" in html.split('data-help-id="direct-allow-http"', 1)[1].split("</template>", 1)[0]
     assert 'id="direct-netease"' not in page("search")
 
     musicdl_search = page("exp-musicdl-search")
