@@ -12028,6 +12028,8 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
             try:
                 response = serve_segment_sequence_with_range(
                     paths, request.headers.get("range"), "video/iso.segment")
+                if request.method == "HEAD":
+                    return Response(status_code=response.status_code, headers=dict(response.headers))
                 return pbc.protect_response(response, CONF["cache_dir"], hls_cache_rel)
             except OSError:
                 _on_hls_segment_failure(guid, sess)
@@ -12039,6 +12041,9 @@ async def track_hls(request: Request, guid: str, filename: str = "preset.m3u8"):
                 return Response(status_code=404)
             media = "audio/mp4" if filename == tc.INIT_NAME else "video/iso.segment"
             try:
+                if request.method == "HEAD":
+                    response = serve_file_with_range(path, request.headers.get("range"), media)
+                    return Response(status_code=response.status_code, headers=dict(response.headers))
                 fp = open(path, "rb")
                 size = os.fstat(fp.fileno()).st_size
                 rng = parse_http_range(request.headers.get("range"), size)

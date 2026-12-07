@@ -6,7 +6,10 @@ import asyncio
 import json
 import os
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 pc = importlib.import_module("proxy.playback_cache")
@@ -345,6 +348,33 @@ async def test_protect_response_marks_use_once_per_response(tmp_path, monkeypatc
     chunks = [chunk async for chunk in guarded.body_iterator]
     assert chunks == [b"a", b"", b"b"]
     assert len(calls) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("filename", ["00001.m4s", "tail-00001.m4s"])
+async def test_hls_head_reports_range_without_touching_playback_cache(tmp_path, monkeypatch, filename):
+    from proxy import app
+
+    fragment = tmp_path / "00001.m4s"
+    fragment.write_bytes(b"0123456789")
+    session = SimpleNamespace(directory=str(tmp_path), rendition="legacy")
+    monkeypatch.setattr(app, "_transcode_live", lambda _guid: session)
+    monkeypatch.setattr(app.tc, "lease_playback", lambda *_: None)
+    monkeypatch.setattr(app.tc, "wait_file", AsyncMock(return_value=str(fragment)))
+    monkeypatch.setattr(app.tc, "wait_tail_segments", AsyncMock(
+        return_value=[SimpleNamespace(filename=fragment.name)]))
+    uses = []
+    monkeypatch.setattr(pc, "record_use", lambda *args: uses.append(args))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app.app), base_url="http://local.test",
+    ) as client:
+        path = f"/music/api/v1/track/hls/online:kuwo:1/legacy__{filename}"
+        head = await client.head(path, headers={"Range": "bytes=2-4"})
+        assert head.status_code == 206 and head.headers["content-range"] == "bytes 2-4/10"
+        assert head.content == b"" and uses == []
+        get = await client.get(path, headers={"Range": "bytes=2-4"})
+        assert get.content == b"234" and len(uses) == 1
 
 
 @pytest.mark.anyio
