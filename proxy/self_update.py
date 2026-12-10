@@ -40,9 +40,18 @@ from proxy.version import get_version, read_release_channel, ui_version
 DEFAULT_GITHUB_REPO = "javycoder/fnos_music_ext"
 DEFAULT_GITEE_REPO = "javycoder/fnos_music_ext"
 DAEMON_SOCKET = "/var/run/com.trim.app.center.sock"
-FALLBACK_FAIL_MESSAGE = "下载失败，请到 GitHub 下载最新版本。"
+FALLBACK_FAIL_MESSAGE = "下载失败，未安装更新；请重试或选择手动下载。"
 GITHUB_RELEASE_PAGE = "https://github.com/javycoder/fnos_music_ext/releases"
+MAX_FPK_BYTES = 1024 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 900.0
 logger = logging.getLogger(__name__)
+
+
+class UpdateTargetError(ValueError):
+    def __init__(self, error_code: str, message: str):
+        super().__init__(message)
+        self.error_code = error_code
+        self.message = message
 
 DATA_BACKUP_ITEMS = (
     ".env",
@@ -57,7 +66,33 @@ DATA_BACKUP_ITEMS = (
     "album_registry.json",
     "bind_registry.json",
     "llm_usage.json",
+    "netease_login.sh",
 )
+
+
+def _trusted_release_url(url: str, tag: str, name: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return (
+        parsed.scheme == "https" and parsed.netloc == "github.com"
+        and parsed.path == f"/{DEFAULT_GITHUB_REPO}/releases/download/{tag}/{name}"
+        and not parsed.query and not parsed.fragment
+    )
+
+
+class _DownloadRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlsplit(newurl)
+        if (parsed.scheme != "https" or parsed.username or parsed.password
+                or parsed.port not in (None, 443) or parsed.hostname not in {
+                    "github.com", "release-assets.githubusercontent.com",
+                    "objects.githubusercontent.com", "github-releases.githubusercontent.com",
+                }):
+            raise ValueError("安装包重定向到不受信任的地址")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_download(req, timeout: float):
+    return urllib.request.build_opener(_DownloadRedirectHandler()).open(req, timeout=timeout)
 
 _TARGET_CACHE: dict[str, TargetSnapshot] = {}
 _ACTIVE_JOB: UpdateJob | None = None
@@ -184,11 +219,27 @@ def _read_job_state(job_dir: Path) -> UpdateJob | None:
 
 
 def get_capability() -> dict[str, Any]:
-    """Check whether the environment supports automated download and native upgrade."""
-    has_socket = os.path.exists(DAEMON_SOCKET)
+    """Report actual host prerequisites, not just the existence of a socket."""
+    reason = ""
+    code = ""
+    if os.name != "posix" or os.getuid() != 0:
+        code, reason = "HOST_PERMISSION_REQUIRED", "自动安装仅支持飞牛宿主机管理网关"
+    elif normalize_arch() not in ("amd64", "arm64"):
+        code, reason = "UNSUPPORTED_ARCH", "当前架构不支持应用内更新"
+    elif not shutil.which("systemd-run"):
+        code, reason = "WORKER_UNAVAILABLE", "缺少独立安装任务运行环境"
+    elif not os.path.exists(DAEMON_SOCKET):
+        code, reason = "DAEMON_UNAVAILABLE", "飞牛应用中心服务不可用"
+    else:
+        # CLI is a no-op for installed apps; the current RPC failed the isolated
+        # upgrade probe. Do not enable installation based on socket/route probes.
+        code, reason = "INSTALLER_UNVERIFIED", "当前系统的自动安装尚未通过完整升级验证，请在应用中心手动安装 FPK"
     return {
-        "allowed": True,
-        "native_upgrade": has_socket,
+        "allowed": not bool(code),
+        "native_upgrade": not bool(code),
+        "backend": "appcenter-rpc" if not code else "",
+        "error_code": code,
+        "reason": reason,
         "platform_machine": platform.machine(),
         "target_arch": normalize_arch(),
     }
@@ -199,12 +250,15 @@ def resolve_target(
     arch: str | None = None,
     http_getter: Callable[[str], dict[str, Any] | None] | None = None,
 ) -> TargetSnapshot | None:
-    """Fetch and align release metadata from Gitee and GitHub into an immutable target snapshot."""
+    """Resolve formal releases; Gitee mirrors metadata, never package attachments."""
     base = formal_version(tag)
     if not base:
         return None
     tag_str = f"v{base}"
     target_arch = normalize_arch(arch)
+    if target_arch not in ("amd64", "arm64"):
+        raise UpdateTargetError("UNSUPPORTED_ARCH", "当前架构不支持应用内更新")
+    failures: list[str] = []
 
     def default_http_get(url: str) -> dict[str, Any] | None:
         req = urllib.request.Request(
@@ -213,52 +267,68 @@ def resolve_target(
         )
         try:
             with urllib.request.urlopen(req, timeout=8.0) as resp:
-                if resp.status == 200:
-                    return json.loads(resp.read().decode("utf-8"))
-        except Exception:
-            return None
+                data = resp.read(2 * 1024 * 1024 + 1)
+                if len(data) > 2 * 1024 * 1024:
+                    failures.append("INVALID_METADATA")
+                    return None
+                return json.loads(data.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            failures.append("RELEASE_UNAVAILABLE" if exc.code == 404 else "METADATA_NETWORK_ERROR")
+        except (ValueError, UnicodeError):
+            failures.append("INVALID_METADATA")
+        except (OSError, urllib.error.URLError):
+            failures.append("METADATA_NETWORK_ERROR")
         return None
 
     fetch_json = http_getter or default_http_get
-
-    # Priority: 1. Gitee, 2. GitHub
-    gitee_url = f"https://gitee.com/api/v5/repos/{DEFAULT_GITEE_REPO}/releases/tags/{tag_str}"
     github_url = f"https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/tags/{tag_str}"
+    gitee_url = f"https://gitee.com/api/v5/repos/{DEFAULT_GITEE_REPO}/releases/tags/{tag_str}"
+    primary = None
+    saw_release = False
+    for source, url in (("github", github_url), ("gitee", gitee_url)):
+        raw = fetch_json(url)
+        if not isinstance(raw, dict):
+            continue
+        if source == "gitee":
+            # Current mirror releases contain GitHub links in their notes, not FPK attachments.
+            prefix = f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{tag_str}/"
+            links = re.findall(re.escape(prefix) + r"[A-Za-z0-9._-]+", str(raw.get("body") or ""))
+            assets = []
+            for link in dict.fromkeys(links):
+                name = link.rsplit("/", 1)[-1]
+                if name.endswith((".fpk", ".fpk.sha256")):
+                    assets.append({"name": name, "browser_download_url": link})
+            raw = dict(raw, assets=assets)
+        release = normalize_release(raw, "github")
+        if not release or release["formal_base"] != base:
+            failures.append("INVALID_METADATA")
+            continue
+        saw_release = True
+        primary = select_release_assets(release, target_arch)
+        if primary:
+            break
+    if not primary:
+        if saw_release:
+            raise UpdateTargetError("ASSET_NOT_FOUND", "正式发行中没有匹配且完整的安装包信息")
+        if "METADATA_NETWORK_ERROR" in failures:
+            raise UpdateTargetError("METADATA_NETWORK_ERROR", "获取更新信息失败，请检查网络后重试")
+        if "INVALID_METADATA" in failures:
+            raise UpdateTargetError("INVALID_METADATA", "更新信息格式或发布通道无效，未启动安装")
+        raise UpdateTargetError("RELEASE_UNAVAILABLE", "未找到该正式发行，请重新检查更新")
 
-    gitee_raw = fetch_json(gitee_url)
-    github_raw = fetch_json(github_url)
-
-    gitee_norm = normalize_release(gitee_raw, "gitee") if gitee_raw else None
-    github_norm = normalize_release(github_raw, "github") if github_raw else None
-
-    gitee_asset = select_release_assets(gitee_norm, target_arch) if gitee_norm else None
-    github_asset = select_release_assets(github_norm, target_arch) if github_norm else None
-
-    candidates: list[dict[str, Any]] = []
-    if gitee_asset and gitee_asset["formal_base"] == base:
-        candidates.append(gitee_asset)
-    if github_asset and github_asset["formal_base"] == base:
-        candidates.append(github_asset)
-
-    if not candidates:
-        return None
-
-    primary = candidates[0]
-    candidates = [
-        candidate for candidate in candidates
-        if candidate["install_version"] == primary["install_version"]
-        and candidate["asset_name"] == primary["asset_name"]
-    ]
     install_ver = primary["install_version"]
     asset_name = primary["asset_name"]
-
-    # Ensure candidate sha256 is reconciled if one source has it
+    if not _trusted_release_url(primary["download_url"], tag_str, asset_name):
+        raise UpdateTargetError("INVALID_METADATA", "安装包下载地址不属于可信发行来源")
+    if primary.get("sha256_url") and not _trusted_release_url(
+            primary["sha256_url"], tag_str, asset_name + ".sha256"):
+        raise UpdateTargetError("INVALID_METADATA", "安装包校验和地址无效")
     sha256 = primary.get("sha256") or ""
-    if not sha256:
-        for c in candidates:
-            if c.get("sha256"):
-                sha256 = c["sha256"]
-                break
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256) and not primary.get("sha256_url"):
+        raise UpdateTargetError("CHECKSUM_UNAVAILABLE", "发行缺少有效的 SHA256 校验信息，未启动安装")
+    if primary.get("size") is not None and not 0 < primary["size"] <= MAX_FPK_BYTES:
+        raise UpdateTargetError("INVALID_METADATA", "安装包大小无效或超过更新限制")
+    candidates = [primary]
 
     now = time.time()
     target_id = secrets.token_hex(16)
@@ -297,8 +367,8 @@ def _download_and_verify(
 ) -> tuple[bool, str]:
     """Download FPK file with incremental SHA256 computation and integrity checks."""
     url = candidate.get("download_url") or ""
-    if not url:
-        return False, "下载链接为空"
+    if not _trusted_release_url(url, target.tag, target.asset_name):
+        return False, "安装包下载地址不属于可信发行来源"
 
     part_path = dest_path.with_name(f"{dest_path.name}.{secrets.token_hex(4)}.part")
     hasher = hashlib.sha256()
@@ -314,27 +384,37 @@ def _download_and_verify(
         },
     )
 
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
+        if expected_size is not None and not 0 < expected_size <= MAX_FPK_BYTES:
+            return False, "安装包大小无效或超过限制"
+        if shutil.disk_usage(dest_path.parent).free < (expected_size or MAX_FPK_BYTES) + 64 * 1024 * 1024:
+            return False, "可用磁盘空间不足，未下载更新包"
+        with _open_download(req, timeout=30.0) as resp:
             if resp.status != 200:
                 return False, f"HTTP {resp.status}"
             content_length = resp.headers.get("Content-Length")
             total_size = int(content_length) if content_length and content_length.isdigit() else (expected_size or 0)
-
-            with open(part_path, "wb") as f:
+            if total_size > MAX_FPK_BYTES:
+                return False, "安装包超过大小限制"
+            with open(part_path, "xb") as f:
                 while True:
+                    if time.monotonic() - started > DOWNLOAD_TIMEOUT:
+                        raise TimeoutError("下载超时")
                     chunk = resp.read(65536)
                     if not chunk:
                         break
+                    downloaded += len(chunk)
+                    if downloaded > MAX_FPK_BYTES or (expected_size and downloaded > expected_size):
+                        raise ValueError("安装包超过声明大小或更新限制")
                     f.write(chunk)
                     hasher.update(chunk)
-                    downloaded += len(chunk)
                     if progress_cb:
                         progress_cb(downloaded, total_size)
-    except Exception as exc:
+    except (OSError, ValueError, urllib.error.URLError):
         if part_path.exists():
             part_path.unlink()
-        return False, f"下载网络异常: {exc}"
+        return False, "下载网络异常或安装包超过限制，请重试"
 
     if (expected_size and downloaded != expected_size) or (total_size and downloaded != total_size):
         if part_path.exists():
@@ -347,15 +427,17 @@ def _download_and_verify(
     sha256_url = candidate.get("sha256_url") or target.sha256_url
     if not expected_sha256 and sha256_url:
         try:
+            if not _trusted_release_url(sha256_url, target.tag, target.asset_name + ".sha256"):
+                raise ValueError("校验和地址无效")
             s_req = urllib.request.Request(
                 sha256_url,
                 headers={"User-Agent": "fnmusic-ext-self-update"},
             )
-            with urllib.request.urlopen(s_req, timeout=10.0) as s_resp:
+            with _open_download(s_req, timeout=10.0) as s_resp:
                 if s_resp.status == 200:
-                    s_text = s_resp.read().decode("utf-8").strip()
-                    m = re.search(r"([0-9a-fA-F]{64})", s_text)
-                    if m:
+                    s_text = s_resp.read(4097).decode("utf-8").strip()
+                    m = re.fullmatch(r"([0-9a-fA-F]{64})(?:\s+\*?([^\s]+))?", s_text)
+                    if m and (not m.group(2) or m.group(2) == target.asset_name):
                         expected_sha256 = m.group(1).lower()
         except Exception:
             pass
@@ -468,7 +550,11 @@ class NativeAppCenterClient:
         })
         if res.get("code") != 0:
             raise RuntimeError(f"查询升级信息失败: code {res.get('code')} {res.get('msg')}")
-        wizard_info = (res.get("data") or {}).get("wizardInfo") or {}
+        data = res.get("data") or {}
+        verification = data.get("packageVerification") or {}
+        if verification.get("requiresConfirmation") is True:
+            raise UpdateTargetError("INSTALL_CONFIRMATION_REQUIRED", "安装包需要在飞牛应用中心确认签名信息，未自动提交安装")
+        wizard_info = data.get("wizardInfo") or {}
         volume_id = wizard_info.get("installedVolumeID")
         if not isinstance(volume_id, int) or volume_id <= 0:
             raise RuntimeError("无法识别已安装应用存储卷")
@@ -529,6 +615,13 @@ def execute_job(job_dir: Path) -> int:
     job = _read_job_state(job_dir)
     if not job:
         return 1
+    capability = get_capability()
+    if not capability["native_upgrade"]:
+        job.status = "failed"
+        job.error_code = capability["error_code"]
+        job.message = capability["reason"]
+        _save_job_state(job_dir, job)
+        return 5
 
     snap = get_target_snapshot(job.target_id)
     if not snap:
@@ -608,8 +701,11 @@ def execute_job(job_dir: Path) -> int:
 
         job.phase = "installing"
         _save_job_state(job_dir, job)
-        volume_id = client.get_update_info("fnmusic-ext", staged_ver)
-        task_id = client.submit_update("fnmusic-ext", staged_ver, volume_id)
+        package_type = staged.get("packageType")
+        if package_type not in ("path", "fpk"):
+            raise RuntimeError("应用中心未返回支持的安装包类型")
+        volume_id = client.get_update_info("fnmusic-ext", staged_ver, package_type=package_type)
+        task_id = client.submit_update("fnmusic-ext", staged_ver, volume_id, package_type=package_type)
         job.daemon_task_id = task_id
         _save_job_state(job_dir, job)
 
@@ -657,6 +753,10 @@ def _start_update_job_locked(target_id: str) -> tuple[int, dict[str, Any]]:
     snap = get_target_snapshot(target_id)
     if not snap:
         return 409, {"ok": False, "error": "目标版本快照不存在或已过期，请重新检查更新"}
+
+    capability = get_capability()
+    if not capability["native_upgrade"]:
+        return 503, {"ok": False, "error_code": capability["error_code"], "error": capability["reason"]}
 
     active_job = get_active_job()
     if active_job and active_job.status in ("queued", "running"):

@@ -3603,10 +3603,27 @@ def test_self_update_direct_access_returns_501(env_file):
         r1 = client.get("/api/self-update")
         assert r1.status_code == 501
         assert "当前访问方式不支持自动更新" in r1.json()["error"]
+        assert r1.json()["error_code"] == "UNSUPPORTED_ENTRYPOINT"
 
         r2 = client.post("/api/self-update", json={"target_id": "a" * 32, "confirm": True})
         assert r2.status_code == 501
         assert "当前访问方式不支持自动更新" in r2.json()["error"]
+        assert r2.json()["error_code"] == "UNSUPPORTED_ENTRYPOINT"
+
+        r3 = client.get("/api/self-update/target?tag=v3.3.0")
+        assert r3.status_code == 501
+        assert r3.json()["error_code"] == "UNSUPPORTED_ENTRYPOINT"
+
+
+def test_self_update_direct_access_still_requires_admin(env_file):
+    with TestClient(webui.app) as client:
+        for method, path in (
+            ("GET", "/api/self-update"),
+            ("GET", "/api/self-update/target?tag=v3.3.0"),
+            ("POST", "/api/self-update"),
+        ):
+            response = client.request(method, path)
+            assert response.status_code == 403
 
 
 def test_hidden_toggled_elements_not_defeated_by_display():

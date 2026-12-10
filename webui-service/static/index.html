@@ -985,7 +985,7 @@
       <div class="update-changelog" id="update-modal-changelog"></div>
 
       <!-- 确认提示文本 -->
-      <div id="update-modal-prompt" class="update-prompt" hidden></div>
+      <div id="update-modal-prompt" class="update-prompt" role="status" aria-live="polite">准备中，正在检查自动安装能力与安装包…</div>
 
       <!-- 下载与安装进度条 -->
       <div id="update-modal-progress" class="update-progress-block" hidden>
@@ -1004,8 +1004,9 @@
 
       <div class="btn-row modal-actions">
         <button class="btn" id="update-cancel-btn">取消</button>
-        <button class="btn primary" id="update-install-btn" hidden>下载并安装</button>
-        <a class="btn primary" id="update-upgrade-btn" target="_blank" rel="noopener">升级</a>
+        <button class="btn" id="update-retry-btn" hidden>重新检查安装条件</button>
+        <button class="btn primary" id="update-install-btn" disabled>下载并安装</button>
+        <a class="btn" id="update-upgrade-btn" target="_blank" rel="noopener noreferrer">手动下载安装包（备用）</a>
       </div>
     </div>
   </div>

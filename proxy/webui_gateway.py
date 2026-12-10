@@ -44,6 +44,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 from proxy.fscheck import probe_dir_writable as _probe_dir_writable
 from proxy.self_update import (
+    UpdateTargetError,
     get_active_job,
     get_capability,
     get_job,
@@ -51,6 +52,7 @@ from proxy.self_update import (
     resolve_target,
     start_update_job,
 )
+from proxy.update_release import formal_version
 
 UPSTREAM = ("127.0.0.1", 8774)
 SOCK_NAME = "fnmusic-ext.sock"
@@ -690,8 +692,18 @@ def handle_self_update(client: socket.socket, head_raw: bytes, method: str, targ
                 raise ValueError("重复请求头")
             headers[key] = value.strip()
         if headers.get("x-trim-isadmin", "").lower() != "true":
-            client.sendall(_json_response(403, {"ok": False, "error": "仅管理员可执行更新"}))
+            client.sendall(_json_response(403, {
+                "ok": False, "error_code": "ADMIN_REQUIRED", "error": "仅管理员可执行更新",
+            }))
             return
+        if "transfer-encoding" in headers:
+            raise ValueError("不支持 Transfer-Encoding")
+        length = headers.get("content-length", "0")
+        if not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > SELF_UPDATE_MAX_BODY:
+            raise ValueError("Content-Length 无效")
+        initial_body = head_raw.partition(b"\r\n\r\n")[2]
+        if method == "GET" and (int(length) != 0 or initial_body):
+            raise ValueError("查询不允许请求体")
 
         prefix = "/app/fnmusic-ext"
         clean_target = target
@@ -712,30 +724,41 @@ def handle_self_update(client: socket.socket, head_raw: bytes, method: str, targ
             return
 
         if method == "GET" and path == SELF_UPDATE_ROOT + "/target":
-            params = parse_qs(query)
-            tag = params.get("tag", [""])[0].strip()
-            if not tag or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9]+|[a-z])?", tag):
-                client.sendall(_json_response(400, {"ok": False, "error": "缺少 tag 参数或格式不正确"}))
+            params = parse_qs(query, keep_blank_values=True)
+            tag_values = params.get("tag", [])
+            tag = tag_values[0].strip() if len(tag_values) == 1 else ""
+            if set(params) != {"tag"} or formal_version(tag) is None:
+                client.sendall(_json_response(400, {
+                    "ok": False, "error_code": "INVALID_TARGET",
+                    "error": "缺少 tag 参数或不是有效的正式版 tag",
+                }))
                 return
             try:
                 snap = resolve_target(tag)
                 if snap is None:
-                    client.sendall(_json_response(404, {"ok": False, "error": "未找到可用的正式版安装包"}))
+                    client.sendall(_json_response(404, {
+                        "ok": False, "error_code": "RELEASE_UNAVAILABLE",
+                        "error": "未找到可用的正式版安装包",
+                    }))
                     return
                 client.sendall(_json_response(200, {"ok": True, "target": snap.to_dict()}))
-            except ValueError as e:
-                client.sendall(_json_response(404, {"ok": False, "error": str(e)}))
-            except Exception as e:
-                client.sendall(_json_response(503, {"ok": False, "error": f"解析更新目标失败: {e}"}))
+            except UpdateTargetError as exc:
+                client.sendall(_json_response(503, {
+                    "ok": False, "error_code": exc.error_code, "error": exc.message,
+                }))
+            except Exception:
+                client.sendall(_json_response(503, {
+                    "ok": False, "error_code": "RELEASE_UNAVAILABLE",
+                    "error": "解析更新目标失败，请稍后重试或手动下载安装包",
+                }))
             return
 
         if method == "POST" and path == SELF_UPDATE_ROOT:
-            if "transfer-encoding" in headers:
-                raise ValueError("不支持 Transfer-Encoding")
-            length = headers.get("content-length", "0")
-            if not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > SELF_UPDATE_MAX_BODY:
-                raise ValueError("Content-Length 无效")
-            body = head_raw.split(b"\r\n\r\n", 1)[1][:int(length)]
+            if query:
+                raise ValueError("更新请求不允许查询参数")
+            if len(initial_body) > int(length):
+                raise ValueError("请求体长度不匹配")
+            body = initial_body
             deadline = time.monotonic() + CONNECT_TIMEOUT
             while len(body) < int(length):
                 remaining = deadline - time.monotonic()
@@ -772,11 +795,15 @@ def handle_self_update(client: socket.socket, head_raw: bytes, method: str, targ
             return
 
         client.sendall(_json_response(404, {"ok": False, "error": "未知自更新接口"}))
-    except (ValueError, UnicodeError) as exc:
-        client.sendall(_json_response(400, {"ok": False, "error": str(exc)}))
-    except Exception as exc:
+    except (ValueError, UnicodeError):
+        client.sendall(_json_response(400, {
+            "ok": False, "error_code": "INVALID_REQUEST", "error": "自更新请求无效",
+        }))
+    except Exception:
         try:
-            client.sendall(_json_response(500, {"ok": False, "error": f"自更新网关处理失败: {exc}"}))
+            client.sendall(_json_response(500, {
+                "ok": False, "error_code": "SELF_UPDATE_UNAVAILABLE", "error": "自更新网关处理失败",
+            }))
         except OSError:
             pass
     finally:
