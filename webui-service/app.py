@@ -252,7 +252,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LLM_API_KEY": {"kind": "secret", "default": "", "group": "llm", "reload": "hot", "label": "API Key"},
     "FNMUSIC_LLM_MODEL": {"kind": "str", "default": "gpt-4o-mini", "group": "llm", "reload": "hot", "label": "模型"},
     "FNMUSIC_LLM_PROTOCOL": {"kind": "enum", "values": ["chat", "responses"], "default": "chat", "group": "llm", "reload": "hot", "label": "接口协议"},
-    "FNMUSIC_LLM_TIMEOUT_S": {"kind": "float", "default": "20", "min": 5, "max": 60, "step": "any", "group": "llm", "reload": "hot", "label": "单次请求超时（秒）"},
+    "FNMUSIC_LLM_TIMEOUT_S": {"kind": "float", "default": "60", "min": 5, "max": 60, "step": "any", "group": "llm", "reload": "hot", "label": "单次请求超时（秒）"},
     "FNMUSIC_LLM_MAX_TOKENS": {"kind": "int", "default": "8192", "min": 256, "max": 131072, "group": "llm", "reload": "hot", "label": "单次输出上限（token）"},
     "FNMUSIC_LLM_DAILY_TOKEN_LIMIT": {"kind": "int", "default": "1000000", "min": 0, "max": 1000000000, "group": "llm", "reload": "hot", "label": "每日 token 上限（0=不限制）"},
     "FNMUSIC_LLM_EXTRA_BODY": {"kind": "str", "default": "", "group": "llm", "reload": "hot", "label": "附加请求参数（JSON 对象）"},

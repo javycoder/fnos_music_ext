@@ -4462,11 +4462,30 @@ test("搜索结果显示来源：HTML 结构、默认勾选、标脏提交与旧
 test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后端兼容", async () => {
   const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
   const llmSection = html.split('id="page-llm"')[1].split("</section>")[0];
-  assert.ok(llmSection.includes('id="llm-timeout"'), "大模型页应包含 #llm-timeout 输入框");
+  assert.ok(llmSection.includes('id="llm-timeout" type="number" min="5" max="60" step="any" value="60"'), "大模型超时默认 60 秒，范围仍为 5–60 秒");
   assert.ok(llmSection.includes('id="llm-test"'), "大模型页应包含 #llm-test 测试按钮");
   assert.ok(llmSection.includes('id="llm-test-report"'), "大模型页应包含 #llm-test-report 报告区");
   const help = html.match(/<template data-help-id="llm">[\s\S]*?<\/template>/);
   assert.ok(help && help[0].includes("5–60 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
+  assert.ok(help[0].includes("默认 60 秒") && help[0].includes("默认 120 秒"), "帮助应说明新的单次超时与构建总预算");
+
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: {},
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+  });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#llm-timeout").value, "60");
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 60);
+
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: { FNMUSIC_LLM_TIMEOUT_S: "20" },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+  });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#llm-timeout").value, "20");
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 20);
 
   reset();
   enqueue("/app/fnmusic-ext/api/config", {

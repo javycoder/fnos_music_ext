@@ -3785,17 +3785,17 @@ def test_search_show_source_defaults_and_saves(env_file):
 
 
 def test_llm_timeout_schema_roundtrip_and_rejects_invalid(env_file):
-    """Issue #167：FNMUSIC_LLM_TIMEOUT_S 属于 llm 分组热重载，范围 5–60 秒、默认 20 秒。"""
+    """Issue #167：FNMUSIC_LLM_TIMEOUT_S 属于 llm 分组热重载，范围 5–60 秒、默认 60 秒。"""
     with authed_client() as client:
         view = client.get("/api/config").json()
-        assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "20"
+        assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "60"
         spec = view["schema"]["FNMUSIC_LLM_TIMEOUT_S"]
         assert spec["kind"] == "float"
         assert spec["group"] == "llm"
         assert spec["reload"] == "hot"
         assert spec["min"] == 5 and spec["max"] == 60
 
-        for raw, expected in [(5, "5.0"), (35.5, "35.5"), ("60", "60.0")]:
+        for raw, expected in [(5, "5.0"), (20, "20.0"), (35.5, "35.5"), ("60", "60.0")]:
             saved = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": raw}})
             assert saved.status_code == 200, saved.json()
             assert client.get("/api/config").json()["values"]["FNMUSIC_LLM_TIMEOUT_S"] == expected
@@ -3805,6 +3805,16 @@ def test_llm_timeout_schema_roundtrip_and_rejects_invalid(env_file):
             bad_resp = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": bad}})
             assert bad_resp.status_code == 400, bad
             assert env_file.read_bytes() == before
+
+
+def test_llm_timeout_preserves_saved_value(env_file):
+    env_file.write_text(BASE_ENV + "FNMUSIC_LLM_TIMEOUT_S='20.0'\n", encoding="utf-8")
+    before = env_file.read_bytes()
+    with authed_client() as client:
+        view = client.get("/api/config").json()
+    assert view["schema"]["FNMUSIC_LLM_TIMEOUT_S"]["default"] == "60"
+    assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "20.0"
+    assert env_file.read_bytes() == before
 
 
 def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeypatch):

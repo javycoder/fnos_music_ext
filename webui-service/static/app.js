@@ -909,7 +909,7 @@ function applyConfigToForm() {
   const hasLlmTimeout = Boolean(configSchema.FNMUSIC_LLM_TIMEOUT_S);
   if ($("#llm-timeout")) {
     $("#llm-timeout").disabled = !hasLlmTimeout;
-    $("#llm-timeout").value = v.FNMUSIC_LLM_TIMEOUT_S ?? "20";
+    $("#llm-timeout").value = v.FNMUSIC_LLM_TIMEOUT_S ?? "60";
   }
   $("#llm-max-tokens").value = v.FNMUSIC_LLM_MAX_TOKENS || "8192";
   $("#llm-daily-limit").value = v.FNMUSIC_LLM_DAILY_TOKEN_LIMIT ?? "1000000";
