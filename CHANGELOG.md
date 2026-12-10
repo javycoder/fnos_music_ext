@@ -5,6 +5,11 @@
 
 ## [Unreleased]
 
+### 安装与维护
+- 三种安装包的区别见 [我该选择哪一个安装包？](https://github.com/javycoder/fnos_music_ext/blob/main/docs/INSTALL.md#which-fpk)。
+- 通用安装包的现场构建提速：静态 FFmpeg 优先从国内 CDN 下载，下载源连不上或过慢时约 20 秒内自动换下一个源，并支持断点续传；FFmpeg 与 Node 的下载物留在本机 Docker 构建缓存里，之后的升级不必重复下载。全部下载源失败时仍回退发行版包。
+- 新增 `FNMUSIC_FFMPEG_MIRRORS`：FFmpeg 下载源不可用时可自行指定，写入 `.env` 即可，无需等待更新。
+
 ## [3.4.0a] - 2026-12-07
 
 本版本为预发布版本，供试用和反馈；需要稳定使用时请选择正式版。
