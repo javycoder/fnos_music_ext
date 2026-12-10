@@ -269,18 +269,24 @@ class FakeLxServerClient:
             "supportedSources": ["kw", "wy"],
         }
 
-    async def set_source_enabled(self, target_id_or_name: str, enabled: bool) -> bool:
+    async def set_source_enabled(
+        self, target_id_or_name: str, enabled: bool, *, automatic: bool = False,
+    ) -> bool:
         """多源叠加语义：只改目标源启用态，不动其他源。目标不存在返回 False。
 
         与真实客户端契约对齐：已启用且初始化成功的源重复启用是幂等操作，
-        不重复下发 toggle（避免触发上游全组重载）。"""
+        不重复下发 toggle（避免触发上游全组重载）。``automatic``（启动恢复）
+        遇到启动失败后已自动改为未激活的源时同样不重新激活。"""
         target = self._find(target_id_or_name)
         if not target:
             return False
         if enabled and target.get("enabled") and target.get("status") == "success":
             return True
+        if enabled and automatic and target.get("auto_disabled"):
+            return True
         target["enabled"] = bool(enabled)
         if enabled:
+            target.pop("auto_disabled", None)
             # 模拟上游初始化完成（真实实现需要轮询等待，这里立即置终态）
             target["status"] = "success"
         self.toggle_calls.append((target["id"], bool(enabled)))
@@ -301,7 +307,7 @@ class FakeLxServerClient:
             self.sources = ordered
         return {"success": True}
 
-    async def toggle_custom_source(self, source_id: str, enable: bool) -> bool:
+    async def toggle_custom_source(self, source_id: str, enable: bool, *, automatic: bool = False) -> bool:
         target = self._find(source_id)
         if not target:
             raise RuntimeError("源不存在")
@@ -367,7 +373,7 @@ class FakeSourceRuntimeManager:
         return dict(self.record)
 
     async def set_enabled(
-        self, source_id: str, enabled: bool, *, deadline: float
+        self, source_id: str, enabled: bool, *, deadline: float, automatic: bool = False,
     ) -> bool:
         self.toggle_calls.append((source_id, bool(enabled)))
         failure = self.failures.get("enable")

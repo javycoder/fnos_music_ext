@@ -433,6 +433,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .lx-cpu-alert:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .lx-cpu-alert-label { color: var(--err); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .lx-item-url { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lx-item-note { font-size: 12px; color: var(--warn); line-height: 1.5; overflow-wrap: anywhere; }
 .lx-item-btns { display: flex; align-items: center; gap: 8px; flex: none; }
 #lx-source-order-card.is-disabled .lx-order-item { pointer-events: none; touch-action: none; opacity: .7; }
 .lx-order-item {
@@ -677,6 +678,7 @@ body.is-public-reordering #public-selected .public-selected {
   max-width: min(90vw, 560px); box-shadow: var(--shadow-lg); line-height: 1.5;
 }
 .toast.ok { background: var(--ok); color: var(--on-accent); }
+.toast.warn { background: var(--warn); color: var(--on-accent); }
 .toast.fail { background: var(--err); color: var(--on-accent); }
 
 /* hidden 兜底：类规则里的 display 会压过 UA 的 [hidden]，逐类补回 */

@@ -318,6 +318,214 @@ def test_disabled_source_reports_stopped_without_fake_zero():
     assert usage["abnormal"] is False
 
 
+# ------------------------------------------------ 启动失败自动改为未激活
+def _startup_manager(tmp_path, monkeypatch, records):
+    """按给定记录落盘的管理器；启动过程由各测试替换。"""
+    manager = sr.SourceRuntimeManager(
+        source_root=tmp_path / "sources", lxserver_dir=tmp_path / "missing")
+    root = manager.source_dir
+    root.mkdir(parents=True)
+    for record in records:
+        (root / record["id"]).write_text(
+            f"/*!\n * @name {record['name']}\n */\n", encoding="utf-8")
+    (root / "sources.json").write_text(json.dumps(records), encoding="utf-8")
+    monkeypatch.setattr(manager, "_check_node", lambda: None)
+    return manager
+
+
+def _rows_by_id(rows):
+    return {row["id"]: row for row in rows}
+
+
+@pytest.mark.parametrize("failure, code", [
+    (sr.SourceResolveTimeout(), "resolve_timeout"),
+    (TimeoutError(), "source_init_timeout"),
+    (sr.SourceInitializationFailed("initialization_failed"), "initialization_failed"),
+    (sr.SourceUnsafeVmRequired(), "unsafe_vm_required"),
+    (sr.SourceInitializationFailed("source_file_missing"), "source_file_missing"),
+    (FileNotFoundError("gone.js"), "source_file_missing"),
+])
+def test_startup_script_failure_marks_only_that_source_inactive(tmp_path, monkeypatch, failure, code):
+    records = [
+        {"id": "slow.js", "name": "Slow", "enabled": True},
+        {"id": "good.js", "name": "Good", "enabled": True},
+    ]
+    manager = _startup_manager(tmp_path, monkeypatch, records)
+
+    async def fake_start(record, *, deadline, script=None):
+        if record["id"] == "slow.js":
+            raise failure
+        runtime = _FakeRuntime(runtime_id="run-good")
+        manager._runtimes[record["id"]] = runtime
+        return runtime
+
+    monkeypatch.setattr(manager, "_start_record", fake_start)
+    seen = {}
+
+    async def run():
+        await manager.start()
+        seen.update(_rows_by_id(await manager.list_sources()))
+        await manager.close()
+
+    asyncio.run(run())
+    rows = seen
+    # 失败的源就是普通的“未激活”，其它源照常运行
+    assert (rows["slow.js"]["enabled"], rows["slow.js"]["process_state"]) == (False, "disabled")
+    assert rows["slow.js"]["auto_disabled"]["code"] == code
+    assert abs(rows["slow.js"]["auto_disabled"]["at"] - time.time()) < 60
+    assert rows["good.js"]["enabled"] is True and "auto_disabled" not in rows["good.js"]
+    saved = _rows_by_id(_stored_records(manager))
+    assert (saved["slow.js"]["enabled"], saved["slow.js"]["auto_disabled"]["code"]) == (False, code)
+    assert saved["good.js"]["enabled"] is True
+
+
+@pytest.mark.parametrize("failure, code", [
+    (sr.SourceInitializationFailed("node_not_found"), "node_not_found"),
+    (sr.SourceInitializationFailed("lxserver_runtime_missing"), "lxserver_runtime_missing"),
+    (sr.SourceInitializationFailed("uncaught_exception"), "uncaught_exception"),
+    (sr.SourceProcessUnavailable("source_process_stop_failed"), "source_process_stop_failed"),
+    (OSError("spawn failed"), "initialization_failed"),
+])
+def test_startup_environment_failure_keeps_source_enabled(tmp_path, monkeypatch, failure, code):
+    records = [{"id": "one.js", "name": "One", "enabled": True}]
+    manager = _startup_manager(tmp_path, monkeypatch, records)
+    before = (manager.source_dir / "sources.json").read_bytes()
+
+    async def fake_start(record, *, deadline, script=None):
+        raise failure
+
+    monkeypatch.setattr(manager, "_start_record", fake_start)
+    seen = {}
+
+    async def run():
+        await manager.start()
+        seen.update(_rows_by_id(await manager.list_sources()))
+        assert manager._started is True
+
+    asyncio.run(run())
+    # 运行环境问题：保持激活并显示错误，修复环境后重启即可恢复
+    row = seen["one.js"]
+    assert (row["enabled"], row["status"], row["error"]) == (True, "failed", code)
+    assert "auto_disabled" not in row
+    assert (manager.source_dir / "sources.json").read_bytes() == before
+
+
+def test_startup_deactivation_write_failure_keeps_source_enabled(tmp_path, monkeypatch):
+    records = [{"id": "one.js", "name": "One", "enabled": True}]
+    manager = _startup_manager(tmp_path, monkeypatch, records)
+    before = (manager.source_dir / "sources.json").read_bytes()
+
+    async def fake_start(record, *, deadline, script=None):
+        raise sr.SourceResolveTimeout()
+
+    monkeypatch.setattr(manager, "_start_record", fake_start)
+    monkeypatch.setattr(manager, "_save_records", lambda records: (_ for _ in ()).throw(OSError("disk full")))
+    seen = {}
+
+    async def run():
+        await manager.start()
+        seen.update(_rows_by_id(await manager.list_sources()))
+        assert manager._started is True
+
+    asyncio.run(run())
+    # 写不进去时保持原状，下次启动再试
+    assert seen["one.js"]["enabled"] is True and "auto_disabled" not in seen["one.js"]
+    assert (manager.source_dir / "sources.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("init_timeout, expected", [(15.0, 6.0), (3.0, 3.0)])
+def test_startup_wait_is_shorter_than_manual_activation(tmp_path, monkeypatch, init_timeout, expected):
+    records = [{"id": "one.js", "name": "One", "enabled": True}]
+    manager = _startup_manager(tmp_path / str(init_timeout), monkeypatch, records)
+    manager.init_timeout_s = init_timeout
+    budgets = []
+
+    async def fake_start(record, *, deadline, script=None):
+        budgets.append(deadline - time.monotonic())
+        runtime = _FakeRuntime()
+        manager._runtimes[record["id"]] = runtime
+        return runtime
+
+    monkeypatch.setattr(manager, "_start_record", fake_start)
+
+    async def run():
+        await manager.start()
+        await manager.close()
+
+    asyncio.run(run())
+    assert expected - 0.5 < budgets[0] <= expected
+    assert sr.STARTUP_INIT_TIMEOUT_S < sr.DEFAULT_INIT_TIMEOUT_S
+
+
+def test_marked_source_stays_inactive_until_explicit_activation(tmp_path, monkeypatch):
+    marker = {"code": "resolve_timeout", "at": 1.0}
+    records = [
+        {"id": "slow.js", "name": "Slow", "enabled": False, "auto_disabled": marker},
+        {"id": "good.js", "name": "Good", "enabled": True},
+    ]
+    manager = _startup_manager(tmp_path, monkeypatch, records)
+    started = []
+
+    async def fake_start(record, *, deadline, script=None):
+        started.append(record["id"])
+        runtime = _FakeRuntime(runtime_id=f"run-{record['id']}")
+        manager._runtimes[record["id"]] = runtime
+        return runtime
+
+    monkeypatch.setattr(manager, "_start_record", fake_start)
+
+    async def run():
+        await manager.start()
+        # 再次启动：已改为未激活的源不再拖住启动
+        assert started == ["good.js"]
+        # 启动恢复发起的激活：保持未激活，也不算失败
+        assert await manager.set_enabled(
+            "slow.js", True, deadline=time.monotonic() + 5, automatic=True) is True
+        assert started == ["good.js"]
+        row = _rows_by_id(await manager.list_sources())["slow.js"]
+        assert (row["enabled"], row["auto_disabled"]) == (False, marker)
+        # 用户显式激活：正常拉起，并清除“启动失败”的原因
+        assert await manager.set_enabled("slow.js", True, deadline=time.monotonic() + 5) is True
+        assert started == ["good.js", "slow.js"]
+        row = _rows_by_id(await manager.list_sources())["slow.js"]
+        assert row["enabled"] is True and "auto_disabled" not in row
+        await manager.close()
+
+    asyncio.run(run())
+    assert "auto_disabled" not in _stored_records(manager)[0]
+
+
+def test_manual_deactivation_clears_startup_marker(tmp_path, monkeypatch):
+    marker = {"code": "resolve_timeout", "at": 1.0}
+    records = [{"id": "one.js", "name": "One", "enabled": True, "auto_disabled": marker}]
+    manager = _startup_manager(tmp_path, monkeypatch, records)
+
+    async def run():
+        assert await manager.set_enabled("one.js", False, deadline=time.monotonic() + 5) is True
+
+    asyncio.run(run())
+    saved = _stored_records(manager)[0]
+    assert saved["enabled"] is False and "auto_disabled" not in saved
+
+
+def test_replace_clears_startup_marker_of_old_script(tmp_path, monkeypatch):
+    manager = _stored_manager(tmp_path, enabled=False)
+    records = _stored_records(manager)
+    records[0]["auto_disabled"] = {"code": "resolve_timeout", "at": 1.0}
+    manager._save_records(records)
+    _stub_probe(monkeypatch, manager)
+
+    async def run():
+        return await manager.upload_source(
+            "One.js", _NEW_SCRIPT, deadline=time.monotonic() + 5, replace_existing=True)
+
+    result = asyncio.run(run())
+    assert (result["replaced"], result["enabled"]) == (True, False)
+    # 脚本已换成新版本：旧脚本留下的原因不再显示，但仍要显式激活才会运行
+    saved = _stored_records(manager)[0]
+    assert saved["enabled"] is False and "auto_disabled" not in saved
+
+
 # ------------------------------------------------ 同名源就地更新（issue #158）
 # 源 ID 由 @name 派生，小写 one 对应已存的 one.js
 _OLD_SCRIPT = "/*!\n * @name one\n * @version 1.0.0\n */\n// old\n"

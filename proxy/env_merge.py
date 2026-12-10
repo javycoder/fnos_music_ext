@@ -177,27 +177,48 @@ def quote_env_value(value: str) -> str:
     return "'" + escape_single_quoted(value) + "'"
 
 
-def parse_env_file(path: str | Path, *, strict: bool = False) -> "tuple[list[tuple[str, str]], list[str]]":
-    """解析 .env 文件。
-
-    返回 (kv_list, other_lines)：kv_list 为按出现顺序的 (key, value) 元组，
-    other_lines 为注释/空行等非赋值行（仅记录内容，位置信息不保留）。
-    """
-    kv: list[tuple[str, str]] = []
+def parse_env_text(text: str) -> "tuple[list[tuple[str, str]], list[str]]":
+    """解析 .env 文本，规则与 parse_env_file 一致。"""
+    kv: "list[tuple[str, str]]" = []
     others: list[str] = []
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        if strict:
-            raise
-        return kv, others
-    for line in text.splitlines():
+    for line in str(text or "").splitlines():
         m = _LINE_RE.match(line)
         if m:
             kv.append((m.group(1), unquote_env_value(m.group(2))))
         elif line.strip():
             others.append(line.rstrip())
     return kv, others
+
+
+def parse_env_file(path: str | Path, *, strict: bool = False) -> "tuple[list[tuple[str, str]], list[str]]":
+    """解析 .env 文件。
+
+    返回 (kv_list, other_lines)：kv_list 为按出现顺序的 (key, value) 元组，
+    other_lines 为注释/空行等非赋值行（仅记录内容，位置信息不保留）。
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        if strict:
+            raise
+        return [], []
+    return parse_env_text(text)
+
+
+def replace_env_value(text: str, key: str, value: str) -> "tuple[str, bool]":
+    """把 .env 文本中 key 的第一处赋值行换成 value，其余行（含注释、顺序）原样保留。
+
+    识别规则与 parse_env_text 相同；文本里没有该键时不改动，返回 (原文, False)。
+    """
+    lines = str(text or "").splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        body = line.rstrip("\r\n")
+        match = _LINE_RE.match(body)
+        if not match or match.group(1) != key:
+            continue
+        lines[index] = f"{key}={quote_env_value(value)}" + line[len(body):]
+        return "".join(lines), True
+    return text, False
 
 
 TRUTHY = {"true", "1", "yes", "on"}

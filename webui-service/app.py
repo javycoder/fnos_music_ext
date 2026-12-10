@@ -618,6 +618,9 @@ def preview_reconcile_after_save(keep_musicbox: bool = False, keep_netease: bool
 
 # ---------------------------------------------------------- 洛雪链路就绪保障 --
 LX_READY_TIMEOUT = 30.0
+# 保存配置等待洛雪链路就绪的上限：服务首次启动要等完脚本的启动超时（6 秒）
+# 并把自动改为未激活的源同步进配置，12 秒会在这一步误报不可连接。
+LX_SAVE_READY_TIMEOUT = 20.0
 # 已在跑或正在起来的进程不再重复 start（supervisorctl 会报 already started）
 _LX_RUNNING_STATES = ("RUNNING", "STARTING", "BACKOFF")
 _lx_ready_lock = asyncio.Lock()
@@ -1036,6 +1039,23 @@ def _dumps_lx_list(items: list[dict]) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
 
+def _lx_auto_disabled(snapshot: object) -> list[dict]:
+    """归一化「启动失败后自动改为未激活」的源列表；旧服务响应没有这一项。"""
+    entries = []
+    raw = snapshot.get("auto_disabled") if isinstance(snapshot, dict) else None
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict) or not (entry.get("id") or entry.get("url")):
+            continue
+        entries.append({
+            "id": str(entry.get("id") or ""),
+            "name": str(entry.get("name") or ""),
+            "url": str(entry.get("url") or ""),
+            "code": str(entry.get("code") or ""),
+            "at": entry.get("at") if isinstance(entry.get("at"), (int, float)) else 0,
+        })
+    return entries
+
+
 def _lx_source_snapshot(snapshot: dict, *, unavailable: bool = False, error: str = "") -> dict:
     """旧服务响应保守归一化；只有明确 success 才算源已初始化。"""
     result = dict(snapshot)
@@ -1055,6 +1075,7 @@ def _lx_source_snapshot(snapshot: dict, *, unavailable: bool = False, error: str
              else "unconfigured")
     result.update(sources=sources, initialized=bool(ready), ready_count=ready,
                   failed_count=failed, pending_count=pending,
+                  auto_disabled=_lx_auto_disabled(snapshot),
                   state="unavailable" if unavailable else snapshot.get("state") or state)
     if error:
         result["error"] = error
@@ -1949,7 +1970,8 @@ class _SaveSnapshotError(ValueError):
         self.stage = stage
 
 
-async def _save_lx_snapshot(request: Request, seconds: float = 3.0) -> list[dict]:
+async def _save_lx_state(request: Request, seconds: float = 3.0) -> tuple[list[dict], list[dict]]:
+    """洛雪运行状态：已启用的源，以及启动失败后自动改为未激活的源。"""
     code, payload = await _save_lx_http(request, "GET", "/api/v1/source?read_only=true", seconds=seconds)
     if code != 200 or payload.get("ok") is not True:
         data = payload.get("data") or {}
@@ -1961,6 +1983,11 @@ async def _save_lx_snapshot(request: Request, seconds: float = 3.0) -> list[dict
     if not isinstance(sources, list) or any(
             not isinstance(s, dict) or not (s.get("id") or s.get("url")) for s in sources):
         raise ValueError("洛雪运行状态格式异常")
+    return sources, _lx_auto_disabled(data)
+
+
+async def _save_lx_snapshot(request: Request, seconds: float = 3.0) -> list[dict]:
+    sources, _ = await _save_lx_state(request, seconds)
     return sources
 
 
@@ -1989,17 +2016,43 @@ async def _save_lx_updates(request: Request, before: dict, updates: dict,
                                       str(updates.get("LX_SOURCE_URL", before.get("LX_SOURCE_URL")) or ""))
     else:
         items = [dict(i) for i in old_items]
-    if (list_supplied or legacy_url) and not any(i.get("active") for i in items):
-        saved_inactive = bool(old_items) and all(i.get("active") is False for i in old_items)
-        if not saved_inactive:
-            return JSONResponse(status_code=400, content={"ok": False, "error": "请至少激活一个洛雪源"})
+    saved_inactive = bool(old_items) and all(i.get("active") is False for i in old_items)
+    # 提交时仍按“已激活”、而运行状态已是启动失败自动改为未激活的源：页面打开后
+    # 配置被启动流程改过，不再重试激活，按运行状态落为未激活。
+    stale_active = [
+        item for item in items
+        if item.get("active") and old_by_url.get(item["url"], {}).get("active")
+    ] if list_supplied or legacy_url else []
+    no_active = (list_supplied or legacy_url) and not any(i.get("active") for i in items)
+    if no_active and not saved_inactive and not stale_active:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "请至少激活一个洛雪源"})
     try:
-        sources = await _save_lx_snapshot(request, _save_remaining(3.0))
+        sources, auto_disabled = await _save_lx_state(request, _save_remaining(3.0))
     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
         return JSONResponse(status_code=503, content={
             "ok": False, "category": "service_unavailable",
             "stage": getattr(exc, "stage", "webui_to_lxmusic"),
             "error": f"无法读取洛雪运行状态，未改动配置：{redact(str(exc))}"})
+    # 运行时里它们已是未激活，不必再发停用请求；停用还会抹掉“启动失败”的原因。
+    forced_off: set[str] = set()
+    for item in stale_active:
+        target = _saved_source_target(auto_disabled, item)
+        if not target:
+            continue
+        forced_off.add(item["url"])
+        item["active"] = False
+        source = item.get("name") or item["url"]
+        actions.append({"kind": "lx_activate", "op": "deactivate", "source": source, "url": item["url"],
+                        "ok": True, "auto_disabled": True})
+        warnings.append({
+            "source": source, "url": item["url"], "message": "启动失败，已自动改为未激活",
+            "category": "runtime", "auto_disabled": True, "saved_active": False,
+            "reason": ("startup_timeout" if target.get("code") in ("resolve_timeout", "source_init_timeout")
+                       else "startup_failed"),
+            "code": target.get("code") or "",
+        })
+    if no_active and not saved_inactive and not forced_off:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "请至少激活一个洛雪源"})
     operation_deadline = _config_save_deadline.get() - min(5.0, CONFIG_SAVE_TIMEOUT * 0.15)
     desired = {i["url"]: i for i in items}
     confirmed_targets = {i["url"]: _saved_source_target(sources, i) for i in items}
@@ -2007,7 +2060,7 @@ async def _save_lx_updates(request: Request, before: dict, updates: dict,
     if list_supplied or legacy_url:
         # 用户取消项优先；未变且已就绪的源不重复激活、不重新下载。
         for url, item in old_by_url.items():
-            if item.get("active") and not desired.get(url, {}).get("active"):
+            if url not in forced_off and item.get("active") and not desired.get(url, {}).get("active"):
                 jobs.append((desired.get(url, dict(item)), False))
         for item in items:
             target = _saved_source_target(sources, item)
@@ -2219,7 +2272,7 @@ async def _save_config(body: ConfigBody, request: Request, result: dict):
     warnings = result["warnings"]
     # 服务准备、源操作、收尾共用同一个保存期限。
     if lx_provider:
-        ready = await _lx_ensure_ready(request, timeout=_save_remaining(min(12.0, LX_READY_TIMEOUT)),
+        ready = await _lx_ensure_ready(request, timeout=_save_remaining(LX_SAVE_READY_TIMEOUT),
                                        preview=current_provider(before) != "lxmusic")
         if not ready["ok"]:
             return JSONResponse(content={"ok": False, "error": ready["error"],

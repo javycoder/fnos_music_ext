@@ -1117,8 +1117,14 @@ class LxServerClient:
 
     @serialize_source_operation
     @log_lxserver_transport_errors("toggle")
-    async def toggle_custom_source(self, source_id: str, enable: bool) -> bool:
-        """启用或禁用某音源（lxserver 端点键名为 enabled）。"""
+    async def toggle_custom_source(
+        self, source_id: str, enable: bool, *, automatic: bool = False,
+    ) -> bool:
+        """启用或禁用某音源（lxserver 端点键名为 enabled）。
+
+        ``automatic`` 只对运行时管理客户端有意义（启动恢复不重试已自动改为
+        未激活的源）；直连 lxserver 时没有这项状态，照常切换。
+        """
         client = await self.get_client()
         resp = await client.post(
             "/api/custom-source/toggle",
@@ -1194,7 +1200,9 @@ class LxServerClient:
                 raise UnsafeVmRequired(message) from None
             raise
 
-    async def set_source_enabled(self, target_id_or_name: str, enabled: bool) -> bool:
+    async def set_source_enabled(
+        self, target_id_or_name: str, enabled: bool, *, automatic: bool = False,
+    ) -> bool:
         """设置单个源的启用状态（多源可同时启用）。若 target 不存在则直接返回 False，不触碰任何源。"""
         async with self.mgmt_lock:
             sources = await self.list_custom_sources()
@@ -1216,5 +1224,8 @@ class LxServerClient:
             # enabled 仅表示配置；failed/error 源即使 enabled 仍须显式重试初始化。
             if enabled and target.get("enabled") and target.get("status") == "success":
                 return True
-            await self.toggle_custom_source(target_id, enabled)
+            if automatic:
+                await self.toggle_custom_source(target_id, enabled, automatic=True)
+            else:
+                await self.toggle_custom_source(target_id, enabled)
             return True

@@ -142,23 +142,31 @@ class ManagedLxServerClient(LxServerClient):
             raise self._translate_initialization_error(exc) from None
         return self._source_payload(record)
 
-    async def toggle_custom_source(self, source_id: str, enable: bool) -> bool:
+    async def toggle_custom_source(
+        self, source_id: str, enable: bool, *, automatic: bool = False,
+    ) -> bool:
+        """``automatic`` 标记启动恢复的激活：启动时已自动改为未激活的源保持未激活。"""
         manager = self._require_manager()
+        options = {"automatic": True} if automatic else {}
         try:
             return await manager.set_enabled(
-                source_id, bool(enable), deadline=self._management_deadline()
+                source_id, bool(enable), deadline=self._management_deadline(), **options
             )
         except SourceNotFound:
             return False
         except SourceRuntimeError as exc:
             raise RuntimeError(f"源切换失败: {exc.code}") from None
 
-    async def set_source_enabled(self, target_id_or_name: str, enabled: bool) -> bool:
+    async def set_source_enabled(
+        self, target_id_or_name: str, enabled: bool, *, automatic: bool = False,
+    ) -> bool:
         manager = self._require_manager()
         try:
             source_id = await manager.resolve_source_id(target_id_or_name)
         except SourceNotFound:
             return False
+        if automatic:
+            return await self.toggle_custom_source(source_id, enabled, automatic=True)
         return await self.toggle_custom_source(source_id, enabled)
 
     async def delete_custom_source(self, source_id: str) -> bool:

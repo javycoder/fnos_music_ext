@@ -362,13 +362,13 @@ function webSearchLimitNumber() {
   return num;
 }
 
-function toast(message, kind) {
+function toast(message, kind, ms = 3800) {
   const el = $("#toast");
   el.textContent = message;
   el.className = "toast " + (kind || "");
   el.hidden = false;
   clearTimeout(el._t);
-  el._t = setTimeout(() => { el.hidden = true; }, 3800);
+  el._t = setTimeout(() => { el.hidden = true; }, ms);
 }
 
 function markDirty(note) {
@@ -700,7 +700,10 @@ function formatVersionLabel(version) {
 }
 
 /* -------------------------------------------------------------- 概览 */
-async function loadStatus(timeoutMs = 0) {
+// 返回值：本次新出现的「洛雪源启动失败、已自动改为未激活」事件文案（没有则为空数组）。
+// notify=false 时由调用方（保存、临时启动）把这段文案并进自己的提示里。
+async function loadStatus(timeoutMs = 0, { notify = true } = {}) {
+  let autoDisabledNotice = [];
   try {
     const st = await api("/api/status", undefined, timeoutMs);
     publicProcessSnapshot = { at: Date.now(), processes: st.processes || {} };
@@ -737,6 +740,7 @@ async function loadStatus(timeoutMs = 0) {
     }).join("");
     lxRuntimeSnapshot = st.lx_source || null;
     lxRuntimeStatusUnknown = false;
+    autoDisabledNotice = syncLxAutoDisabledNotice();
     syncLxCpuAlerts((lxRuntimeSnapshot || {}).sources);
     syncLxSourceOrder();
     renderLxSourceList(); // 只同步运行徽标，不重载配置或丢弃尚未保存的编辑。
@@ -779,7 +783,24 @@ async function loadStatus(timeoutMs = 0) {
     $("#ov-processes").innerHTML = '<span class="chip"><span class="dot"></span>进程状态未知（获取失败）</span>';
     $("#ov-services").innerHTML = '<span class="state-line"><span class="dot"></span>服务状态未知（获取失败）</span>';
     $("#ov-lx").innerHTML = '<div class="kv"><b>状态</b>运行状态未知（获取失败）</div>';
+    return [];
   }
+  if (autoDisabledNotice.length) {
+    if (notify) toast(autoDisabledNotice.join("；"), "warn", 6000);
+    await refreshConfigAfterLxAutoDisabled();
+  }
+  return autoDisabledNotice;
+}
+
+// 配置里的激活状态已随启动流程改为未激活：页面没有未保存的修改时直接重载；
+// 有修改时只合并这一项，保住用户正在编辑的内容。
+async function refreshConfigAfterLxAutoDisabled() {
+  const editing = dirty || lxSourceListDirty || String(($("#lx-url") && $("#lx-url").value) || "").trim();
+  if (editing) {
+    await lxAdoptAutoDisabledConfig();
+    return;
+  }
+  try { await loadConfig(); } catch (_) { /* 配置暂时读不到：保留下次刷新 */ }
 }
 
 /* -------------------------------------------------------------- 配置读写 */
@@ -1229,6 +1250,7 @@ async function saveConfig() {
       if (a.kind === "lx_reorder") parts.push(`洛雪源排序${a.ok ? "成功" : "未确认，保留原顺序"}`);
     });
     warnings.forEach((w) => {
+      if (w.reason) return; // 启动时自动改为未激活的源在下面统一说明
       if (w.category && !["runtime", "runtime_error"].includes(w.category)) {
         const reason = { service_unavailable: "服务暂不可用", initialization_pending: "初始化待定", source_operation_busy: "源操作忙碌",
           result_unknown: "结果待核实", not_executed: "未执行" }[w.category] || "状态暂不可确认";
@@ -1240,10 +1262,16 @@ async function saveConfig() {
         parts.push(`洛雪源「${w.source || lxDefaultName(w.url)}」失效，无法激活，已自动取消激活${w.message ? `（${w.message}）` : ""}`);
       }
     });
+    // 页面打开后源已在启动时被自动改为未激活：本次保存没有重试激活，按未激活落盘。
+    const autoDisabled = warnings.filter((w) => w.reason);
+    autoDisabled.forEach((w) => {
+      const why = w.reason === "startup_timeout" ? "初始化超时" : "初始化失败";
+      parts.push(`洛雪源「${w.source || lxDefaultName(w.url)}」启动时${why}，已自动改为未激活，确认脚本可用后可点「激活」`);
+    });
     if (failed.length || result.complete === false) {
       toast((parts.join("；") || "") + ` —— ${failed.map((f) => f.error).join("；")}`, "fail");
     } else {
-      toast(parts.join("；") || "配置无变化", "ok");
+      toast(parts.join("；") || "配置无变化", autoDisabled.length ? "warn" : "ok", autoDisabled.length ? 6000 : 3800);
     }
     // 只按本次已确认成功的停用操作清标；部分失败或超时不能凭本地表单状态清除。
     clearLxCpuAlertsAfterSavedConfig(result);
@@ -1255,13 +1283,22 @@ async function saveConfig() {
       // 兼容旧后端；配置回读仍使用本次剩余预算。
       await loadConfig(remaining());
     }
-    void loadStatus(3000);
+    // 保存可能刚拉起洛雪服务：启动时自动改为未激活的源并进同一条提示（结果里已说明的除外）。
+    const notice = await loadStatus(3000, { notify: false }).catch(() => []);
+    if (notice.length && !autoDisabled.length) {
+      toast([parts.join("；") || "配置无变化", ...notice].join("；"),
+        failed.length || result.complete === false ? "fail" : "warn", 6000);
+    }
     refreshLlmUsage();
   } catch (exc) {
     lxRuntimeSnapshot = null;
     renderLxSourceList();
     toast("保存失败：" + exc.message, "fail");
-    void loadStatus(3000);
+    // 失败原因可能正是启动被某个脚本拖住：它已被自动改为未激活时一并说明，提示重试即可。
+    const notice = await loadStatus(3000, { notify: false }).catch(() => []);
+    if (notice.length) {
+      toast(`保存失败：${exc.message}；${notice.join("；")}；请重新保存`, "fail", 8000);
+    }
   } finally {
     btn.disabled = false;
     btn.textContent = "保存并生效";
@@ -1285,7 +1322,14 @@ async function startPreview(provider) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ provider }),
     });
-    if (r.preview) toast(`已临时启动 ${PROVIDER_LABEL[provider]}（预览）：5 分钟内未保存将自动停止`);
+    if (r.preview) {
+      const message = `已临时启动 ${PROVIDER_LABEL[provider]}（预览）：5 分钟内未保存将自动停止`;
+      // 临时启动洛雪可能刚把启动失败的源自动改为未激活：并进同一条提示。
+      const notice = provider === "lxmusic"
+        ? await loadStatus(3000, { notify: false }).catch(() => []) : [];
+      if (notice.length) toast([message, ...notice].join("；"), "warn", 7000);
+      else toast(message);
+    }
     return true;
   } catch (exc) {
     toast(`临时启动 ${PROVIDER_LABEL[provider]} 失败：${exc.message}`, "fail");
@@ -3243,6 +3287,96 @@ function lxPendingActivationCount() {
   return lxSourceList.filter((i) => i.active && !saved.has(i.url)).length;
 }
 
+/* --------------------------------- 洛雪源启动失败后自动改为未激活（后端运行时判定） */
+// 提示只弹一次：按「源 ID → 发生时间」记在本机浏览器，同一事件不再重复打扰。
+const LX_AUTO_DISABLED_SEEN_KEY = "fnmusic_lx_auto_disabled_seen_v1";
+const LX_AUTO_DISABLED_FRESH_MS = 24 * 60 * 60 * 1000;
+// 启动流程同步进 .env 时只会改这两项；其余配置变了说明另有保存，不能只合并洛雪列表。
+const LX_MIRRORED_KEYS = new Set(["LX_SOURCE_LIST", "LX_SOURCE_URL"]);
+
+function lxAutoDisabledList() {
+  const list = (lxRuntimeSnapshot || {}).auto_disabled;
+  return Array.isArray(list) ? list.filter((entry) => entry && typeof entry === "object") : [];
+}
+
+function lxAutoDisabledFor(item) {
+  return findLxRuntimeSource(item, lxAutoDisabledList()) || null;
+}
+
+function lxAutoDisabledLabel(code) {
+  if (["resolve_timeout", "source_init_timeout"].includes(code)) return "初始化超时";
+  return {
+    source_file_missing: "脚本文件丢失",
+    source_file_unreadable: "脚本文件无法读取",
+    unsafe_vm_required: "需要本项目不支持的不安全运行环境",
+  }[code] || "初始化失败";
+}
+
+function lxAutoDisabledNoticeText(entry) {
+  const name = entry.name || lxDefaultName(entry.url);
+  return `洛雪源「${name}」启动时${lxAutoDisabledLabel(entry.code)}，已自动改为未激活，确认脚本可用后可点「激活」`;
+}
+
+function lxAutoDisabledSeen() {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(LX_AUTO_DISABLED_SEEN_KEY) || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) { return {}; }
+}
+
+function syncLxAutoDisabledNotice() {
+  const seen = lxAutoDisabledSeen();
+  const next = {};
+  const parts = [];
+  lxAutoDisabledList().forEach((entry) => {
+    const key = String(entry.id || entry.url || "");
+    const at = Number(entry.at) || 0;
+    if (!key || !(at > 0)) return;
+    next[key] = at;
+    // 只提示最近一天内发生的事；更早的只在列表里说明原因。
+    if (seen[key] === at || Date.now() - at * 1000 >= LX_AUTO_DISABLED_FRESH_MS) return;
+    parts.push(lxAutoDisabledNoticeText(entry));
+  });
+  const changed = Object.keys(next).length !== Object.keys(seen).length
+    || Object.keys(next).some((key) => seen[key] !== next[key]);
+  if (changed) {
+    try { window.localStorage.setItem(LX_AUTO_DISABLED_SEEN_KEY, JSON.stringify(next)); } catch (_) { /* 隐私模式/直连没有 localStorage */ }
+  }
+  return parts;
+}
+
+// 页面有未保存的修改时不能整体重载配置：只把「配置里已改为未激活、页面上仍按旧配置
+// 显示为已激活、用户也没动过」的源同步为未激活，并跟上新的配置版本，下一次保存才不会被
+// 判为配置冲突。
+async function lxAdoptAutoDisabledConfig() {
+  let cfg;
+  try { cfg = await api("/api/config"); } catch (_) { return; }
+  const next = cfg.values || {};
+  const same = (key) => {
+    const normalize = (value) => String(typeof value === "boolean" ? String(value) : (value ?? ""));
+    return normalize(next[key]) === normalize(configValues[key]);
+  };
+  if (Object.keys(next).some((key) => !LX_MIRRORED_KEYS.has(key) && !same(key))) return;
+  let saved;
+  try { saved = JSON.parse(next.LX_SOURCE_LIST || "[]"); } catch (_) { return; }
+  if (!Array.isArray(saved)) return;
+  let adopted = false;
+  lxAutoDisabledList().forEach((entry) => {
+    const local = lxSourceList.find((item) => item && findLxRuntimeSource(item, [entry]));
+    const stored = saved.find((item) => item && item.url === (local && local.url));
+    if (!local || !local.active || !stored || stored.active !== false) return;
+    local.active = false;
+    adopted = true;
+  });
+  configValues = next;
+  configPresence = cfg.presence || {};
+  currentConfigRevision = cfg.revision || "";
+  if (adopted) {
+    renderLxSourceList();
+    renderLxSourceOrder();
+  }
+}
+
 function lxCpuAlertFromSource(source) {
   if (!source || typeof source !== "object") return null;
   const usage = source.resource_usage;
@@ -3580,8 +3714,13 @@ function renderLxSourceList() {
     const isActive = !!item.active;
     const wasActive = saved.has(item.url);
     const configLabel = isActive !== wasActive
-      ? (isActive ? "待保存激活" : "待保存取消") : wasActive ? "已配置启用" : "未启用";
+      ? (isActive ? "待保存激活" : "待保存取消") : wasActive ? "已配置启用" : "未激活";
     const runtime = findLxRuntimeSource(item, (lxRuntimeSnapshot || {}).sources);
+    // 启动失败的源已被运行时自动改为未激活：在行内说明原因，用户确认脚本可用后可重新激活。
+    const autoDisabled = isActive ? null : lxAutoDisabledFor(item);
+    const autoDisabledNote = autoDisabled
+      ? `上次启动${lxAutoDisabledLabel(autoDisabled.code)}，已自动改为未激活；确认脚本可用后点「激活」重新启用`
+      : "";
     const status = runtime?.status || "unknown";
     const runtimeLabel = !lxRuntimeSnapshot ? "运行状态未知"
       : lxRuntimeSnapshot.state === "unavailable" ? "服务不可用"
@@ -3604,6 +3743,7 @@ function renderLxSourceList() {
             <span class="chip"><span class="dot ${runtime && status === "success" ? "ok" : runtime && status === "failed" ? "err" : ""}"></span>${escapeHtml(runtimeLabel)}</span>
           </div>
           <div class="lx-item-url" title="${safeUrl}">${safeUrl}</div>
+          ${autoDisabledNote ? `<div class="lx-item-note">${escapeHtml(autoDisabledNote)}</div>` : ""}
           ${runtimeError ? `<div class="muted">${escapeHtml(runtimeError)}</div>` : ""}
         </div>
         <div class="lx-item-btns">${btns}</div>
@@ -3746,7 +3886,7 @@ async function lxAfterUpload(r) {
         : "，新版本已在后台生效；它在列表里是未激活状态，要继续使用请点「激活」再保存";
     } else {
       next = item.active ? "，点「保存」后启用新版本（没有保存按钮时，先把「激活」关掉再打开）"
-        : "，该源当前未启用，点「激活」并保存后生效";
+        : "，该源当前未激活，点「激活」并保存后生效";
     }
     $("#lx-upload-note").textContent = `已替换同名源：${scriptName}（${from} → ${to}）${next}`;
     toast(`已用新版本替换「${scriptName}」（${from} → ${to}）`, "ok");

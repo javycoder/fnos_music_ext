@@ -1348,6 +1348,131 @@ def test_lx_all_failed_sources_save_inactive_and_allow_future_saves(env_file, sv
         assert client.get("/api/config").json()["values"]["FNMUSIC_PLAY_QUALITY"] == "exhigh"
 
 
+def test_status_lx_source_lists_startup_auto_disabled_sources(env_file, monkeypatch):
+    """状态视图带出“启动失败后自动改为未激活”的源及其原因，供界面说明。"""
+    env_file.write_text("FNMUSIC_NETEASE_ENABLED='false'\nFNMUSIC_LX_ENABLED='true'\n", encoding="utf-8")
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+
+    def handler(request):
+        return httpx.Response(200, json={
+            "ok": True,
+            "sources": [{"id": "good.js", "name": "可用源", "status": "success"}],
+            "auto_disabled": [
+                {"id": "bad.js", "name": "失效源", "url": "https://s/bad.js",
+                 "code": "resolve_timeout", "at": 1.5},
+                {"name": "没有标识"}, "junk",
+                {"id": "x.js", "code": "initialization_failed", "at": "soon"},
+            ]})
+
+    _mock_http(handler)
+    with authed_client() as client:
+        status = client.get("/api/status").json()
+    assert status["lx_source"]["auto_disabled"] == [
+        {"id": "bad.js", "name": "失效源", "url": "https://s/bad.js", "code": "resolve_timeout", "at": 1.5},
+        {"id": "x.js", "name": "", "url": "", "code": "initialization_failed", "at": 0},
+    ]
+    assert [s["id"] for s in status["lx_source"]["sources"]] == ["good.js"]
+    # 旧版洛雪服务的响应没有这一项
+    assert webui._lx_source_snapshot({"sources": []})["auto_disabled"] == []
+
+
+def _startup_disabled_stub(monkeypatch, bad, good):
+    """洛雪服务桩：bad 已在启动时改为未激活，good（可为空）正常运行。返回记录到的写请求。"""
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    posts = []
+
+    def handler(req):
+        if req.method == "GET":
+            active = [{"id": "good.js", "url": good, "status": "success", "platforms": ["kw"]}] if good else []
+            return httpx.Response(200, json={"ok": True, "data": {
+                "sources": active,
+                "auto_disabled": [{"id": "bad.js", "name": "失效源", "url": bad,
+                                   "code": "resolve_timeout", "at": 1.0}]}})
+        body = json.loads(req.content)
+        posts.append(body)
+        if body.get("enabled") is False:
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(400, json={"ok": False, "category": "runtime", "error": "源初始化失败"})
+
+    _mock_http(handler)
+    return posts
+
+
+@pytest.mark.parametrize("with_good_source", [True, False])
+def test_lx_save_keeps_startup_disabled_source_inactive_on_stale_page(
+        env_file, svctl, monkeypatch, with_good_source):
+    """页面打开后源在启动时被改为未激活、配置尚未同步：旧页面照原样提交也不重试激活。"""
+    bad, good = "https://s/bad.js", "https://s/good.js"
+    items = [{"name": "失效源", "url": bad, "id": "bad.js", "active": True}]
+    if with_good_source:
+        items.append({"name": "可用源", "url": good, "id": "good.js", "active": True})
+    env_file.write_text(
+        "FNMUSIC_LX_ENABLED='true'\nFNMUSIC_NETEASE_ENABLED='false'\n"
+        f"LX_SOURCE_URL='{bad}'\n"
+        f"LX_SOURCE_LIST='{json.dumps(items, ensure_ascii=False)}'\n", encoding="utf-8")
+    posts = _startup_disabled_stub(monkeypatch, bad, good if with_good_source else "")
+
+    with authed_client() as client:
+        response = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false", "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": json.dumps(items, ensure_ascii=False)}})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["ok"] is True
+        warning = next(w for w in result["warnings"] if w.get("reason") == "startup_timeout")
+        assert (warning["source"], warning["auto_disabled"], warning["saved_active"]) == ("失效源", True, False)
+        action = next(a for a in result["actions"] if a.get("url") == bad)
+        assert (action["op"], action["ok"], action["auto_disabled"]) == ("deactivate", True, True)
+        saved = client.get("/api/config").json()["values"]
+    assert json.loads(saved["LX_SOURCE_LIST"])[0]["active"] is False
+    assert saved["LX_SOURCE_URL"] == (good if with_good_source else "")
+    # 只剩这一个源时也不以“请至少激活一个洛雪源”拒绝；两种请求都不发，原因得以保留
+    assert posts == []
+
+
+def test_lx_save_retries_when_user_explicitly_reactivates_startup_disabled_source(env_file, svctl, monkeypatch):
+    """配置已同步为未激活后，用户主动重新激活照常重试。"""
+    bad = "https://s/bad.js"
+    env_file.write_text(
+        "FNMUSIC_LX_ENABLED='true'\nFNMUSIC_NETEASE_ENABLED='false'\nLX_SOURCE_URL=''\n"
+        f"LX_SOURCE_LIST='{json.dumps([{'name': '失效源', 'url': bad, 'id': 'bad.js', 'active': False}])}'\n",
+        encoding="utf-8")
+    posts = _startup_disabled_stub(monkeypatch, bad, "")
+
+    with authed_client() as client:
+        response = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false", "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": json.dumps([{"name": "失效源", "url": bad, "id": "bad.js", "active": True}])}})
+        assert response.status_code == 200
+        result = response.json()
+        assert [(p["url"], p["enabled"]) for p in posts] == [(bad, True), ("bad.js", False)]
+        assert len(result["warnings"]) == 1 and "reason" not in result["warnings"][0]
+        saved = client.get("/api/config").json()["values"]
+    assert json.loads(saved["LX_SOURCE_LIST"])[0]["active"] is False
+    assert saved["LX_SOURCE_URL"] == ""
+
+
+def test_lx_save_waits_for_first_start_of_lxmusic(env_file, svctl, monkeypatch):
+    """洛雪服务首次启动要等完脚本的启动超时：保存的就绪等待不能还是 12 秒。"""
+    bad = "https://s/bad.js"
+    env_file.write_text(
+        "FNMUSIC_LX_ENABLED='true'\nFNMUSIC_NETEASE_ENABLED='false'\nLX_SOURCE_URL=''\n"
+        f"LX_SOURCE_LIST='{json.dumps([{'name': '失效源', 'url': bad, 'id': 'bad.js', 'active': False}])}'\n",
+        encoding="utf-8")
+    _startup_disabled_stub(monkeypatch, bad, "")
+    waits = []
+
+    async def ready(*args, **kwargs):
+        waits.append(kwargs.get("timeout"))
+        return {"ok": True, "status": 200, "stage": "", "error": ""}
+
+    monkeypatch.setattr(webui, "_lx_ensure_ready", ready)
+    with authed_client() as client:
+        assert client.put("/api/config", json={"values": {
+            "FNMUSIC_LX_ENABLED": "true", "FNMUSIC_NETEASE_ENABLED": "false"}}).status_code == 200
+    assert len(waits) == 1 and 19.0 < waits[0] <= webui.LX_SAVE_READY_TIMEOUT == 20.0
+
+
 def test_lx_multi_source_deactivate_reconciles(env_file, svctl, monkeypatch):
     """取消项优先停用，未变且已就绪的源不重复激活。"""
     import json as _json

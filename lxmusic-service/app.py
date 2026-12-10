@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import contextvars
 from dataclasses import dataclass
 import math
 import json
@@ -80,7 +81,13 @@ from playback_policy import (
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # 仓库根：复用 proxy/fnlog
 from proxy.fnlog import diag as fn_diag  # noqa: E402
 from proxy.fnlog import setup_logging, redact  # noqa: E402
-from proxy.env_merge import parse_env_file  # noqa: E402
+from proxy.env_merge import (  # noqa: E402
+    env_file_lock,
+    parse_env_file,
+    parse_env_text,
+    replace_env_value,
+    write_env_atomic,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 # httpx 默认在 INFO 打整条请求 URL，媒体直链带签名，不能被它写进日志；
@@ -1562,6 +1569,29 @@ def _source_supported_platforms(s: dict) -> list[str]:
     return supported or list(SUPPORTED_PLATFORMS)
 
 
+def _auto_disabled_entries(sources: list[dict]) -> list[dict]:
+    """启动失败后自动改为未激活的源。它们不在 sources 里，单独列出供界面说明原因。"""
+    entries = []
+    for s in (sources or []):
+        marker = s.get("auto_disabled") if isinstance(s, dict) else None
+        if not isinstance(marker, dict) or s.get("enable") or s.get("enabled"):
+            continue
+        sid = str(s.get("id") or "")
+        raw_url = str(s.get("sourceUrl") or "").strip()
+        try:
+            at = float(marker.get("at") or 0)
+        except (TypeError, ValueError):
+            at = 0.0
+        entries.append({
+            "id": sid,
+            "name": str(s.get("name") or ""),
+            "url": raw_url or (f"file://{_lx_source_fs_path(sid)}" if sid else ""),
+            "code": str(marker.get("code") or ""),
+            "at": at,
+        })
+    return entries
+
+
 def _describe_source_snapshot(sources: list[dict]) -> dict:
     """配置启用与运行就绪分离；缺失状态表示尚未获得初始化结果，而非成功。"""
     enabled = [s for s in (sources or []) if isinstance(s, dict) and (s.get("enable") or s.get("enabled"))]
@@ -1604,6 +1634,7 @@ def _describe_source_snapshot(sources: list[dict]) -> dict:
                                 for s in active_sources if s["error"]),
         "source": None,
         "sources": active_sources,
+        "auto_disabled": _auto_disabled_entries(sources),
         "active_count": len(active_sources),
         "state": state,
         "ready_count": ready,
@@ -1812,7 +1843,7 @@ async def _reconcile_source_targets(urls: list[str]) -> None:
             # 保存配置与启动恢复交错时，不再依据旧快照激活。
             return
         try:
-            res = await source_set(SourceBody(url=url))
+            res = await _recover_source(url)
             if isinstance(res, JSONResponse):
                 res = json.loads(res.body)
             if not res.get("ok"):
@@ -1847,6 +1878,17 @@ async def _reconcile_source_targets(urls: list[str]) -> None:
 
 
 _SOURCE_MANUAL_REVISION = 0
+
+# 启动恢复的激活请求带此标记：启动失败后已自动改为未激活的源不再重试（见 _source_set）。
+_SOURCE_RECOVERY = contextvars.ContextVar("fnmusic_lx_source_recovery", default=False)
+
+
+async def _recover_source(url: str):
+    token = _SOURCE_RECOVERY.set(True)
+    try:
+        return await source_set(SourceBody(url=url))
+    finally:
+        _SOURCE_RECOVERY.reset(token)
 
 
 async def _bootstrap_migration():
@@ -1902,7 +1944,7 @@ async def _migrate_persisted_sources():
             if multi_urls:
                 for url in multi_urls:
                     try:
-                        res = await source_set(SourceBody(url=_normalize_legacy_file_url(url)))
+                        res = await _recover_source(_normalize_legacy_file_url(url))
                         if isinstance(res, JSONResponse):
                             res = json.loads(res.body)
                         if res.get("ok"):
@@ -1925,7 +1967,7 @@ async def _migrate_persisted_sources():
                     source_url = os.environ.get("LX_SOURCE_URL", "").strip()
                 if source_url:
                     try:
-                        await source_set(SourceBody(url=_normalize_legacy_file_url(source_url)))
+                        await _recover_source(_normalize_legacy_file_url(source_url))
                         logger.info("已自动激活历史音源: %s", source_url)
                     except Exception as e:
                         logger.warning("自动激活历史音源失败: %s", e)
@@ -1935,11 +1977,104 @@ async def _migrate_persisted_sources():
         logger.warning("历史数据检查与迁移异常: %s", exc)
 
 
+def _env_item_auto_disabled(item: dict, entries: list[dict]) -> bool:
+    """LX_SOURCE_LIST 的一项是否就是启动时自动改为未激活的源。
+
+    匹配规则与 WebUI 保存一致：稳定 ID → 导入 URL → 本地文件名等于 ID 或名称；
+    候选不唯一说明身份有歧义，不改动。
+    """
+    sid = str(item.get("id") or "")
+    url = str(item.get("url") or "")
+    base = (urllib.parse.unquote(url).replace("\\", "/").rsplit("/", 1)[-1]
+            if url.startswith("file://") else "")
+    stem = base.removesuffix(".js")
+    for matches in (
+        [e for e in entries if sid and e["id"] == sid],
+        [e for e in entries if url and e["url"] == url],
+        [e for e in entries if base and (e["id"] in (base, stem) or e["name"] == stem)],
+    ):
+        if matches:
+            return len(matches) == 1
+    return False
+
+
+def _auto_disabled_env_update(text: str, entries: list[dict]) -> str | None:
+    """把自动改为未激活的源标进 .env 文本；没有要改的项时返回 None。
+
+    只动 LX_SOURCE_LIST 里对应项的 active 标记和 LX_SOURCE_URL 指针，其余行原样保留。
+    """
+    if not entries:
+        return None
+    values = dict(parse_env_text(text)[0])
+    try:
+        items = json.loads(values.get("LX_SOURCE_LIST") or "")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(items, list):
+        return None
+    pointer = str(values.get("LX_SOURCE_URL") or "")
+    # 旧数据的整份列表没有 active 标记，激活与否由 LX_SOURCE_URL 指针决定。
+    legacy = not any(isinstance(i, dict) and "active" in i for i in items)
+    changed = False
+    active_urls: list[str] = []
+    updated_items = []
+    for raw in items:
+        item = dict(raw) if isinstance(raw, dict) else raw
+        if isinstance(item, dict):
+            url = str(item.get("url") or "").strip()
+            active = url == pointer if legacy else bool(item.get("active"))
+            if active and url and _env_item_auto_disabled(item, entries):
+                active = False
+                changed = True
+            elif active and url:
+                active_urls.append(url)
+            item["active"] = active
+        updated_items.append(item)
+    if not changed:
+        return None
+    updated, replaced = replace_env_value(
+        text, "LX_SOURCE_LIST", json.dumps(updated_items, ensure_ascii=False, separators=(",", ":")))
+    if not replaced:
+        return None
+    if pointer and pointer not in active_urls:
+        updated, _ = replace_env_value(
+            updated, "LX_SOURCE_URL", active_urls[0] if active_urls else "")
+    return updated
+
+
+def _write_auto_disabled_env(entries: list[dict]) -> bool:
+    """把启动时自动改为未激活的源同步进 .env；返回是否写入。"""
+    path = next((item for item in _persisted_env_paths() if item.is_file()), None)
+    if path is None:
+        return False
+    with env_file_lock(path, timeout=5):
+        updated = _auto_disabled_env_update(path.read_text(encoding="utf-8"), entries)
+        if updated is None:
+            return False
+        write_env_atomic(path, updated)
+    logger.warning("已把 %d 个启动失败、自动改为未激活的洛雪源同步到配置文件", len(entries))
+    return True
+
+
+async def _mirror_auto_disabled_to_env() -> None:
+    """界面按 .env 展示激活状态：启动时自动改为未激活的源要同步写回。
+
+    写失败只记日志。运行时标记仍在，启动恢复会跳过该源，下次启动再同步。
+    """
+    try:
+        entries = _auto_disabled_entries(await _query_source_list())
+        if entries:
+            await asyncio.to_thread(_write_auto_disabled_env, entries)
+    except Exception as exc:
+        logger.warning("洛雪源自动改为未激活的状态未能同步到配置，下次启动再试: %s", type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 共享一个全局 AsyncClient 用于探活和下载
     app.state.client = httpx.AsyncClient(timeout=10.0, follow_redirects=True)
     await SOURCE_RUNTIME.start()
+    await _mirror_auto_disabled_to_env()
     migration_task = asyncio.create_task(_bootstrap_migration())
     try:
         yield
@@ -2896,6 +3031,28 @@ async def _confirm_source_initialization(source_id: str) -> tuple[str, dict, dic
         await asyncio.sleep(min(SOURCE_INIT_POLL_INTERVAL, remaining))
 
 
+async def _set_source_enabled(source_id: str, enabled: bool, recovery: bool) -> bool:
+    """``recovery`` 为启动恢复的激活：运行时据此跳过启动失败后已自动改为未激活的源。"""
+    if recovery and enabled:
+        return await LXSERVER.set_source_enabled(source_id, True, automatic=True)
+    return await LXSERVER.set_source_enabled(source_id, enabled)
+
+
+async def _recovery_skips(source_id: str) -> bool:
+    """启动恢复遇到启动失败后已自动改为未激活的源：保持未激活，等显式激活。"""
+    if not source_id:
+        return False
+    existing = (
+        await _find_lxserver_source(by_id=source_id)
+        or await _find_lxserver_source(by_name=source_id.removesuffix(".js"))
+    )
+    return bool(existing and existing.get("auto_disabled"))
+
+
+async def _recovery_skipped(source_id: str) -> dict:
+    return {"ok": True, "data": await describe_user_source(), "source_id": source_id, "auto_disabled": True}
+
+
 class SourceBody(BaseModel):
     url: str = ""
     script: str = ""
@@ -3286,6 +3443,7 @@ async def _source_set(body: SourceBody):
 
     try:
         source_id = ""
+        recovery = _SOURCE_RECOVERY.get() and body.enabled
         if url.startswith(("http://", "https://")):
             if not body.enabled:
                 # 停用：无需重新导入，直接按导入 URL 反查源 id
@@ -3317,7 +3475,7 @@ async def _source_set(body: SourceBody):
                 if not source_id:
                     existing = await _find_lxserver_source(by_url=url)
                     source_id = str((existing or {}).get("id") or "")
-                if not source_id or not await LXSERVER.set_source_enabled(source_id, True):
+                if not source_id or not await _set_source_enabled(source_id, True, recovery):
                     return JSONResponse(
                         content={
                             "ok": False,
@@ -3341,7 +3499,7 @@ async def _source_set(body: SourceBody):
                 path_part = urllib.parse.unquote(parsed.path) if parsed.scheme else url
             norm_path = path_part.replace("\\", "/")
             source_id = norm_path.rsplit("/", 1)[-1]
-            if not await LXSERVER.set_source_enabled(source_id, body.enabled):
+            if not await _set_source_enabled(source_id, body.enabled, recovery):
                 # 列表中无此 id：激活语义下，若本地确有脚本文件（如旧数据卷 /data/lxmusic/uploads），
                 # 自动补导入 lxserver 后激活，保证历史配置可继续使用；停用语义不做补导入，
                 # 但 file:// 的 basename（用户自己的文件名）不是 lxserver 按 @name 派生的
@@ -3381,7 +3539,7 @@ async def _source_set(body: SourceBody):
                         if existing:
                             source_id = str(existing.get("id") or source_id)
                             resolved = True
-                if not resolved or not await LXSERVER.set_source_enabled(source_id, body.enabled):
+                if not resolved or not await _set_source_enabled(source_id, body.enabled, recovery):
                     action = "激活" if body.enabled else "停用"
                     return JSONResponse(
                         content={"ok": False,
@@ -3407,6 +3565,9 @@ async def _source_set(body: SourceBody):
     # 激活必须以目标源的明确初始化结果为准；停用无需等待初始化。
     confirmed_id, user_src, target = source_id, None, None
     if body.enabled:
+        if recovery and await _recovery_skips(source_id):
+            # 运行时跳过了启动失败后已自动改为未激活的源：不去等它的初始化结果。
+            return await _recovery_skipped(source_id)
         confirmed_id, user_src, target = await _confirm_source_initialization(source_id)
         if target is None:
             return JSONResponse(status_code=504, content={

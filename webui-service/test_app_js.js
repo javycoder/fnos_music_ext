@@ -924,6 +924,194 @@ test("collectConfig：全部源自动停用后仍可保存其它设置且不恢�
   }
 });
 
+/* ---------------- 洛雪源启动失败后自动改为未激活（运行时判定，配置随后同步） */
+function lxAutoDisabledStatus(entry, sources = []) {
+  return { version: "t", current_provider: "lxmusic", processes: {}, services: {},
+    lx_source: { state: sources.length ? "ready" : "unconfigured", sources, auto_disabled: [entry] } };
+}
+
+const clearToast = () => {
+  const el = els.get("#toast");
+  el.textContent = ""; el.className = ""; el.hidden = true;
+};
+
+test("洛雪源自动改为未激活：提示一次后自动消失，列表显示未激活与原因，干净页面重载配置", async () => {
+  reset();
+  const at = Math.floor(Date.now() / 1000) - 60;
+  const slow = { name: "慢源", url: "https://example.com/slow.js", active: true, id: "slow.js" };
+  const items = [slow,
+    { name: "好源", url: "https://example.com/good.js", active: true, id: "good.js" },
+    { name: "闲置源", url: "https://example.com/idle.js", active: false, id: "idle.js" }];
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify(items) } });
+  await global.loadConfig();
+  assert.ok(els.get("#lx-source-list").innerHTML.includes("未激活"), "未激活的源显示为「未激活」");
+  assert.ok(!els.get("#lx-source-list").innerHTML.includes("未启用"));
+  const entry = { id: "slow.js", name: "慢源", url: slow.url, code: "resolve_timeout", at };
+  const status = lxAutoDisabledStatus(entry, [
+    { id: "good.js", name: "好源", status: "success", url: "https://example.com/good.js" }]);
+  // 后端已把慢源在配置里标为未激活
+  const mirrored = items.map((item, index) => ({ ...item, active: index === 0 ? false : item.active }));
+  enqueue("/app/fnmusic-ext/api/status", status);
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify(mirrored) } });
+  await global.loadStatus();
+  assert.strictEqual(els.get("#toast").className, "toast warn");
+  assert.strictEqual(els.get("#toast").textContent,
+    "洛雪源「慢源」启动时初始化超时，已自动改为未激活，确认脚本可用后可点「激活」");
+  let html = els.get("#lx-source-list").innerHTML;
+  assert.ok(html.includes("上次启动初始化超时，已自动改为未激活；确认脚本可用后点「激活」重新启用"), html);
+  assert.strictEqual((html.match(/lx-badge/g) || []).length, 1, "重载后只有好源是已配置启用");
+  assert.strictEqual((html.match(/lx-btn-activate/g) || []).length, 2, "慢源可以重新点「激活」");
+  assert.strictEqual(vm.runInThisContext("JSON.stringify(lxSourceList.map((i) => i.active))"), "[false,true,false]");
+  assert.strictEqual(vm.runInThisContext("dirty"), false);
+  // 同一事件不再重复提示；行内原因继续保留
+  clearToast();
+  enqueue("/app/fnmusic-ext/api/status", status);
+  await global.loadStatus();
+  assert.strictEqual(els.get("#toast").textContent, "");
+  assert.strictEqual(els.get("#toast").hidden, true);
+  assert.ok(els.get("#lx-source-list").innerHTML.includes("上次启动初始化超时"));
+  // 新的一次启动失败（发生时间不同）才再次提示
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus({ ...entry, at: at + 1 }, [
+    { id: "good.js", name: "好源", status: "success", url: "https://example.com/good.js" }]));
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify(mirrored) } });
+  await global.loadStatus();
+  assert.ok(els.get("#toast").textContent.includes("「慢源」启动时初始化超时"));
+});
+
+test("洛雪源自动改为未激活：一天前的旧事件不弹提示，只在列表里说明原因", async () => {
+  reset();
+  const slow = { name: "慢源", url: "https://example.com/slow.js", active: false, id: "slow.js" };
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify([slow]) } });
+  await global.loadConfig();
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(
+    { id: "slow.js", name: "慢源", url: slow.url, code: "initialization_failed", at: Math.floor(Date.now() / 1000) - 2 * 86400 }));
+  await global.loadStatus();
+  assert.strictEqual(els.get("#toast").textContent, "");
+  const html = els.get("#lx-source-list").innerHTML;
+  assert.ok(html.includes("上次启动初始化失败，已自动改为未激活"), html);
+});
+
+test("洛雪源自动改为未激活：页面有未保存修改时只合并这一项，保住草稿并跟上配置版本", async () => {
+  reset();
+  const slow = { name: "慢源", url: "https://example.com/slow.js", active: true, id: "slow.js" };
+  const other = { name: "乙", url: "file:///b.js", active: false };
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify([slow, other]) } });
+  await global.loadConfig();
+  global.activateLxSource(1); // 用户自己的修改：激活乙
+  els.get("#lx-url").value = "https://example.com/draft.js";
+  const note = els.get("#save-note").textContent;
+  const mirrored = { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify([{ ...slow, active: false }, other]) };
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(
+    { id: "slow.js", name: "慢源", url: slow.url, code: "resolve_timeout", at: Math.floor(Date.now() / 1000) }));
+  enqueue("/app/fnmusic-ext/api/config", { values: mirrored, revision: "rev-2" });
+  await global.loadStatus();
+  assert.strictEqual(els.get("#toast").className, "toast warn");
+  assert.strictEqual(vm.runInThisContext("JSON.stringify(lxSourceList.map((i) => i.active))"), "[false,true]");
+  assert.strictEqual(els.get("#lx-url").value, "https://example.com/draft.js", "输入框里的草稿不能被重载清掉");
+  assert.strictEqual(vm.runInThisContext("dirty && lxSourceListDirty"), true);
+  assert.strictEqual(els.get("#save-note").textContent, note);
+  assert.strictEqual(vm.runInThisContext("currentConfigRevision"), "rev-2");
+  const html = els.get("#lx-source-list").innerHTML;
+  assert.ok(html.includes("待保存激活"), "用户对乙的修改保留");
+  assert.ok(html.includes("上次启动初始化超时"));
+  // 下一次保存带的是新版本号，不会被判为配置冲突
+  enqueue("/app/fnmusic-ext/api/config", { ok: true, changed: ["LX_SOURCE_LIST"], actions: [], warnings: [] }, { values: mirrored });
+  const qsa = global.document.querySelectorAll;
+  global.document.querySelectorAll = (sel) => sel === "input[name=provider]"
+    ? [{ value: "lxmusic", checked: true }] : qsa(sel);
+  try { await global.saveConfig(); } finally { global.document.querySelectorAll = qsa; }
+  const put = fetchCalls.filter((c) => c.path.endsWith("/api/config") && c.method === "PUT").pop();
+  assert.strictEqual(JSON.parse(put.body).base_revision, "rev-2");
+  assert.deepStrictEqual(JSON.parse(JSON.parse(put.body).values.LX_SOURCE_LIST).map((i) => i.active), [false, true]);
+});
+
+test("洛雪源自动改为未激活：其余配置也被改过时不合并，留给常规冲突提示", async () => {
+  reset();
+  const slow = { name: "慢源", url: "https://example.com/slow.js", active: true, id: "slow.js" };
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify([slow]) } });
+  await global.loadConfig();
+  global.markDirty();
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(
+    { id: "slow.js", name: "慢源", url: slow.url, code: "resolve_timeout", at: Math.floor(Date.now() / 1000) }));
+  enqueue("/app/fnmusic-ext/api/config", { values: {
+    FNMUSIC_LX_ENABLED: "true", FNMUSIC_LX_URL_TIMEOUT: "30", LX_SOURCE_LIST: JSON.stringify([{ ...slow, active: false }]),
+  }, revision: "rev-3" });
+  await global.loadStatus();
+  assert.strictEqual(vm.runInThisContext("JSON.stringify(lxSourceList.map((i) => i.active))"), "[true]");
+  assert.notStrictEqual(vm.runInThisContext("currentConfigRevision"), "rev-3");
+  assert.strictEqual(vm.runInThisContext("dirty"), true);
+});
+
+test("saveConfig：旧页面提交已被自动改为未激活的源 → 黄色提示说明原因，不重复弹", async () => {
+  reset();
+  const items = [{ name: "慢源", url: "https://example.com/slow.js", active: true }];
+  const before = { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify(items) };
+  enqueue("/app/fnmusic-ext/api/config", { values: before });
+  await global.loadConfig();
+  global.markDirty();
+  enqueue("/app/fnmusic-ext/api/config", {
+    ok: true, changed: ["LX_SOURCE_LIST"],
+    actions: [{ kind: "lx_activate", op: "deactivate", source: "慢源", url: items[0].url, ok: true, auto_disabled: true }],
+    warnings: [{ source: "慢源", url: items[0].url, message: "启动失败，已自动改为未激活",
+                 category: "runtime", auto_disabled: true, saved_active: false,
+                 reason: "startup_timeout", code: "resolve_timeout" }],
+  }, { values: { ...before, LX_SOURCE_URL: "", LX_SOURCE_LIST: JSON.stringify([{ ...items[0], active: false }]) } });
+  const qsa = global.document.querySelectorAll;
+  global.document.querySelectorAll = (sel) => sel === "input[name=provider]"
+    ? [{ value: "lxmusic", checked: true }] : qsa(sel);
+  try { await global.saveConfig(); } finally { global.document.querySelectorAll = qsa; }
+  const message = els.get("#toast").textContent;
+  assert.ok(message.includes("已保存 1 项"), message);
+  assert.strictEqual(message.split("「慢源」启动时初始化超时，已自动改为未激活").length, 2, "只说明一次：" + message);
+  assert.ok(!message.includes("取消激活成功"), message);
+  assert.strictEqual(els.get("#toast").className, "toast warn");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), false);
+});
+
+test("saveConfig：保存时刚拉起洛雪并自动改为未激活 → 并入保存提示", async () => {
+  reset();
+  const slow = { name: "慢源", url: "https://example.com/slow.js", active: true, id: "slow.js" };
+  const before = { FNMUSIC_LX_ENABLED: "true", LX_SOURCE_LIST: JSON.stringify([slow]) };
+  enqueue("/app/fnmusic-ext/api/config", { values: before });
+  await global.loadConfig();
+  global.markDirty();
+  enqueue("/app/fnmusic-ext/api/config", { ok: true, changed: [], actions: [], warnings: [] }, { values: before });
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(
+    { id: "slow.js", name: "慢源", url: slow.url, code: "source_file_missing", at: Math.floor(Date.now() / 1000) }));
+  enqueue("/app/fnmusic-ext/api/config", { values: {
+    ...before, LX_SOURCE_LIST: JSON.stringify([{ ...slow, active: false }]),
+  } });
+  const qsa = global.document.querySelectorAll;
+  global.document.querySelectorAll = (sel) => sel === "input[name=provider]"
+    ? [{ value: "lxmusic", checked: true }] : qsa(sel);
+  try { await global.saveConfig(); } finally { global.document.querySelectorAll = qsa; }
+  const message = els.get("#toast").textContent;
+  assert.strictEqual(message, "配置无变化；洛雪源「慢源」启动时脚本文件丢失，已自动改为未激活，确认脚本可用后可点「激活」");
+  assert.strictEqual(els.get("#toast").className, "toast warn");
+  assert.strictEqual(vm.runInThisContext("JSON.stringify(lxSourceList.map((i) => i.active))"), "[false]");
+});
+
+test("startPreview：临时启动洛雪后把自动改为未激活的源并进提示", async () => {
+  reset();
+  const entry = { id: "slow.js", name: "慢源", url: "https://example.com/slow.js", code: "resolve_timeout",
+    at: Math.floor(Date.now() / 1000) };
+  const previewMessage = "已临时启动 洛雪自定义源（预览）：5 分钟内未保存将自动停止";
+  enqueue("/app/fnmusic-ext/api/config", { values: {} });
+  await global.loadConfig();
+  enqueue("/app/fnmusic-ext/api/preview", { ok: true, preview: true, seconds_left: 300 });
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(entry));
+  enqueue("/app/fnmusic-ext/api/config", { values: {} });
+  assert.strictEqual(await global.startPreview("lxmusic"), true);
+  assert.strictEqual(els.get("#toast").className, "toast warn");
+  assert.strictEqual(els.get("#toast").textContent,
+    `${previewMessage}；洛雪源「慢源」启动时初始化超时，已自动改为未激活，确认脚本可用后可点「激活」`);
+  // 同一事件已经提示过：再次临时启动只提示启动结果
+  enqueue("/app/fnmusic-ext/api/preview", { ok: true, preview: true, seconds_left: 300 });
+  enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(entry));
+  assert.strictEqual(await global.startPreview("lxmusic"), true);
+  assert.strictEqual(els.get("#toast").textContent, previewMessage);
+});
+
 test("洛雪测试：服务失败直接显示，不拉预览或重复校验", async () => {
   reset();
   $("#lx-url").value = "https://example.com/source.js";
