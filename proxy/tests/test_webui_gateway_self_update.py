@@ -4,12 +4,12 @@ import http.client
 import json
 import socket
 import threading
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
 from proxy.webui_gateway import _self_update_target, handle_self_update
-from proxy.self_update import TargetSnapshot, UpdateJob
+from proxy.self_update import TargetSnapshot, UpdateTargetError
 
 
 def test_self_update_target_parsing():
@@ -83,6 +83,105 @@ def test_handle_self_update_get_target_valid_and_invalid():
         status, body = _call_gateway_handler(head_valid, "GET", "/api/self-update/target?tag=v2.12.0")
         assert status == 404
         assert body["ok"] is False
+        assert body["error_code"] == "RELEASE_UNAVAILABLE"
+
+
+def _request(method: str, target: str, headers: bytes = b"", body: bytes = b""):
+    head = (f"{method} {target} HTTP/1.1\r\nHost: localhost\r\n".encode()
+            + headers + b"\r\n" + body)
+    return _call_gateway_handler(head, method, target)
+
+
+@pytest.mark.parametrize("error_code", [
+    "RELEASE_UNAVAILABLE", "METADATA_NETWORK_ERROR", "INVALID_METADATA",
+    "ASSET_NOT_FOUND", "CHECKSUM_UNAVAILABLE", "UNSUPPORTED_ARCH",
+])
+def test_target_structured_diagnostics(error_code):
+    message = "无法解析正式版更新目标，请稍后重试"
+    with patch("proxy.webui_gateway.resolve_target",
+               side_effect=UpdateTargetError(error_code, message)):
+        status, body = _request("GET", "/api/self-update/target?tag=v3.3.0",
+                                b"X-Trim-Isadmin: true\r\n")
+    assert status == 503
+    assert body == {"ok": False, "error_code": error_code, "error": message}
+
+
+@pytest.mark.parametrize("exception_type", [ValueError, RuntimeError, OSError])
+def test_target_unexpected_errors_do_not_leak_urls_or_credentials(exception_type):
+    sensitive = "https://user:password@example.com/file?token=secret"
+    with patch("proxy.webui_gateway.resolve_target", side_effect=exception_type(sensitive)):
+        status, body = _request("GET", "/api/self-update/target?tag=v3.3.0",
+                                b"X-Trim-Isadmin: true\r\n")
+    assert status == 503
+    assert body["error_code"] == "RELEASE_UNAVAILABLE"
+    assert "example.com" not in json.dumps(body)
+    assert "password" not in json.dumps(body)
+    assert "secret" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("query", [
+    "", "tag=", "tag=v3.3.0a", "tag=3.3.0-2", "tag=v03.3.0",
+    "tag=v3.3.0&tag=v3.2.3", "tag=v3.3.0&url=https://example.com/fpk",
+])
+def test_target_rejects_invalid_or_ambiguous_query_before_resolution(query):
+    with patch("proxy.webui_gateway.resolve_target") as resolve:
+        status, body = _request("GET", "/api/self-update/target?" + query,
+                                b"X-Trim-Isadmin: true\r\n")
+    assert status == 400
+    assert body["error_code"] == "INVALID_TARGET"
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("method,target", [
+    ("GET", "/api/self-update"),
+    ("GET", "/api/self-update/target?tag=v3.3.0"),
+    ("GET", "/api/self-update/jobs/" + "a" * 32),
+    ("POST", "/api/self-update"),
+])
+@pytest.mark.parametrize("admin_header", [b"", b"X-Trim-Isadmin: false\r\n", b"X-Trim-Isadmin: 1\r\n"])
+def test_all_update_endpoints_require_gateway_admin(method, target, admin_header):
+    with patch("proxy.webui_gateway.resolve_target") as resolve, \
+         patch("proxy.webui_gateway.start_update_job") as start, \
+         patch("proxy.webui_gateway.get_capability") as capability, \
+         patch("proxy.webui_gateway.get_job") as get_job:
+        status, body = _request(method, target, admin_header)
+    assert status == 403
+    assert body["error_code"] == "ADMIN_REQUIRED"
+    for operation in (resolve, start, capability, get_job):
+        operation.assert_not_called()
+
+
+@pytest.mark.parametrize("headers,body", [
+    (b"Transfer-Encoding: chunked\r\n", b""),
+    (b"Content-Length: 4097\r\n", b""),
+    (b"Content-Length: -1\r\n", b""),
+    (b"Content-Length: abc\r\n", b""),
+    (b"Content-Length: 0\r\ncontent-length: 0\r\n", b""),
+    (b"X-Trim-Isadmin: false\r\n", b""),
+    (b"Bad Header: value\r\n", b""),
+    (b"X-Large: " + b"a" * 16384 + b"\r\n", b""),
+    (b"Content-Length: 1\r\n", b"x"),
+    (b"Content-Length: 0\r\n", b"unexpected"),
+])
+def test_target_rejects_request_smuggling_and_bodies(headers, body):
+    with patch("proxy.webui_gateway.resolve_target") as resolve:
+        status, response = _request("GET", "/api/self-update/target?tag=v3.3.0",
+                                    b"X-Trim-Isadmin: true\r\n" + headers, body)
+    assert status == 400
+    assert response["error_code"] == "INVALID_REQUEST"
+    resolve.assert_not_called()
+
+
+def test_status_preserves_unsupported_capability():
+    capability = {"allowed": False, "native_upgrade": False,
+                  "error_code": "DAEMON_UNAVAILABLE", "target_arch": "amd64"}
+    with patch("proxy.webui_gateway.get_capability", return_value=capability) as get_capability, \
+         patch("proxy.webui_gateway.get_active_job", return_value=None), \
+         patch("proxy.webui_gateway.get_most_recent_job", return_value=None):
+        status, body = _request("GET", "/api/self-update", b"X-Trim-Isadmin: true\r\n")
+    assert status == 200
+    assert body["capability"] == capability
+    get_capability.assert_called_once_with()
 
 
 def test_handle_self_update_post_validation_and_dispatch():
@@ -104,6 +203,81 @@ def test_handle_self_update_post_validation_and_dispatch():
         assert status == 202
         assert body["ok"] is True
         assert body["job_id"] == "job123"
+
+
+@pytest.mark.parametrize("error_code,status", [
+    ("DAEMON_UNAVAILABLE", 501), ("UNSUPPORTED_ARCH", 501),
+    ("TARGET_EXPIRED", 410), ("TARGET_INVALID", 400),
+])
+def test_post_preserves_backend_structured_errors(error_code, status):
+    payload = json.dumps({"target_id": "a" * 32, "confirm": True}).encode()
+    response = {"ok": False, "error_code": error_code, "error": "当前环境或目标不支持自动更新"}
+    with patch("proxy.webui_gateway.start_update_job", return_value=(status, response)) as start:
+        actual_status, body = _request(
+            "POST", "/api/self-update",
+            b"X-Trim-Isadmin: true\r\nContent-Length: " + str(len(payload)).encode() + b"\r\n",
+            payload,
+        )
+    assert actual_status == status
+    assert body == response
+    start.assert_called_once_with("a" * 32)
+
+
+@pytest.mark.parametrize("payload", [
+    [], {"target_id": "a" * 32, "confirm": 1},
+    {"target_id": "a" * 32, "confirm": True, "url": "https://example.com/fpk"},
+    {"target_id": "a" * 32, "confirm": True, "command": "upgrade"},
+])
+def test_post_rejects_untrusted_fields_or_confirmation(payload):
+    raw = json.dumps(payload).encode()
+    with patch("proxy.webui_gateway.start_update_job") as start:
+        status, body = _request(
+            "POST", "/api/self-update",
+            b"X-Trim-Isadmin: true\r\nContent-Length: " + str(len(raw)).encode() + b"\r\n", raw,
+        )
+    assert status == 400
+    assert body["ok"] is False
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("target,declared_length", [
+    ("/api/self-update?url=https://example.com/fpk", None),
+    ("/api/self-update", 0),
+])
+def test_post_rejects_query_and_trailing_bytes(target, declared_length):
+    raw = json.dumps({"target_id": "a" * 32, "confirm": True}).encode()
+    length = len(raw) if declared_length is None else declared_length
+    with patch("proxy.webui_gateway.start_update_job") as start:
+        status, body = _request(
+            "POST", target,
+            b"X-Trim-Isadmin: true\r\nContent-Length: " + str(length).encode() + b"\r\n", raw,
+        )
+    assert status == 400
+    assert body["error_code"] == "INVALID_REQUEST"
+    start.assert_not_called()
+
+
+def test_post_unexpected_error_does_not_expose_credentials():
+    raw = json.dumps({"target_id": "a" * 32, "confirm": True}).encode()
+    with patch("proxy.webui_gateway.start_update_job",
+               side_effect=RuntimeError("https://user:password@example.com/?token=secret")):
+        status, body = _request(
+            "POST", "/api/self-update",
+            b"X-Trim-Isadmin: true\r\nContent-Length: " + str(len(raw)).encode() + b"\r\n", raw,
+        )
+    assert status == 500
+    assert body["error_code"] == "SELF_UPDATE_UNAVAILABLE"
+    assert "password" not in json.dumps(body)
+    assert "secret" not in json.dumps(body)
+
+
+def test_encoded_update_namespace_is_reserved_but_not_executed():
+    target = "/api/%73elf-update/target?tag=v3.3.0"
+    assert _self_update_target(f"GET {target} HTTP/1.1\r\n".encode()) == ("GET", target)
+    with patch("proxy.webui_gateway.resolve_target") as resolve:
+        status, _ = _request("GET", target, b"X-Trim-Isadmin: true\r\n")
+    assert status == 404
+    resolve.assert_not_called()
 
 
 def test_handle_self_update_job_status_and_unknown_path():

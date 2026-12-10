@@ -8,6 +8,8 @@ ARG APT_MIRROR="https://mirrors.tencent.com"
 ARG NODE_VERSION=v24.19.0
 ARG NODE_DIST_MIRROR="https://nodejs.org/dist"
 ARG FFMPEG_MIRROR="https://ghfast.top"
+# 逃生口：空格分隔的「发行目录基础 URL」列表，非空时替换 install-ffmpeg.sh 的内置链路
+ARG FFMPEG_MIRRORS=""
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -24,6 +26,8 @@ WORKDIR /srv
 
 # 静态 ffmpeg 的版本与 sha256 锁定文件（构建层内校验后删除，不留在最终镜像）
 COPY container/ffmpeg.version /srv/ffmpeg.version
+# 下载脚本只在构建层内使用，安装后同一 RUN 内删除，不留在最终文件系统里
+COPY container/install-ffmpeg.sh /usr/local/bin/install-fnmusic-ffmpeg
 
 # Node 在 pip 层之后从官方发行包安装固定版本，并在同层校验完整版本号。24.19.0 与
 # musicdl 依赖 nodejs-wheel 所带的 Node 同版（lxserver v2.2.1 要求 >=22.13.0）：
@@ -31,7 +35,7 @@ COPY container/ffmpeg.version /srv/ffmpeg.version
 # 版本与升级前实际运行的一致。
 # ffmpeg 只用于 musicdl 解码探针：改用锁定 sha256 的静态单文件（ffmpeg-static b6.1.1，
 # 内含 FFmpeg 7.0.2），不装 Debian ffmpeg（它会连带 LLVM/Mesa，压缩后多占 100MB 以上）；
-# 所有下载源都失败才回退发行版包。
+# 下载、续传与校验见 container/install-ffmpeg.sh，所有下载源都失败才回退发行版包。
 # supervisor 仍走发行版包。
 # apt 源默认国内镜像（与 pip 同策略，APT_MIRROR 可覆盖），仅在本构建层内临时替换。
 # 构建容器无法复用"指向本机"的宿主 DNS（Docker 会剔除 127.x 并回退 8.8.8.8，国内不可达），
@@ -40,7 +44,13 @@ COPY container/ffmpeg.version /srv/ffmpeg.version
 # 镜像源与官方源都取不到索引才判失败。安装完成后恢复官方源，宿主机与最终镜像不受影响。
 # 失败文案统一用 "ERROR:" 前缀，不得写出带方括号的 ERROR 标记（注释里也不行）：
 # BuildKit 失败时按行号回显本文件上下文，该字样会被应用中心弹窗错误摘要误收（#109）。
-RUN set -eu; \
+# ffmpeg 与 Node 两个下载步骤各挂一个 BuildKit 缓存目录（cache mount）：下载物留在
+# 本机 Docker 构建缓存里跨版本复用，不进入镜像层，被 Docker 回收后只是
+# 重新下载。不写 syntax 指令——它要求先拉取前端镜像，国内不可靠；内置前端已支持
+# --mount。国内现场构建曾因 ffmpeg 下载源拖满 509 秒（issue #24）：源顺序、慢速熔断
+# 与断点续传见 container/install-ffmpeg.sh。
+RUN --mount=type=cache,id=fnmusic-ffmpeg,target=/var/cache/fnmusic/ffmpeg,sharing=locked \
+    set -eu; \
     fix_dns() { \
         { \
             printf 'nameserver 223.5.5.5\nnameserver 119.29.29.29\n'; \
@@ -76,49 +86,18 @@ RUN set -eu; \
         exit 1; \
     fi; \
     apt-get install -y --no-install-recommends supervisor ca-certificates unzip curl xz-utils; \
-    . /srv/ffmpeg.version; \
-    case "$(dpkg --print-architecture)" in \
-        amd64) ffmpeg_arch="x64"; ffmpeg_sha="${FFMPEG_SHA256_X64}" ;; \
-        arm64) ffmpeg_arch="arm64"; ffmpeg_sha="${FFMPEG_SHA256_ARM64}" ;; \
-        *) echo "ERROR: 不支持的 ffmpeg 架构 $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    ffmpeg_rc=0; \
+    bash /usr/local/bin/install-fnmusic-ffmpeg --version-file /srv/ffmpeg.version \
+        --cache-dir /var/cache/fnmusic/ffmpeg --dest /usr/local/bin/ffmpeg || ffmpeg_rc=$?; \
+    case "${ffmpeg_rc}" in \
+        0) ;; \
+        3) \
+            echo "[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败，回退 Debian ffmpeg 包（镜像会增大约 120MB）" >&2; \
+            apt-get install -y --no-install-recommends ffmpeg; \
+            ffmpeg -version | head -n 1 ;; \
+        *) exit "${ffmpeg_rc}" ;; \
     esac; \
-    if [ -z "${APT_MIRROR:-}" ]; then \
-        _chain="\"\" ${FFMPEG_MIRROR} https://gh-proxy.com"; \
-    else \
-        _chain="${FFMPEG_MIRROR} https://gh-proxy.com https://github.moeyy.xyz \"\""; \
-    fi; \
-    FFMPEG_OK=0; \
-    for mirror in ${_chain}; do \
-        if [ "${mirror}" = "\"\"" ] || [ -z "${mirror}" ]; then \
-            URL="https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}"; \
-        else \
-            URL="${mirror}/https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}"; \
-        fi; \
-        echo "[INFO] 尝试从 ${URL} 下载静态 ffmpeg ${FFMPEG_TAG}..."; \
-        if curl -fSL --connect-timeout 10 --max-time 300 "${URL}/ffmpeg-linux-${ffmpeg_arch}.gz" -o /tmp/ffmpeg.gz \
-            && curl -fSL --connect-timeout 10 --max-time 60 "${URL}/linux-${ffmpeg_arch}.LICENSE" -o /tmp/ffmpeg.LICENSE \
-            && [ "$(sha256sum /tmp/ffmpeg.gz | awk '{print $1}')" = "${ffmpeg_sha}" ] \
-            && [ "$(sha256sum /tmp/ffmpeg.LICENSE | awk '{print $1}')" = "${FFMPEG_LICENSE_SHA256}" ]; then \
-            FFMPEG_OK=1; \
-            break; \
-        fi; \
-        rm -f /tmp/ffmpeg.gz /tmp/ffmpeg.LICENSE; \
-    done; \
-    if [ "${FFMPEG_OK}" -eq 1 ]; then \
-        gunzip -c /tmp/ffmpeg.gz > /usr/local/bin/ffmpeg; \
-        chmod 0755 /usr/local/bin/ffmpeg; \
-        mkdir -p /usr/local/share/licenses/ffmpeg-static; \
-        mv /tmp/ffmpeg.LICENSE /usr/local/share/licenses/ffmpeg-static/LICENSE; \
-        rm -f /tmp/ffmpeg.gz /srv/ffmpeg.version; \
-        /usr/local/bin/ffmpeg -version | head -n 1 | grep -q "^ffmpeg version ${FFMPEG_VERSION}" \
-            || { echo "ERROR: 静态 ffmpeg 版本与锁定值 ${FFMPEG_VERSION} 不符" >&2; exit 1; }; \
-        /usr/local/bin/ffmpeg -version | head -n 1; \
-    else \
-        echo "[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败，回退 Debian ffmpeg 包（镜像会增大约 120MB）" >&2; \
-        rm -f /srv/ffmpeg.version; \
-        apt-get install -y --no-install-recommends ffmpeg; \
-        ffmpeg -version | head -n 1; \
-    fi; \
+    rm -f /usr/local/bin/install-fnmusic-ffmpeg /srv/ffmpeg.version; \
     if [ -n "${APT_MIRROR}" ]; then swap_apt_host "${APT_MIRROR}" 'http://deb.debian.org'; fi; \
     rm -rf /var/lib/apt/lists/*
 
@@ -132,6 +111,8 @@ RUN set -eu; \
 COPY musicdl-service/requirements.txt /srv/req.musicdl
 COPY lxmusic-service/requirements.txt /srv/req.lxmusic
 COPY webui-service/requirements.txt /srv/req.webui
+# pip 不挂缓存目录：这一步的时间花在逐个取索引页并解析上（2026-12-10 实测，国内镜像只
+# 提供 HTML 索引页，67 个包约 11MB），wheel 是否命中缓存对耗时没有影响，只会多占磁盘。
 RUN set -eu; \
     fix_dns() { \
         { \
@@ -152,29 +133,61 @@ RUN set -eu; \
 # Node 发行包同时校验官方 SHASUMS256；镜像仅改变下载源，不改变被校验的文件名。
 # 必须排在 pip 层之后（原因见上）：官方 Node 最后安装，并断言 /usr/local/bin/node
 # 是官方 ELF 二进制而不是 pip 启动器、完整版本号等于锁定值。
-RUN set -eu; \
+# 发行包放进构建缓存目录（见上方 cache mount 说明）：再次构建时先用新取的
+# SHASUMS256 校验缓存包，通过就不再下载；下载带速度下限，慢源很快让位给下一个镜像。
+RUN --mount=type=cache,id=fnmusic-node,target=/var/cache/fnmusic/node,sharing=locked \
+    set -eu; \
     case "$(dpkg --print-architecture)" in \
         amd64) node_arch="x64" ;; \
         arm64) node_arch="arm64" ;; \
         *) echo "ERROR: 不支持的 Node 架构 $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac; \
     node_file="node-${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
-    for mirror in "${NODE_DIST_MIRROR}" "https://npmmirror.com/mirrors/node"; do \
-        base="${mirror%/}/${NODE_VERSION}"; \
-        if curl -fSL --connect-timeout 15 --max-time 300 "${base}/${node_file}" -o "/tmp/${node_file}" \
-            && curl -fSL --connect-timeout 15 --max-time 60 "${base}/SHASUMS256.txt" -o /tmp/SHASUMS256.txt; then \
-            break; \
-        fi; \
-    done; \
-    test -s "/tmp/${node_file}" && test -s /tmp/SHASUMS256.txt; \
-    (cd /tmp && grep "  ${node_file}\$" SHASUMS256.txt | sha256sum -c -); \
-    tar -xJf "/tmp/${node_file}" -C /usr/local --strip-components=1; \
+    node_cache="/var/cache/fnmusic/node"; \
+    node_shasums="/tmp/SHASUMS256.txt"; \
+    node_mirrors="${NODE_DIST_MIRROR} https://npmmirror.com/mirrors/node"; \
+    node_fetch_shasums() { \
+        for mirror in ${node_mirrors}; do \
+            curl -fsSL --connect-timeout 15 --max-time 60 "${mirror%/}/${NODE_VERSION}/SHASUMS256.txt" -o "${node_shasums}" && return 0; \
+        done; \
+        return 1; \
+    }; \
+    node_verified() { \
+        [ -s "${node_cache}/${node_file}" ] && [ -s "${node_shasums}" ] \
+        && (cd "${node_cache}" && grep "  ${node_file}\$" "${node_shasums}" | sha256sum -c - >/dev/null 2>&1); \
+    }; \
+    node_ok=0; \
+    if node_fetch_shasums && node_verified; then \
+        echo "[INFO] 构建缓存里的 ${node_file} 通过 SHASUMS256 校验，跳过下载。"; \
+        node_ok=1; \
+    else \
+        rm -f "${node_cache}/${node_file}"; \
+        for mirror in ${node_mirrors}; do \
+            echo "[INFO] 尝试从 ${mirror%/}/${NODE_VERSION} 下载 ${node_file}..."; \
+            if curl -fsSL --connect-timeout 15 --max-time 300 --speed-limit 102400 --speed-time 20 \
+                    "${mirror%/}/${NODE_VERSION}/${node_file}" -o "${node_cache}/${node_file}.part" \
+                && curl -fsSL --connect-timeout 15 --max-time 60 "${mirror%/}/${NODE_VERSION}/SHASUMS256.txt" -o "${node_shasums}" \
+                && mv -f "${node_cache}/${node_file}.part" "${node_cache}/${node_file}"; then \
+                node_ok=1; \
+                break; \
+            fi; \
+            rm -f "${node_cache}/${node_file}.part"; \
+        done; \
+    fi; \
+    if [ "${node_ok}" -ne 1 ] || [ ! -s "${node_cache}/${node_file}" ] || [ ! -s "${node_shasums}" ]; then \
+        echo "ERROR: Node 发行包或 SHASUMS256 下载失败（${NODE_DIST_MIRROR} 与 npmmirror 均未成功）" >&2; \
+        exit 1; \
+    fi; \
+    (cd "${node_cache}" && grep "  ${node_file}\$" "${node_shasums}" | sha256sum -c -); \
+    find "${node_cache}" -mindepth 1 -maxdepth 1 ! -name "${node_file}" -exec rm -rf {} +; \
+    tar -xJf "${node_cache}/${node_file}" -C /usr/local --strip-components=1; \
     [ "$(head -c 4 /usr/local/bin/node | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] \
         || { echo "ERROR: /usr/local/bin/node 不是官方二进制（被 pip 启动器覆盖）" >&2; exit 1; }; \
     node -e 'const want = "'"${NODE_VERSION}"'"; if (process.version !== want) { console.error(`Node ${process.version} != ${want}`); process.exit(1); }'; \
     node --version; \
     npm --version; \
-    rm -rf "/tmp/${node_file}" /tmp/SHASUMS256.txt /root/.npm \
+    rm -f "${node_shasums}"; \
+    rm -rf /root/.npm \
         /usr/local/include/node /usr/local/share/doc/node \
         /usr/local/share/man/man1/node.1 \
         /usr/local/CHANGELOG.md /usr/local/README.md; \

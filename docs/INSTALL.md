@@ -77,7 +77,7 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 
 | 安装包 | 说明 |
 | :--- | :--- |
-| `fnmusic-ext-x.y.z.fpk` | 通用安装包，同时适配 ARM64 和 amd64；安装时自动下载依赖，也是自动更新与 moo 商店的默认选择。 |
+| `fnmusic-ext-x.y.z.fpk` | 通用安装包，同时适配 ARM64 和 amd64；安装时在本机现场构建应用镜像并联网下载依赖（首次通常 2–3 分钟），也是自动更新与 moo 商店的默认选择。 |
 | `fnmusic-ext-<版本>-prebuilt-arm64.fpk`（例如 `fnmusic-ext-3.0.0-1-prebuilt-arm64.fpk`） | 适配 ARM64 CPU 的预构建安装包；安装时无需下载依赖。 |
 | `fnmusic-ext-<版本>-prebuilt-amd64.fpk`（例如 `fnmusic-ext-3.0.0-1-prebuilt-amd64.fpk`） | 适配 amd64 CPU 的预构建安装包；安装时无需下载依赖。 |
 
@@ -86,6 +86,8 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 环境变量 `FNMUSIC_IMAGE_BUNDLE` 可控制镜像来源：`auto`（默认，有归档走离线、无归档回落现场构建）、`0`（强制现场构建）、`1`（强制离线，归档缺失或校验不符时明确失败，不静默降级）。
 
 预构建包内的应用镜像归档是 xz 压缩的（`fnmusic-sources-image.tar.xz`），安装时需要系统有 `xz` 命令或 Python 的 `lzma` 模块（fnOS 两者都自带）。两者都没有时安装会明确提示：可安装 `xz-utils`，或设置 `FNMUSIC_IMAGE_BUNDLE=0` 改为现场构建。
+
+通用包的现场构建需要联网下载 FFmpeg 与 Node：FFmpeg 优先从国内 CDN 下载，Node 先从官网下载；下载源连不上或过慢（低于 100 KB/s 持续 20 秒）时自动换下一个源，FFmpeg 还支持断点续传。下载物留在本机 Docker 构建缓存里，之后的升级如果需要重新构建，不必再下载。FFmpeg 的下载源不可用时，可在 `.env` 设置 `FNMUSIC_FFMPEG_MIRRORS` 自行指定（空格分隔的发行目录地址，内容仍按 sha256 校验），下次升级时生效；全部下载源都失败时回退为发行版的 FFmpeg 包。
 
 > 曾用 git clone 脚本方式部署的用户：请先在原部署目录执行 `sudo ./restore.sh` 释放部署登记，再安装 fpk，否则安装会因部署冲突而中止（保护既有部署不被静默接管）。
 
@@ -441,13 +443,16 @@ WebUI 或安装向导的错误分类含义：**下载失败**（URL 不可达/�
 
 ### fpk 安装一直卡在 55% 左右（issue #24）
 
-55% 对应 fpk 安装器执行 `install.sh` 的阶段。**3.0.0 起 fpk 内置离线镜像归档，
-安装不再现场构建容器镜像，此问题大幅缓解**；若使用旧版本 fpk 或强制了现场构建
-（`FNMUSIC_IMAGE_BUNDLE=0`），卡住几乎都是**网络拉取慢**（国内直连境外源受限）。
+55% 对应 fpk 安装器执行 `install.sh` 的阶段，这段时间应用中心不显示进度。**预构建包内置
+离线镜像归档，不现场构建；通用包会在本机现场构建应用镜像**，需要联网下载依赖，首次
+通常 2–3 分钟，网络差时更久——进度停在这里不等于卡死。3.3.0 至 3.4.0a 的通用包没有
+慢速切换，遇到下载源过慢时可能在这一步停十多分钟；此后的版本会自动换源并续传。
+设置了 `FNMUSIC_IMAGE_BUNDLE=0`（强制现场构建）时同样走这条链路。
 排查步骤：
 
 1. **看真实进度**：安装日志在 `/var/log/apps/fnmusic-ext-install.log`（卸载也不删）。
-   v2.5.0 起拉取镜像/等待服务每 30 秒打一行心跳，能看到"仍在拉取…（已等 Ns）"即代表
+   现场构建时能看到 `尝试从 … 下载 …`、`通过 sha256 校验` 等行；v2.5.0 起拉取镜像/
+   等待服务每 30 秒打一行心跳，能看到"仍在拉取…（已等 Ns）"即代表
    在正常推进，耐心等完即可。
 2. **自测网络**（任一失败即网络受限）：
    ```bash
@@ -459,6 +464,8 @@ WebUI 或安装向导的错误分类含义：**下载失败**（URL 不可达/�
    fnOS Docker 设置界面）加 `proxies` 段，重启 Docker 后重新安装。
 4. **手动换镜像源**：`FNMUSIC_DOCKER_MIRRORS="docker.m.daocloud.io docker.1ms.run"`
    或直接 `BASE_IMAGE=docker.m.daocloud.io/library/python:3.13-slim ./install.sh`。
+   静态 FFmpeg 的下载源可用 `FNMUSIC_FFMPEG_MIRRORS` 指定，见
+   [我该选择哪一个安装包？](#which-fpk)。
 5. 反馈问题时运行 `bash scripts/collect_support_info.sh`，把输出整段贴到 issue
    （只读收集，不含任何密钥）。
 

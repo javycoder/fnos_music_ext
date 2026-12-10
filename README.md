@@ -167,7 +167,7 @@ musicdl 平台编号与短名见 [平台清单](musicdl-service/PLATFORMS.md)。
 <details>
 <summary><strong>可选：大模型推荐</strong></summary>
 
-在「高级 · 大模型」填写 Base URL、API Key 和模型，选择 Chat Completions 或 Responses 协议，可按需展开调整单次请求超时（5–60 秒，默认 20 秒）与输出上限，然后**独立勾选**「大模型每日推荐」或「大模型猜你喜欢」并保存。仅填写接口不会开启任何用途；接口不完整时不调用模型。保存后可点击「大模型测试」，基于当前已保存配置用固定歌曲样例跑一次端到端推荐与 JSON 解析验证，直接查看耗时、超时状态、失败阶段、Token 用量与解析样例；若用于每日推荐且单次超时设为超过 40 秒，请留意 `.env` 中 `FNMUSIC_RECOMMEND_BUDGET_S`（默认 40 秒）总预算。
+在「高级 · 大模型」填写 Base URL、API Key 和模型，选择 Chat Completions 或 Responses 协议，可按需展开调整单次请求超时（5–60 秒，默认 60 秒）与输出上限，然后**独立勾选**「大模型每日推荐」或「大模型猜你喜欢」并保存。仅填写接口不会开启任何用途；接口不完整时不调用模型。保存后可点击「大模型测试」，基于当前已保存配置用固定歌曲样例跑一次端到端推荐与 JSON 解析验证，直接查看耗时、超时状态、失败阶段、Token 用量与解析样例；每日/热门推荐整条构建链的 `FNMUSIC_RECOMMEND_BUDGET_S` 总预算默认 120 秒，为模型生成、歌曲搜索与可播放性验证留出余量。已有 `.env` 中显式设置的超时和总预算保持不变，可按需调整。
 
 - **每日推荐：** 显式启用且接口完整时，为每位用户生成个人推荐，并由本地曲库补齐；否则保留音源原生推荐及本地兜底流程。关闭每日推荐总开关会关闭该歌单链路。
 - **猜你喜欢：** 支持个人口味、本地探索与新歌联动；仍要求至少 20 首本地候选。数量可设为 0–100 的整数（默认 20，0 停止该模式的生成与展示），生成间隔默认 0.5 小时，最小 0.5 小时。
@@ -274,7 +274,7 @@ native 模式会探测 Node.js、ffmpeg / ffprobe 等依赖；洛雪 v2.2.1 要�
 | 每日 / 热门推荐 | `FNMUSIC_RECOMMEND_DAILY` / `FNMUSIC_RECOMMEND_HOT` | 均为 `true` |
 | 公共 / 全用户同步 / 网易账号 / 网易常驻歌单 | `FNMUSIC_PUBLIC_PLAYLISTS_ENABLED` / `FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL` / `FNMUSIC_NETEASE_MY_PLAYLISTS` / `FNMUSIC_NETEASE_PLAYLIST_RESIDENT` | 均为 `false` |
 | 收藏自动绑定本地 | `FNMUSIC_FAV_AUTO_BIND` | `false` |
-| 大模型连接与超时 | `FNMUSIC_LLM_BASE_URL` / `FNMUSIC_LLM_API_KEY` / `FNMUSIC_LLM_MODEL` / `FNMUSIC_LLM_TIMEOUT_S` | 只填连接不会启用用途；单次超时 5–60 秒（默认 20），支持热重载 |
+| 大模型连接与超时 | `FNMUSIC_LLM_BASE_URL` / `FNMUSIC_LLM_API_KEY` / `FNMUSIC_LLM_MODEL` / `FNMUSIC_LLM_TIMEOUT_S` | 只填连接不会启用用途；单次超时 5–60 秒（默认 60），支持热重载 |
 | 大模型用途 | `FNMUSIC_LLM_DAILY_ENABLED` / `FNMUSIC_LLM_LIKED_ENABLED` | 均为 `false`，独立开启；可在管理页执行「大模型测试」 |
 
 ### 更新、停止与还原

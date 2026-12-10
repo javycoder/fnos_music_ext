@@ -365,9 +365,11 @@ def test_compose_build_args_mirror_passthrough():
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     build = compose["services"]["fnmusic-sources"]["build"]
     args = build["args"]
-    for name in ("BASE_IMAGE", "PIP_INDEX_URL", "APT_MIRROR"):
+    for name in ("BASE_IMAGE", "PIP_INDEX_URL", "APT_MIRROR", "FFMPEG_MIRRORS"):
         assert name in args and "${" in args[name], f"构建参数 {name} 需从 .env 透传"
     # issue #71：默认构建不依赖 BuildKit 的 network.host 授权。
+    # 静态 ffmpeg 下载源逃生口：留空即内置链路，不能写死某个镜像站
+    assert args["FFMPEG_MIRRORS"] == "${FNMUSIC_FFMPEG_MIRRORS:-}"
     assert build.get("network", "default") == "default"
     assert not build.get("entitlements")
 
@@ -384,27 +386,36 @@ def _version_file(path):
 def test_dockerfile_slimming_contract():
     """镜像瘦身契约：静态 ffmpeg 逐架构锁定、去重 Node/PyAV、官方 Node 最后安装。"""
     text = (CONTAINER_DIR / "Dockerfile").read_text(encoding="utf-8")
+    downloader = (CONTAINER_DIR / "install-ffmpeg.sh").read_text(encoding="utf-8")
     lock = _version_file(CONTAINER_DIR / "ffmpeg.version")
     # 锁定文件：tag + 两架构 gzip 包 sha256 + 许可文本 sha256，均为完整十六进制
     assert lock["FFMPEG_TAG"], "ffmpeg.version 缺少 FFMPEG_TAG"
     for key in ("FFMPEG_SHA256_X64", "FFMPEG_SHA256_ARM64", "FFMPEG_LICENSE_SHA256"):
         assert len(lock[key]) == 64 and all(c in "0123456789abcdef" for c in lock[key]), key
     assert lock["FFMPEG_SHA256_X64"] != lock["FFMPEG_SHA256_ARM64"]
-    # 发行包标签不是 FFmpeg 版本号：锁定文件单独给出二进制的真实版本，构建时断言首行
+    # 发行包标签不是 FFmpeg 版本号：锁定文件单独给出二进制的真实版本，安装后断言首行
     assert re.fullmatch(r"\d+\.\d+\.\d+", lock["FFMPEG_VERSION"]), lock.get("FFMPEG_VERSION")
-    assert 'grep -q "^ffmpeg version ${FFMPEG_VERSION}"' in text
-    # apt 主安装行不再带 Debian ffmpeg；静态包按锁定文件逐架构校验，失败才回退 apt
+    assert '"ffmpeg version ${FFMPEG_VERSION}"[!0-9.]*' in downloader
+    # apt 主安装行不再带 Debian ffmpeg；静态包由独立脚本按锁定文件逐架构校验，失败才回退 apt
     assert "COPY container/ffmpeg.version /srv/ffmpeg.version" in text
+    assert "COPY container/install-ffmpeg.sh /usr/local/bin/install-fnmusic-ffmpeg" in text
     assert "apt-get install -y --no-install-recommends supervisor ca-certificates unzip curl xz-utils;" in text
     assert "apt-get install -y --no-install-recommends ffmpeg supervisor" not in text
-    assert ". /srv/ffmpeg.version;" in text
-    assert '"${FFMPEG_SHA256_X64}"' in text and '"${FFMPEG_SHA256_ARM64}"' in text
-    assert '"${FFMPEG_LICENSE_SHA256}"' in text
-    assert "eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}" in text
+    assert ". /srv/ffmpeg.version;" not in text
+    assert '"${FFMPEG_SHA256_X64:-}"' in downloader and '"${FFMPEG_SHA256_ARM64:-}"' in downloader
+    assert '"${FFMPEG_LICENSE_SHA256:-}"' in downloader
+    assert "eugeneware/ffmpeg-static/releases/download/${FFMPEG_TAG}" in downloader
     assert "/usr/local/bin/ffmpeg" in text
     # 下载链全部失败时的唯一回退：发行版 ffmpeg，回退前给出醒目 WARN
+    call = text.index("bash /usr/local/bin/install-fnmusic-ffmpeg --version-file /srv/ffmpeg.version")
     fallback = text.index("apt-get install -y --no-install-recommends ffmpeg;")
+    assert call < fallback
     assert text.rfind("[WARN] 静态 ffmpeg 下载或 sha256 校验全部失败", 0, fallback) != -1
+    # 只有「各源全部失败」（退出码 3）才回退；架构不支持等硬错误原样失败，不得被回退掩盖
+    install_block = text[call:text.index("rm -f /usr/local/bin/install-fnmusic-ffmpeg /srv/ffmpeg.version;")]
+    assert '3)' in install_block and '*) exit "${ffmpeg_rc}" ;;' in install_block
+    # 下载脚本只在构建层内使用：不留在最终文件系统里
+    assert "rm -f /usr/local/bin/install-fnmusic-ffmpeg /srv/ffmpeg.version;" in text
     # 去重：pip 层安装后卸载 av / nodejs-wheel 三件套并断言不在
     assert "pip uninstall -y av nodejs-wheel nodejs-wheel-binaries" in text
     assert 'u.find_spec(n) is not None' in text
@@ -416,7 +427,36 @@ def test_dockerfile_slimming_contract():
     assert text.count("process.version !== want") == 1
     # /usr/local/bin/node 必须是官方 ELF 二进制，而不是 pip 启动器脚本
     assert '"7f454c46"' in text
-    assert text.index('"7f454c46"') > text.index('tar -xJf "/tmp/${node_file}"')
+    assert text.index('"7f454c46"') > text.index('tar -xJf "${node_cache}/${node_file}"')
+
+
+def test_dockerfile_build_cache_mounts():
+    """ffmpeg 与 Node 的下载物进 BuildKit 缓存目录：跨版本复用，不进镜像层。
+
+    通用包现场构建曾因 ffmpeg 下载拖满 509 秒（issue #24）；缓存命中后这一步连同
+    Node 的下载都不再发生。缓存目录只是加速手段：镜像运行期行为不变。pip 不在其中：
+    它的时间花在索引页上，wheel 缓存不缩短构建（2026-12-10 实测）。
+    """
+    text = (CONTAINER_DIR / "Dockerfile").read_text(encoding="utf-8")
+    mounts = re.findall(r"RUN --mount=type=cache,id=([\w-]+),target=(\S+?),sharing=locked", text)
+    assert mounts == [
+        ("fnmusic-ffmpeg", "/var/cache/fnmusic/ffmpeg"),
+        ("fnmusic-node", "/var/cache/fnmusic/node"),
+    ]
+    assert text.count("RUN --mount=") == len(mounts)
+    # 不写 syntax 指令：它要求先从 Docker Hub 拉前端镜像，国内不可靠
+    assert "# syntax=" not in text
+    # ffmpeg 脚本读写的缓存目录必须就是挂载点，否则缓存落不下来
+    ffmpeg_step = text.split("RUN --mount=type=cache,id=fnmusic-ffmpeg")[1].split("\nRUN ")[0]
+    assert "--cache-dir /var/cache/fnmusic/ffmpeg" in ffmpeg_step
+    # 运行期不写 pip 缓存的行为不变
+    env_block = text.split("ENV ", 1)[1].split("\n\n", 1)[0]
+    assert "PIP_NO_CACHE_DIR=1" in env_block
+    # Node：发行包落进缓存目录后再解压，缓存包先用新取的 SHASUMS256 校验
+    node_step = text.split("RUN --mount=type=cache,id=fnmusic-node")[1].split("\nRUN ")[0]
+    assert 'node_cache="/var/cache/fnmusic/node";' in node_step
+    assert "if node_fetch_shasums && node_verified; then" in node_step
+    assert node_step.rindex("sha256sum -c -") < node_step.index("tar -xJf")
 
 
 def test_dockerfile_assembly():
@@ -430,6 +470,7 @@ def test_dockerfile_assembly():
     assert "netease-service/package.json" in text
     assert "container/lxserver.version" in text
     assert "container/ensure_lxserver_native.sh" in text
+    assert "container/install-ffmpeg.sh" in text
     assert "ensure-lxserver-native" in text
     assert "FROM runtime-base AS lx-prepare" in text
     assert "COPY --from=lx-prepare --chown=appuser:appuser /srv/lxserver /srv/lxserver" in text
@@ -500,6 +541,8 @@ def test_dockerfile_network_fallback_resilience():
     assert "均未取到索引" in apt_step
     assert "daemon.json" in apt_step
     assert "[ERROR]" not in text
+    # ffmpeg 下载脚本在构建层内运行，它的输出同样会进安装日志
+    assert "[ERROR]" not in (CONTAINER_DIR / "install-ffmpeg.sh").read_text(encoding="utf-8")
     # 双源失败时必须报告备用 DNS 注入是否真正生效，区分「注入失败」与「源不可达」
     assert "注入未生效" in apt_step
     # pip 步骤：同样自带 DNS 自愈（resolv.conf 改写不跨 RUN 层）+ 官方 PyPI 回退

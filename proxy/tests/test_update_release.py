@@ -72,6 +72,45 @@ def test_normalize_release_rejects_prerelease_and_draft():
     assert normalize_release(raw_bad_tag, "github") is None
 
 
+@pytest.mark.parametrize("assets", [None, [], [
+    {"name": "Source code.zip", "browser_download_url": "https://gitee.com/source.zip"},
+]])
+def test_gitee_without_fpk_assets_does_not_affect_github_selection(assets):
+    metadata = {"tag_name": "v3.3.0", "prerelease": False,
+                "body": "安装包请到 GitHub Release 下载"}
+    if assets is not None:
+        metadata["assets"] = assets
+    gitee = normalize_release(metadata, "gitee")
+    assert gitee is not None
+    assert select_release_assets(gitee, "amd64") is None
+
+    github = normalize_release({
+        "tag_name": "v3.3.0", "prerelease": False,
+        "assets": [
+            {"name": "fnmusic-ext-3.3.0-2.fpk",
+             "browser_download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v3.3.0/fnmusic-ext-3.3.0-2.fpk",
+             "digest": "sha256:" + "a" * 64},
+            {"name": "fnmusic-ext-3.3.0-2.fpk.sha256",
+             "browser_download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v3.3.0/fnmusic-ext-3.3.0-2.fpk.sha256"},
+        ],
+    }, "github")
+    assert github is not None
+    selected = select_release_assets(github, "amd64")
+    assert selected is not None
+    assert selected["source"] == "github"
+    assert selected["install_version"] == "3.3.0-2"
+    assert selected["sha256"] == "a" * 64
+
+
+@pytest.mark.parametrize("tag", ["v3.3.0a", "v3.3.0-rc1", "3.3.0-2"])
+def test_nonformal_tags_are_not_normalized_even_with_valid_assets(tag):
+    assert normalize_release({
+        "tag_name": tag, "prerelease": False,
+        "assets": [{"name": "fnmusic-ext-3.3.0-2.fpk",
+                    "browser_download_url": "https://example.com/package.fpk"}],
+    }, "github") is None
+
+
 def test_select_release_assets_universal_and_arch_specific():
     universal_release = {
         "tag_name": "v2.12.4",

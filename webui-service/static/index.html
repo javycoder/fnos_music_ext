@@ -651,7 +651,7 @@
                   <option value="responses">Responses（/responses）</option>
                 </select>
               </label>
-              <label class="field"><span>单次请求超时（秒）</span><input class="input" id="llm-timeout" type="number" min="5" max="60" step="any" value="20"></label>
+              <label class="field"><span>单次请求超时（秒）</span><input class="input" id="llm-timeout" type="number" min="5" max="60" step="any" value="60"></label>
               <label class="field"><span>单次最大输出 Token</span><input class="input" id="llm-max-tokens" type="number" min="256" max="131072" step="1" value="8192"></label>
               <label class="field"><span>每日 Token 消耗上限（0 为不限制）</span><input class="input" id="llm-daily-limit" type="number" min="0" step="1" value="1000000"></label>
               <label class="field"><span>附加请求参数（JSON 对象，选填）</span><input class="input" id="llm-extra-body" placeholder='{"thinking":{"type":"disabled"}}'></label>
@@ -933,7 +933,7 @@
   <template data-help-id="llm">
     <p><b>用途：</b>接入 OpenAI 兼容大模型（如 DeepSeek、GPT-4o-mini），按你的曲库与收听偏好生成推荐歌单。填好接口<b>不会自动启用</b>推荐用途，需分别勾选「猜你喜欢」与「每日推荐」。每日推荐优先级：网易原生推荐 &gt; 大模型 &gt; 本地曲库兜底。</p>
     <p><b>生成规则：</b>猜你喜欢间隔至少 0.5 小时，数量 0–100；数量为 0 时<b>停止生成且不展示猜你喜欢</b>。首批生成后从<b>首次被客户端获取</b>开始计时，尚未被获取的批次<b>不会到期或轮换</b>，间隔不是缓存失效时间。取消用途或当日 Token 用尽会回到本地推荐，本地推荐门槛不变：<b>本地有效、未收藏候选至少 20 首</b>。</p>
-    <p><b>接口参数：</b>模型留空使用 <code>gpt-4o-mini</code>；单次请求超时支持 5–60 秒（默认 20 秒），慢模型或推理模型可适当调大（注意每日推荐整条构建链默认还有 40 秒总预算 <code>FNMUSIC_RECOMMEND_BUDGET_S</code>，单次超时大于 40 秒时若用于每日推荐请留意在 <code>.env</code> 中同步调大总预算）。每日 Token 上限填 <code>0</code> 表示不限制，达到上限当天暂停调用、次日重置。单次最大输出默认 8192，包含推理 token。</p>
+    <p><b>接口参数：</b>模型留空使用 <code>gpt-4o-mini</code>；单次请求超时支持 5–60 秒（默认 60 秒）；每日/热门推荐整条构建链的总预算 <code>FNMUSIC_RECOMMEND_BUDGET_S</code> 默认 120 秒，为模型生成、歌曲搜索与可播放性验证留出余量。已有 <code>.env</code> 中显式设置的超时和总预算保持不变，可按需调整。每日 Token 上限填 <code>0</code> 表示不限制，达到上限当天暂停调用、次日重置。单次最大输出默认 8192，包含推理 token。</p>
     <p><b>大模型测试：</b>使用当前<b>已保存</b>的接口地址、密钥、模型、协议、单次最大输出与超时设置，发起一次固定样例歌曲推荐与 JSON 解析验证，用于暴露连通、鉴权、模型名、输出超限、内容审查、实际耗时、是否超时、Token 用量及 JSON 不可解析等问题；测试消耗会如实计入当日用量。</p>
     <p><b>DeepSeek 读取响应超时或正文为空：</b>可在「附加请求参数」中实际填入 <code>{"thinking":{"type":"disabled"}}</code> 并保存，再触发一次推荐对比。框里的灰色文字只是示例，留空不会关闭思考。若显示连接超时，请先检查 NAS 到接口地址的网络，不必反复换密钥。</p>
     <p>如果推理模型仍返回空正文，可尝试调大单次最大输出。保存后代理热重载生效；启用后会后台预生成首批，不必先打开歌单。</p>
@@ -985,7 +985,7 @@
       <div class="update-changelog" id="update-modal-changelog"></div>
 
       <!-- 确认提示文本 -->
-      <div id="update-modal-prompt" class="update-prompt" hidden></div>
+      <div id="update-modal-prompt" class="update-prompt" role="status" aria-live="polite">准备中，正在检查自动安装能力与安装包…</div>
 
       <!-- 下载与安装进度条 -->
       <div id="update-modal-progress" class="update-progress-block" hidden>
@@ -1004,8 +1004,9 @@
 
       <div class="btn-row modal-actions">
         <button class="btn" id="update-cancel-btn">取消</button>
-        <button class="btn primary" id="update-install-btn" hidden>下载并安装</button>
-        <a class="btn primary" id="update-upgrade-btn" target="_blank" rel="noopener">升级</a>
+        <button class="btn" id="update-retry-btn" hidden>重新检查安装条件</button>
+        <button class="btn primary" id="update-install-btn" disabled>下载并安装</button>
+        <a class="btn" id="update-upgrade-btn" target="_blank" rel="noopener noreferrer">手动下载安装包（备用）</a>
       </div>
     </div>
   </div>

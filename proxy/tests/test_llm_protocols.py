@@ -5,6 +5,7 @@
 HTTP 一律走 httpx.MockTransport，不出网。
 """
 import asyncio
+import importlib.util
 import json
 import os
 import stat
@@ -214,6 +215,55 @@ async def test_http_error_timeout_and_bad_json_reasons(monkeypatch):
         with pytest.raises(dailyrec.LLMFailure) as excinfo:
             await dailyrec.call_llm(client, "p")
     assert excinfo.value.reason == "timeout"
+
+
+@pytest.mark.parametrize(("timeout", "budget", "expected_timeout", "expected_budget"), [
+    (None, None, 60.0, 120.0),
+    ("", "", 60.0, 120.0),
+    ("bad", "bad", 60.0, 120.0),
+    ("20", "40", 20.0, 40.0),
+    ("12.5", "90.5", 12.5, 90.5),
+    ("1", "1", 5.0, 10.0),
+    ("999", "999", 60.0, 180.0),
+])
+def test_timeout_and_build_budget_defaults_and_overrides(
+    monkeypatch, timeout, budget, expected_timeout, expected_budget,
+):
+    for key, value in (("FNMUSIC_LLM_TIMEOUT_S", timeout), ("FNMUSIC_RECOMMEND_BUDGET_S", budget)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+
+    spec = importlib.util.spec_from_file_location("proxy._recommend_defaults", dailyrec.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.LLM_TIMEOUT_S == module.llm_timeout_s() == expected_timeout
+    assert module.BUILD_BUDGET_S == module.build_budget_s() == expected_budget
+
+    monkeypatch.setenv("FNMUSIC_LLM_TIMEOUT_S", "25.5")
+    monkeypatch.setenv("FNMUSIC_RECOMMEND_BUDGET_S", "100.5")
+    assert module.llm_timeout_s() == 25.5
+    assert module.build_budget_s() == 100.5
+
+
+@pytest.mark.anyio
+async def test_manual_probe_uses_default_timeout_and_budget(monkeypatch):
+    _configure_llm(monkeypatch)
+    monkeypatch.delenv("FNMUSIC_LLM_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("FNMUSIC_RECOMMEND_BUDGET_S", raising=False)
+
+    def handler(request):
+        assert all(value == 60.0 for value in request.extensions["timeout"].values())
+        return httpx.Response(200, json=_chat_body(json.dumps(_CANDIDATES)))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        report = await dailyrec.test_llm_config(client)
+
+    assert report["ok"] is True
+    assert report["config"]["timeout_s"] == 60.0
+    assert dailyrec.build_budget_s() == 120.0
+    assert report["budget_warning"] == ""
 
 
 @pytest.mark.anyio

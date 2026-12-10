@@ -102,6 +102,7 @@ async function api(path, options, timeoutMs = 0) {
     if (!resp.ok) {
       const err = new Error(body.error || body.detail || `HTTP ${resp.status}`);
       err.status = resp.status;
+      err.error_code = body.error_code || body.code || "";
       err.body = body;
       throw err;
     }
@@ -930,7 +931,7 @@ function applyConfigToForm() {
   const hasLlmTimeout = Boolean(configSchema.FNMUSIC_LLM_TIMEOUT_S);
   if ($("#llm-timeout")) {
     $("#llm-timeout").disabled = !hasLlmTimeout;
-    $("#llm-timeout").value = v.FNMUSIC_LLM_TIMEOUT_S ?? "20";
+    $("#llm-timeout").value = v.FNMUSIC_LLM_TIMEOUT_S ?? "60";
   }
   $("#llm-max-tokens").value = v.FNMUSIC_LLM_MAX_TOKENS || "8192";
   $("#llm-daily-limit").value = v.FNMUSIC_LLM_DAILY_TOKEN_LIMIT ?? "1000000";
@@ -4451,91 +4452,184 @@ function fmtDate(iso) {
 }
 
 let updateTargetSnapshot = null;
+let updatePrepareSeq = 0;
 let selfUpdateJobId = null;
 let selfUpdatePollTimer = null;
+let selfUpdatePollSeq = 0;
+let selfUpdateOperationSeq = 0;
+let selfUpdateSubmitting = false;
+let selfUpdateUncertain = false;
 
-function openUpdateModal() {
-  if (!updateInfo || !updateInfo.has_update) return;
-  const latest = updateInfo.latest || {};
-  $("#update-modal-version").textContent = formatVersionLabel(latest.version || updateInfo.current_version);
-  $("#update-modal-date").textContent = fmtDate(latest.published_at);
-  // release 说明来自外部仓库，textContent 注入防 XSS
-  $("#update-modal-changelog").textContent = latest.changelog || "暂无更新说明";
-  // 升级跳转跟随检查源：GitHub 查到跳 GitHub release 页，Gitee 查到跳 Gitee 发行版页
-  $("#update-upgrade-btn").href = latest.html_url || "#";
-  $("#update-modal").hidden = false;
-
-  // 重置弹窗内动态区域
-  $("#update-modal-prompt").hidden = true;
-  $("#update-modal-error").hidden = true;
-  $("#update-modal-progress").hidden = !selfUpdateJobId;
-  $("#update-install-btn").hidden = true;
-  $("#update-install-btn").disabled = false;
-  $("#update-upgrade-btn").hidden = false;
-
-  if (selfUpdateJobId) {
-    $("#update-upgrade-btn").hidden = true;
-    return;
-  }
-
-  // 异步解析安装目标与架构匹配（若失败或为直连 501 则降级展示手动升级外链）
-  const tagStr = String(latest.tag_name || latest.version || "").trim();
-  if (!tagStr) return;
-  const tag = tagStr.startsWith("v") ? tagStr : `v${tagStr}`;
-  api(`/api/self-update/target?tag=${encodeURIComponent(tag)}`).then((res) => {
-    if (res && res.ok && res.target) {
-      updateTargetSnapshot = res.target;
-      const verText = formatVersionLabel(res.target.tag || res.target.formal_base);
-      const installVer = res.target.install_version || res.target.formal_base;
-      $("#update-modal-prompt").textContent = `是否下载并安装 ${verText}（安装版本 ${installVer}）？`;
-      $("#update-modal-prompt").hidden = false;
-      $("#update-install-btn").hidden = false;
-      $("#update-install-btn").disabled = false;
-      $("#update-upgrade-btn").hidden = true;
-    }
-  }).catch(() => {
-    $("#update-upgrade-btn").hidden = false;
-  });
+function selfUpdateStored(key, value) {
+  try {
+    if (value === undefined) return window.localStorage.getItem(key);
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
+  } catch (_) { /* 存储不可用仍可在当前页面跟踪任务 */ }
+  return null;
 }
 
-async function startSelfUpdate() {
-  if (!updateTargetSnapshot || !updateTargetSnapshot.target_id) return;
+function selfUpdateErrorText(value, fallback) {
+  const body = (value && value.body) || value || {};
+  const code = body.error_code || body.code || "";
+  const message = body.error || body.reason || body.message || body.detail || fallback;
+  return `${message}${code ? `（${code}）` : ""}`;
+}
+
+function showSelfUpdateError(value, fallback, retry = true) {
+  updateTargetSnapshot = null;
+  $("#update-modal-prompt").hidden = true;
+  $("#update-modal-progress").hidden = true;
+  $("#update-modal-error").hidden = false;
+  $("#update-error-text").textContent = selfUpdateErrorText(value, fallback);
+  $("#update-error-link").hidden = true;
+  $("#update-install-btn").hidden = false;
   $("#update-install-btn").disabled = true;
-  $("#update-install-btn").hidden = true;
-  $("#update-upgrade-btn").hidden = true;
+  $("#update-retry-btn").textContent = selfUpdateJobId || selfUpdateUncertain ? "刷新任务状态" : "重新检查安装条件";
+  $("#update-retry-btn").hidden = !retry;
+}
+
+function showSelfUpdateProgress() {
+  updateTargetSnapshot = null;
   $("#update-modal-prompt").hidden = true;
   $("#update-modal-error").hidden = true;
   $("#update-modal-progress").hidden = false;
-  $("#update-progress-phase").textContent = "正在提交更新任务...";
-  $("#update-progress-bar").style.width = "0%";
-  $("#update-progress-detail").textContent = "准备中...";
+  $("#update-install-btn").disabled = true;
+  $("#update-retry-btn").hidden = true;
+}
 
+function adoptSelfUpdateJob(job) {
+  if (!job || !job.id) return false;
+  updatePrepareSeq++;
+  selfUpdateOperationSeq++;
+  selfUpdateJobId = String(job.id);
+  selfUpdateUncertain = false;
+  selfUpdateStored("fnmusic_self_update_pending", null);
+  selfUpdateStored("fnmusic_self_update_job_id", selfUpdateJobId);
+  showSelfUpdateProgress();
+  return true;
+}
+
+function openUpdateModal() {
+  if (!selfUpdateJobId) selfUpdateJobId = selfUpdateStored("fnmusic_self_update_job_id");
+  if (selfUpdateStored("fnmusic_self_update_pending")) selfUpdateUncertain = true;
+  if ((!updateInfo || !updateInfo.has_update) && !selfUpdateJobId && !selfUpdateUncertain && !selfUpdateSubmitting) return;
+  const latest = (updateInfo && updateInfo.latest) || {};
+  $("#update-modal-version").textContent = formatVersionLabel(latest.version || (updateInfo && updateInfo.current_version) || "");
+  $("#update-modal-date").textContent = fmtDate(latest.published_at);
+  // 所有发行说明/错误来自外部，以纯文本展示；外链只允许 HTTPS 手动下载页。
+  $("#update-modal-changelog").textContent = latest.changelog || "暂无更新说明";
+  const releaseUrl = String(latest.html_url || "");
+  $("#update-upgrade-btn").href = /^https:\/\//i.test(releaseUrl)
+    ? releaseUrl : "https://github.com/javycoder/fnos_music_ext/releases";
+  $("#update-upgrade-btn").hidden = false;
+  $("#update-modal").hidden = false;
+  if (selfUpdateJobId) {
+    showSelfUpdateProgress();
+    pollSelfUpdate(selfUpdateJobId);
+  } else if (selfUpdateSubmitting) {
+    showSelfUpdateProgress();
+  } else if (selfUpdateUncertain) {
+    showSelfUpdateError(null, "安装请求结果待确认，请刷新任务状态或前往飞牛应用中心核实；不会自动重新安装。");
+  } else {
+    prepareSelfUpdate().catch(() => {});
+  }
+}
+
+async function prepareSelfUpdate() {
+  if (selfUpdateJobId || selfUpdateSubmitting || selfUpdateUncertain) return;
+  const seq = ++updatePrepareSeq;
+  updateTargetSnapshot = null;
+  $("#update-modal-error").hidden = true;
+  $("#update-error-link").hidden = true;
+  $("#update-modal-progress").hidden = true;
+  $("#update-modal-prompt").hidden = false;
+  $("#update-modal-prompt").textContent = "准备中，正在检查自动安装能力与安装包…";
+  $("#update-install-btn").hidden = false;
+  $("#update-install-btn").disabled = true;
+  $("#update-retry-btn").hidden = true;
+  const current = () => seq === updatePrepareSeq && !$("#update-modal").hidden && !selfUpdateJobId && !selfUpdateSubmitting;
+  try {
+    const res = await api("/api/self-update");
+    if (!current()) return;
+    if (!res || !res.ok) throw res || new Error("检查自动安装能力失败");
+    if (res.job && res.job.status !== "failed" && res.job.status !== "completed") {
+      if (!adoptSelfUpdateJob(res.job)) throw new Error("更新任务响应格式无效");
+      pollSelfUpdate(selfUpdateJobId);
+      return;
+    }
+    // 能力缺失/旧后端均失败关闭；原生升级未开放时不能以下载成功代替安装能力。
+    const capability = res.capability || {};
+    if (capability.allowed !== true || capability.native_upgrade !== true) {
+      showSelfUpdateError(capability, "当前环境不支持自动安装，请使用备用手动下载并在飞牛应用中心安装。");
+      return;
+    }
+    const latest = (updateInfo && updateInfo.latest) || {};
+    const tagStr = String(latest.tag_name || latest.version || "").trim();
+    if (!tagStr) throw new Error("缺少目标版本，请重新检查更新");
+    const tag = tagStr.startsWith("v") ? tagStr : `v${tagStr}`;
+    const targetRes = await api(`/api/self-update/target?tag=${encodeURIComponent(tag)}`);
+    if (!current()) return;
+    if (!targetRes || !targetRes.ok || !targetRes.target || !targetRes.target.target_id) {
+      throw targetRes || new Error("安装目标响应格式无效");
+    }
+    updateTargetSnapshot = targetRes.target;
+    const verText = formatVersionLabel(targetRes.target.tag || targetRes.target.formal_base);
+    const installVer = targetRes.target.install_version || targetRes.target.formal_base;
+    $("#update-modal-prompt").textContent = `是否下载并安装 ${verText}（安装版本 ${installVer}）？安装期间服务会短暂重启。`;
+    $("#update-install-btn").disabled = false;
+  } catch (err) {
+    if (current()) showSelfUpdateError(err, "解析安装目标失败，请重试或手动下载。");
+  }
+}
+
+async function startSelfUpdate() {
+  if ($("#update-modal").hidden || $("#update-install-btn").disabled || selfUpdateJobId || selfUpdateSubmitting || selfUpdateUncertain || !updateTargetSnapshot || !updateTargetSnapshot.target_id) return;
+  const targetId = updateTargetSnapshot.target_id;
+  updatePrepareSeq++;
+  selfUpdateOperationSeq++;
+  selfUpdateSubmitting = true;
+  selfUpdateUncertain = true;
+  selfUpdateStored("fnmusic_self_update_pending", "1");
+  showSelfUpdateProgress();
+  $("#update-progress-phase").textContent = "正在提交更新任务…";
+  $("#update-progress-bar").style.width = "0%";
+  $("#update-progress-detail").textContent = "准备中…";
   try {
     const res = await api("/api/self-update", {
       method: "POST",
-      body: JSON.stringify({
-        target_id: updateTargetSnapshot.target_id,
-        confirm: true,
-      }),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ target_id: targetId, confirm: true }),
     });
-    if (res && res.ok && res.job) {
-      selfUpdateJobId = res.job.id;
-      try { localStorage.setItem("fnmusic_self_update_job_id", selfUpdateJobId); } catch (_) {}
+    if (res && res.ok && res.job && res.job.id) {
+      adoptSelfUpdateJob(res.job);
       pollSelfUpdate(selfUpdateJobId);
     } else {
-      throw new Error((res && res.error) || "创建更新任务失败");
+      if (res && res.ok === false) {
+        selfUpdateUncertain = false;
+        selfUpdateStored("fnmusic_self_update_pending", null);
+      }
+      throw res || new Error("创建更新任务失败");
     }
   } catch (err) {
-    $("#update-modal-progress").hidden = true;
-    $("#update-modal-error").hidden = false;
-    $("#update-error-text").textContent = err.message || "启动更新失败";
-    $("#update-install-btn").disabled = false;
-    $("#update-install-btn").hidden = false;
+    // 4xx 是明确拒绝；断连/5xx 可能已创建任务，不可直接重发安装请求。
+    if (err.status >= 400 && err.status < 500) {
+      selfUpdateUncertain = false;
+      selfUpdateStored("fnmusic_self_update_pending", null);
+    }
+    showSelfUpdateError(err, "启动更新失败");
+    if (selfUpdateUncertain) {
+      $("#update-error-text").textContent += " 安装请求结果待确认，请刷新任务状态或前往飞牛应用中心核实；不会自动重新安装。";
+    }
+  } finally {
+    selfUpdateSubmitting = false;
   }
 }
 
 function pollSelfUpdate(jobId) {
   if (selfUpdatePollTimer) clearTimeout(selfUpdatePollTimer);
+  const seq = ++selfUpdatePollSeq;
+  const current = () => seq === selfUpdatePollSeq && selfUpdateJobId === jobId;
 
   const phaseLabels = {
     downloading: "正在下载更新包",
@@ -4548,10 +4642,12 @@ function pollSelfUpdate(jobId) {
 
   async function step() {
     try {
-      const res = await api(`/api/self-update/jobs/${jobId}`);
-      if (!res || !res.ok || !res.job) {
+      const res = await api(`/api/self-update/jobs/${encodeURIComponent(jobId)}`);
+      if (!current()) return;
+      if (!res || !res.ok || !res.job || String(res.job.id) !== jobId) {
         throw new Error("查询任务失败");
       }
+      showSelfUpdateProgress();
       const job = res.job;
       const phase = job.phase || "";
       const status = job.status || "";
@@ -4580,40 +4676,23 @@ function pollSelfUpdate(jobId) {
 
       if (status === "completed") {
         $("#update-progress-phase").textContent = "升级成功，正在刷新页面...";
-        selfUpdateJobId = null;
-        try { localStorage.removeItem("fnmusic_self_update_job_id"); } catch (_) {}
+        // 页面刷新之前仍锁定当前任务，避免关闭/重开后再次提交同一版本。
+        selfUpdateStored("fnmusic_self_update_job_id", null);
         setTimeout(() => { window.location.reload(); }, 3000);
         return;
       }
 
       if (status === "failed") {
         selfUpdateJobId = null;
-        try { localStorage.removeItem("fnmusic_self_update_job_id"); } catch (_) {}
-        $("#update-modal-progress").hidden = true;
-        $("#update-modal-error").hidden = false;
-        const msg = job.message || "";
-        if (msg.includes("下载失败") || msg.includes("GitHub 下载最新版本") || msg.includes("所有下载源均失败")) {
-          $("#update-error-text").textContent = "下载失败，请到 GitHub 下载最新版本。";
-          $("#update-error-link").href = "https://github.com/javycoder/fnos_music_ext/releases";
-          $("#update-error-link").hidden = false;
-        } else {
-          $("#update-error-text").textContent = `升级失败: ${msg || "未知错误"}`;
-          $("#update-error-link").href = "https://github.com/javycoder/fnos_music_ext/releases";
-          $("#update-error-link").hidden = false;
-        }
-        $("#update-install-btn").disabled = false;
-        $("#update-install-btn").hidden = false;
-        $("#update-install-btn").textContent = "重试下载并安装";
+        selfUpdateStored("fnmusic_self_update_job_id", null);
+        showSelfUpdateError(job, "升级失败，请重新检查安装条件后重试，或使用备用手动下载。");
         return;
       }
 
-      if (status === "unknown") {
-        selfUpdateJobId = null;
-        try { localStorage.removeItem("fnmusic_self_update_job_id"); } catch (_) {}
-        $("#update-modal-progress").hidden = true;
-        $("#update-modal-error").hidden = false;
-        $("#update-error-text").textContent = `安装结果待确认: ${job.message || "请前往飞牛应用中心查看状态"}`;
-        $("#update-error-link").hidden = true;
+      if (status !== "queued" && status !== "running") {
+        // unknown 或未识别状态保留任务身份，刷新/重开只能核实，绝不重装。
+        showSelfUpdateError(job, "安装结果待确认，请前往飞牛应用中心查看状态；不会自动重新安装。");
+        $("#update-error-text").textContent = `安装结果待确认：${selfUpdateErrorText(job, "请前往飞牛应用中心查看状态")}；不会自动重新安装。`;
         return;
       }
 
@@ -4622,6 +4701,10 @@ function pollSelfUpdate(jobId) {
         : 1500;
       selfUpdatePollTimer = setTimeout(step, pollInterval);
     } catch (_) {
+      if (!current()) return;
+      showSelfUpdateProgress();
+      $("#update-progress-phase").textContent = "暂时无法连接，正在等待服务恢复…";
+      $("#update-progress-detail").textContent = "已保留更新任务，请勿重复安装。";
       const errInterval = (typeof window !== "undefined" && typeof window.SELF_UPDATE_POLL_INTERVAL === "number")
         ? window.SELF_UPDATE_POLL_INTERVAL
         : 2000;
@@ -4638,25 +4721,55 @@ if (typeof window !== "undefined") {
 }
 
 async function checkActiveSelfUpdateJob() {
+  const seq = selfUpdateOperationSeq;
+  const modalSeq = updatePrepareSeq;
+  const resume = (show = modalSeq === updatePrepareSeq || !$("#update-modal").hidden) => {
+    if (show) openUpdateModal();
+    else if (selfUpdateJobId) pollSelfUpdate(selfUpdateJobId);
+  };
+  const savedId = selfUpdateStored("fnmusic_self_update_job_id");
+  if (!selfUpdateJobId && savedId) selfUpdateJobId = savedId;
+  if (selfUpdateStored("fnmusic_self_update_pending")) selfUpdateUncertain = true;
   try {
     const res = await api("/api/self-update");
-    if (res && res.ok && res.job) {
-      if (res.job.status === "queued" || res.job.status === "running") {
-        selfUpdateJobId = res.job.id;
-        openUpdateModal();
-        pollSelfUpdate(selfUpdateJobId);
+    if (seq !== selfUpdateOperationSeq || selfUpdateSubmitting) return;
+    if (!res || !res.ok) throw res || new Error("恢复更新任务失败");
+    if (res.job && ((res.job.status !== "failed" && res.job.status !== "completed") || selfUpdateJobId || selfUpdateUncertain)) {
+      const show = modalSeq === updatePrepareSeq || !$("#update-modal").hidden;
+      if (adoptSelfUpdateJob(res.job)) {
+        resume(show);
+        return;
       }
     }
-  } catch (_) {}
+    if (selfUpdateJobId || selfUpdateUncertain) resume();
+  } catch (_) {
+    if (seq !== selfUpdateOperationSeq || selfUpdateSubmitting) return;
+    // 重启期间能力接口不可达时，仍从本地任务号恢复查询。
+    if (selfUpdateJobId || selfUpdateUncertain) resume();
+  }
 }
 
 function closeUpdateModal() {
+  updatePrepareSeq++;
+  updateTargetSnapshot = null;
+  $("#update-install-btn").disabled = true;
   $("#update-modal").hidden = true;
 }
 
 $("#about-new").addEventListener("click", openUpdateModal);
 $("#update-install-btn").addEventListener("click", () => {
   startSelfUpdate().catch(() => {});
+});
+$("#update-retry-btn").addEventListener("click", () => {
+  if (selfUpdateSubmitting) return;
+  if (selfUpdateJobId) {
+    showSelfUpdateProgress();
+    pollSelfUpdate(selfUpdateJobId);
+  } else if (selfUpdateUncertain) {
+    checkActiveSelfUpdateJob().catch(() => {});
+  } else {
+    prepareSelfUpdate().catch(() => {});
+  }
 });
 $("#update-cancel-btn").addEventListener("click", closeUpdateModal);
 $("#update-modal").addEventListener("click", (ev) => {

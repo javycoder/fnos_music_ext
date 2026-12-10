@@ -698,7 +698,7 @@ run_docker() {
     elif command -v sudo >/dev/null 2>&1 && sudo docker info >/dev/null 2>&1; then
         local key
         local -a build_env=()
-        for key in FNMUSIC_BUILD_FINGERPRINT FNMUSIC_BASE_IMAGE FNMUSIC_PIP_INDEX FNMUSIC_APT_MIRROR; do
+        for key in FNMUSIC_BUILD_FINGERPRINT FNMUSIC_BASE_IMAGE FNMUSIC_PIP_INDEX FNMUSIC_APT_MIRROR FNMUSIC_FFMPEG_MIRRORS; do
             if [ -n "${!key+x}" ]; then
                 build_env+=("${key}=${!key}")
             fi
