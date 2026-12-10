@@ -3341,7 +3341,11 @@ async def api_update_check(request: Request):
 async def api_self_update_fallback(full_path: str = ""):
     return JSONResponse(
         status_code=501,
-        content={"ok": False, "error": "当前访问方式不支持自动更新，请通过应用中心或宿主管理网关访问"},
+        content={
+            "ok": False,
+            "error_code": "UNSUPPORTED_ENTRYPOINT",
+            "error": "当前访问方式不支持自动更新，请通过应用中心或宿主管理网关访问",
+        },
     )
 
 

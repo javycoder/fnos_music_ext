@@ -159,7 +159,18 @@ function reset() {
   global.helpTemplates = [];
   localStore.clear();
   try {
-    vm.runInThisContext(`if (typeof abortActivePublicDetailRequests !== 'undefined') {
+    vm.runInThisContext(`
+      updatePrepareSeq++;
+      selfUpdatePollSeq++;
+      selfUpdateOperationSeq++;
+      if (selfUpdatePollTimer) clearTimeout(selfUpdatePollTimer);
+      selfUpdatePollTimer = null;
+      updateTargetSnapshot = null;
+      selfUpdateJobId = null;
+      selfUpdateSubmitting = false;
+      selfUpdateUncertain = false;
+      $("#update-modal").hidden = true;
+      if (typeof abortActivePublicDetailRequests !== 'undefined') {
       publicSelectionDetailSeq++;
       abortActivePublicDetailRequests();
       publicSelection = [];
@@ -1539,78 +1550,232 @@ test("switchPage('about') 顺带触发检查更新", async () => {
   assert.strictEqual(els.get("#nav-dot-desktop").hidden, false);
 });
 
-test("openUpdateModal：解析快照成功展示确认询问与下载安装按钮", async () => {
+const SELF_UPDATE_PATH = "/app/fnmusic-ext/api/self-update";
+const UPDATE_CAPABILITY = { ok: true, capability: { allowed: true, native_upgrade: true, backend: "native" } };
+const updateTarget = (id = "snap-1") => ({ ok: true, target: {
+  target_id: id, tag: "v2.9.0", formal_base: "2.9.0", install_version: "2.9.0-0",
+  architecture: "amd64", source: "gitee",
+} });
+const updateJob = (status, extra = {}) => ({ ok: true, job: {
+  id: "job-1", status, phase: "downloading", source: "gitee",
+  downloaded_bytes: 5242880, total_bytes: 10485760, ...extra,
+} });
+async function readySelfUpdate(id = "snap-1") {
   enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
-  enqueue("/app/fnmusic-ext/api/self-update/target", {
-    ok: true,
-    target: {
-      target_id: "snap-1",
-      tag: "v2.9.0",
-      formal_base: "2.9.0",
-      install_version: "2.9.0-0",
-      architecture: "amd64",
-      asset_name: "fnmusic-ext-2.9.0-0.x86_64.fpk",
-      source: "gitee",
-    },
-  });
+  enqueue(SELF_UPDATE_PATH, UPDATE_CAPABILITY);
+  enqueue(`${SELF_UPDATE_PATH}/target`, updateTarget(id));
   await global.checkUpdate();
   global.openUpdateModal();
-  await new Promise((r) => realSetTimeout(r, 0));
-  assert.strictEqual(els.get("#update-modal-prompt").hidden, false);
+  await tick(0);
+}
+function deferredUpdateResponse() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { response: { __rawResponse: true, resp: { ok: true, status: 200, json: () => promise } }, resolve };
+}
+
+test("openUpdateModal：准备中默认禁用，能力与快照均成功才允许安装，手动下载仅备用", async () => {
+  enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
+  const pending = deferredUpdateResponse();
+  enqueue(SELF_UPDATE_PATH, pending.response);
+  enqueue(`${SELF_UPDATE_PATH}/target`, updateTarget());
+  await global.checkUpdate();
+  global.openUpdateModal();
+  assert.strictEqual(els.get("#update-install-btn").disabled, true);
+  assert.ok(els.get("#update-modal-prompt").textContent.includes("准备中"));
+  await global.startSelfUpdate();
+  assert.strictEqual(fetchCalls.filter((c) => c.method === "POST").length, 0);
+  pending.resolve(UPDATE_CAPABILITY);
+  await tick(0);
+  assert.strictEqual(els.get("#update-install-btn").disabled, false);
   assert.ok(els.get("#update-modal-prompt").textContent.includes("是否下载并安装 v2.9.0（安装版本 2.9.0-0）？"));
-  assert.strictEqual(els.get("#update-install-btn").hidden, false);
-  assert.strictEqual(els.get("#update-upgrade-btn").hidden, true);
+  assert.strictEqual(els.get("#update-upgrade-btn").hidden, false);
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  assert.ok(/class="btn" id="update-upgrade-btn"[^>]*>手动下载安装包（备用）/.test(html));
 });
 
-test("startSelfUpdate：点击下载安装提交 POST 并启动进度轮询", async () => {
-  global.window.SELF_UPDATE_POLL_INTERVAL = 10;
-  enqueue("/app/fnmusic-ext/api/self-update", {
-    ok: true,
-    job: {
-      id: "job-1",
-      status: "running",
-      phase: "downloading",
-      source: "gitee",
-      downloaded_bytes: 5242880,
-      total_bytes: 10485760,
-    },
-  });
-  enqueue("/app/fnmusic-ext/api/self-update/jobs/job-1", {
-    ok: true,
-    job: {
-      id: "job-1",
-      status: "running",
-      phase: "downloading",
-      source: "gitee",
-      downloaded_bytes: 5242880,
-      total_bytes: 10485760,
-    },
-  });
-  await els.get("#update-install-btn").dispatch("click");
-  await new Promise((r) => realSetTimeout(r, 20));
+test("自动安装：能力未开放、无权限或旧后端缺能力均禁用并解释原因", async () => {
+  for (const capability of [
+    { allowed: true, native_upgrade: false, reason: "原生升级后端尚未开放", error_code: "native_upgrade_unavailable" },
+    { allowed: false, native_upgrade: true, reason: "仅管理员可用", error_code: "admin_required" },
+    {},
+  ]) {
+    reset();
+    enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
+    enqueue(SELF_UPDATE_PATH, { ok: true, capability });
+    await global.checkUpdate();
+    global.openUpdateModal();
+    await tick(0);
+    assert.strictEqual(els.get("#update-install-btn").disabled, true);
+    assert.strictEqual(fetchCalls.some((c) => c.path.endsWith("/target")), false);
+    assert.ok(els.get("#update-error-text").textContent.includes(capability.reason || "不支持自动安装"));
+    if (capability.error_code) assert.ok(els.get("#update-error-text").textContent.includes(capability.error_code));
+  }
+});
+
+test("目标解析：结构化错误、旧响应与HTTP错误保留文案和错误码，重试重新解析", async () => {
+  const failures = [
+    { ok: false, error: "<img src=x onerror=alert(1)>", error_code: "target_expired" },
+    { ok: false, error: "旧后端解析失败" },
+    { __rawResponse: true, resp: { ok: false, status: 409, json: async () => ({ error: "目标已失效", error_code: "snapshot_expired" }) } },
+  ];
+  for (const failure of failures) {
+    reset();
+    enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
+    enqueue(SELF_UPDATE_PATH, UPDATE_CAPABILITY, UPDATE_CAPABILITY);
+    enqueue(`${SELF_UPDATE_PATH}/target`, failure, updateTarget("fresh"));
+    await global.checkUpdate();
+    global.openUpdateModal();
+    await tick(0);
+    assert.strictEqual(els.get("#update-install-btn").disabled, true);
+    const body = failure.__rawResponse ? await failure.resp.json() : failure;
+    assert.ok(els.get("#update-error-text").textContent.includes(body.error));
+    if (body.error_code) assert.ok(els.get("#update-error-text").textContent.includes(body.error_code));
+    assert.strictEqual(els.get("#update-error-text").innerHTML, "");
+    await els.get("#update-retry-btn").dispatch("click");
+    await tick(0);
+    assert.strictEqual(els.get("#update-install-btn").disabled, false);
+    assert.strictEqual(fetchCalls.filter((c) => c.path.endsWith("/target")).length, 2);
+    assert.strictEqual(fetchCalls.filter((c) => c.method === "POST").length, 0);
+  }
+});
+
+test("弹窗关闭/重开：迟到目标不能覆盖新快照或恢复已关闭安装按钮", async () => {
+  enqueue("/app/fnmusic-ext/api/update-check", UPDATE_PAYLOAD);
+  enqueue(SELF_UPDATE_PATH, UPDATE_CAPABILITY, UPDATE_CAPABILITY);
+  const old = deferredUpdateResponse();
+  enqueue(`${SELF_UPDATE_PATH}/target`, old.response, updateTarget("fresh"));
+  await global.checkUpdate();
+  global.openUpdateModal();
+  await tick(0);
+  global.closeUpdateModal();
+  assert.strictEqual(els.get("#update-install-btn").disabled, true);
+  global.openUpdateModal();
+  await tick(0);
+  old.resolve(updateTarget("stale"));
+  await tick(0);
+  enqueue(SELF_UPDATE_PATH, updateJob("running"));
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, updateJob("running"));
+  await Promise.all([global.startSelfUpdate(), global.startSelfUpdate()]);
+  const posts = fetchCalls.filter((c) => c.method === "POST");
+  assert.strictEqual(posts.length, 1);
+  assert.deepStrictEqual(JSON.parse(posts[0].body), { target_id: "fresh", confirm: true });
+});
+
+test("startSelfUpdate：一次确认提交一个POST，启动进度且持久化任务，双击不重复", async () => {
+  await readySelfUpdate();
+  enqueue(SELF_UPDATE_PATH, updateJob("running"));
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, updateJob("running"));
+  await Promise.all([global.startSelfUpdate(), global.startSelfUpdate()]);
+  await tick(0);
+  assert.strictEqual(fetchCalls.filter((c) => c.method === "POST").length, 1);
   assert.strictEqual(els.get("#update-modal-progress").hidden, false);
   assert.ok(els.get("#update-progress-phase").textContent.includes("Gitee"));
   assert.strictEqual(els.get("#update-progress-bar").style.width, "50%");
+  assert.strictEqual(localStore.get("fnmusic_self_update_job_id"), "job-1");
+  assert.strictEqual(localStore.has("fnmusic_self_update_pending"), false);
 });
 
-test("pollSelfUpdate：双源下载失败展示指定文案与 GitHub 链接", async () => {
-  global.window.SELF_UPDATE_POLL_INTERVAL = 10;
-  enqueue("/app/fnmusic-ext/api/self-update/jobs/job-1", {
-    ok: true,
-    job: {
-      id: "job-1",
-      status: "failed",
-      phase: "downloading",
-      source: "github",
-      message: "所有下载源均失败: 下载失败，请到 GitHub 下载最新版本。",
-    },
-  });
-  await new Promise((r) => realSetTimeout(r, 30));
-  assert.strictEqual(els.get("#update-modal-progress").hidden, true);
-  assert.strictEqual(els.get("#update-modal-error").hidden, false);
-  assert.strictEqual(els.get("#update-error-text").textContent, "下载失败，请到 GitHub 下载最新版本。");
-  assert.strictEqual(els.get("#update-error-link").hidden, false);
-  assert.strictEqual(els.get("#update-install-btn").textContent, "重试下载并安装");
+test("任务失败：禁用旧快照，重试只解析新目标，需再确认才安装", async () => {
+  await readySelfUpdate("old");
+  enqueue(SELF_UPDATE_PATH, updateJob("running"));
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, updateJob("failed", { message: "所有下载源均失败", error_code: "download_failed" }));
+  await global.startSelfUpdate();
+  await tick(0);
+  assert.ok(els.get("#update-error-text").textContent.includes("download_failed"));
+  assert.strictEqual(els.get("#update-install-btn").disabled, true);
+  await global.startSelfUpdate();
+  enqueue(SELF_UPDATE_PATH, UPDATE_CAPABILITY);
+  enqueue(`${SELF_UPDATE_PATH}/target`, updateTarget("fresh"));
+  await els.get("#update-retry-btn").dispatch("click");
+  await tick(0);
+  assert.strictEqual(fetchCalls.filter((c) => c.method === "POST").length, 1);
+  enqueue(SELF_UPDATE_PATH, updateJob("running"));
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, updateJob("running"));
+  await global.startSelfUpdate();
+  assert.strictEqual(JSON.parse(fetchCalls.filter((c) => c.method === "POST")[1].body).target_id, "fresh");
+});
+
+test("unknown：保存任务，重开与刷新状态不解析目标、不盲目重装", async () => {
+  enqueue(SELF_UPDATE_PATH, updateJob("unknown", { message: "请核实应用中心" }));
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, updateJob("unknown"), updateJob("unknown"), updateJob("unknown"));
+  await global.checkActiveSelfUpdateJob();
+  await tick(0);
+  assert.strictEqual(els.get("#update-modal").hidden, false);
+  assert.strictEqual(localStore.get("fnmusic_self_update_job_id"), "job-1");
+  assert.ok(els.get("#update-error-text").textContent.includes("安装结果待确认"));
+  global.closeUpdateModal();
+  global.openUpdateModal();
+  await tick(0);
+  await els.get("#update-retry-btn").dispatch("click");
+  await tick(0);
+  await global.startSelfUpdate();
+  assert.strictEqual(fetchCalls.filter((c) => c.method === "POST" || c.path.endsWith("/target")).length, 0);
+});
+
+test("刷新恢复：无新版本也可从本地任务号恢复，重启断连保留任务", async () => {
+  enqueue("/app/fnmusic-ext/api/update-check", { ok: true, has_update: false });
+  await global.checkUpdate();
+  localStore.set("fnmusic_self_update_job_id", "job-1");
+  enqueue(SELF_UPDATE_PATH, new Error("服务重启"));
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, new Error("服务重启"));
+  await global.checkActiveSelfUpdateJob();
+  await tick(0);
+  assert.strictEqual(els.get("#update-modal").hidden, false);
+  assert.strictEqual(localStore.get("fnmusic_self_update_job_id"), "job-1");
+  assert.ok(els.get("#update-progress-phase").textContent.includes("等待服务恢复"));
+  assert.strictEqual(els.get("#update-install-btn").disabled, true);
+});
+
+test("提交断连：持久化待确认标记，刷新无任务仍不自动重发POST", async () => {
+  await readySelfUpdate();
+  enqueue(SELF_UPDATE_PATH, new Error("提交时断连"));
+  await global.startSelfUpdate();
+  assert.strictEqual(localStore.get("fnmusic_self_update_pending"), "1");
+  enqueue(SELF_UPDATE_PATH, UPDATE_CAPABILITY);
+  await global.checkActiveSelfUpdateJob();
+  await global.startSelfUpdate();
+  assert.strictEqual(fetchCalls.filter((c) => c.method === "POST").length, 1);
+  assert.ok(els.get("#update-error-text").textContent.includes("结果待确认"));
+});
+
+test("历史已完成任务：无本地恢复标记时不重复恢复，不触发循环刷新", async () => {
+  enqueue(SELF_UPDATE_PATH, updateJob("completed"));
+  await global.checkActiveSelfUpdateJob();
+  assert.strictEqual(els.get("#update-modal").hidden, true);
+  assert.strictEqual(fetchCalls.some((c) => c.path.includes("/jobs/")), false);
+  assert.strictEqual(localStore.has("fnmusic_self_update_job_id"), false);
+});
+
+test("恢复任务迟到：用户关闭后只后台跟踪，不重新打开弹窗", async () => {
+  const pending = deferredUpdateResponse();
+  enqueue(SELF_UPDATE_PATH, pending.response);
+  const recovery = global.checkActiveSelfUpdateJob();
+  global.closeUpdateModal();
+  enqueue(`${SELF_UPDATE_PATH}/jobs/job-1`, updateJob("unknown"));
+  pending.resolve(updateJob("running"));
+  await recovery;
+  await tick(0);
+  assert.strictEqual(els.get("#update-modal").hidden, true);
+  assert.strictEqual(localStore.get("fnmusic_self_update_job_id"), "job-1");
+  assert.strictEqual(els.get("#update-install-btn").disabled, true);
+});
+
+test("POST明确拒绝：保留错误码、废弃旧快照，重新检查不直接重新安装", async () => {
+  await readySelfUpdate("expired");
+  enqueue(SELF_UPDATE_PATH, { __rawResponse: true, resp: {
+    ok: false, status: 409, json: async () => ({ ok: false, error: "安装目标快照已过期", error_code: "TARGET_EXPIRED" }),
+  } });
+  await global.startSelfUpdate();
+  assert.ok(els.get("#update-error-text").textContent.includes("TARGET_EXPIRED"));
+  assert.strictEqual(localStore.has("fnmusic_self_update_pending"), false);
+  assert.strictEqual(els.get("#update-install-btn").disabled, true);
+  enqueue(SELF_UPDATE_PATH, UPDATE_CAPABILITY);
+  enqueue(`${SELF_UPDATE_PATH}/target`, updateTarget("fresh"));
+  await els.get("#update-retry-btn").dispatch("click");
+  await tick(0);
+  assert.strictEqual(els.get("#update-install-btn").disabled, false);
+  assert.strictEqual(fetchCalls.filter((c) => c.method === "POST").length, 1);
 });
 
 test("nav-dot 点击直接弹出更新弹窗并阻止冒泡", async () => {
