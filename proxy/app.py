@@ -121,8 +121,14 @@ _SEARCH_DIAG_ID: ContextVar[str] = ContextVar("search_diagnostic_id", default="-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 # httpx INFO 包含完整签名 URL；播放诊断仅记录歌曲、耗时和状态。
 logging.getLogger("httpx").setLevel(logging.WARNING)
-# 本地文件日志（logs/proxy.log，按天滚动保留 3 天）；失败静默降级为仅 stdout
-setup_logging("fnmusic_proxy", "proxy")
+_MAINTENANCE_STARTUP = os.environ.get("FNMUSIC_MAINTENANCE_STARTUP", "") == "1"
+if _MAINTENANCE_STARTUP:
+    # A fresh maintenance child keeps console logging, but must not create a
+    # file handler or run setup_logging's import-time purge_stale().
+    logger.setLevel(logging.INFO)
+else:
+    # 本地文件日志（logs/proxy.log，按天滚动保留 3 天）；失败静默降级为仅 stdout
+    setup_logging("fnmusic_proxy", "proxy")
 
 _scan_admin_session = ScanAdminSession()
 
@@ -334,6 +340,10 @@ CONF = {
     "lx_probe_timeout": float(os.environ.get("LX_PROBE_TIMEOUT", "3.0")),
     "lyric_field": os.environ.get("FNMUSIC_LYRIC_FIELD", "data.lyric"),
     "search_timeout": float(os.environ.get("FNMUSIC_SEARCH_TIMEOUT", "30")),
+    # 深页补齐占用响应的阻塞预算（秒）：超预算就先交已有切片，剩余补齐转后台。
+    "search_deep_wait_s": max(0.05, float(os.environ.get("FNMUSIC_SEARCH_DEEP_WAIT_S", "3"))),
+    # 首个请求（page=1）最长等待（含 debounce）：到点先返回已有结果，聚合任务继续后台补全。
+    "search_first_screen_s": max(0.05, float(os.environ.get("FNMUSIC_SEARCH_FIRST_SCREEN_S", "8"))),
     "search_empty_retry": int(os.environ.get("FNMUSIC_SEARCH_EMPTY_RETRY", "1")),
     "search_empty_retry_delay": float(os.environ.get("FNMUSIC_SEARCH_EMPTY_RETRY_DELAY", "1.2")),
     "search_cache_ttl": float(os.environ.get("FNMUSIC_SEARCH_CACHE_TTL", "604800")),
@@ -656,6 +666,20 @@ def _search_ttl(entry: dict) -> float:
     return min(float(CONF.get("search_cache_ttl", 604800)), 300.0)
 
 
+def _search_deep_wait_budget_s() -> float:
+    """深页补齐阻塞响应的预算：取深页配置与搜索总超时的小值。"""
+    return min(max(0.05, float(CONF.get("search_deep_wait_s") or 3.0)),
+               max(0.05, float(CONF.get("search_timeout") or 15)))
+
+
+def _search_first_screen_budget_s() -> float:
+    """page=1 的等待预算（含 debounce），超出后先回复、聚合继续后台跑。"""
+    aggregate_budget = (max(0.05, float(CONF.get("search_timeout") or 15))
+                        + max(0.0, float(CONF.get("search_debounce_s") or 0)))
+    return min(aggregate_budget,
+               max(0.05, float(CONF.get("search_first_screen_s") or 8.0)))
+
+
 def _clean_search_cache() -> None:
     now = time.time()
     try:
@@ -704,6 +728,8 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "LX_PROBE_TIMEOUT": ("lx_probe_timeout", "lx_timeout"),
     "FNMUSIC_SEARCH_DEEP_PAGE": ("search_deep_page", "bool"),
     "FNMUSIC_SEARCH_DEEP_MAX_PAGES": ("search_deep_max_pages", "deep_pages"),
+    "FNMUSIC_SEARCH_DEEP_WAIT_S": ("search_deep_wait_s", "seconds"),
+    "FNMUSIC_SEARCH_FIRST_SCREEN_S": ("search_first_screen_s", "seconds"),
     "FNMUSIC_WEB_SEARCH_RESULT_LIMIT": ("web_search_result_limit", "web_search_limit"),
     "FNMUSIC_PLAY_QUALITY": ("play_quality", "play_quality"),
     "FNMUSIC_DOWNLOAD_QUALITY": ("download_quality", "download_quality"),
@@ -1532,6 +1558,33 @@ def deduplicate_online_items(items: list[dict]) -> list[dict]:
             if guid not in {online_guid_from_item(x) for x in alternatives}:
                 alternatives.append({k: v for k, v in item.items() if k != "_alternatives"})
     return result
+
+
+def normalize_search_match_text(value: Any) -> str:
+    """关键词匹配归一：忽略大小写与所有空白（含全角空格）。"""
+    return "".join(str(value or "").casefold().split())
+
+
+def online_result_match_rank(item: dict, keyword: str) -> int:
+    """在线结果与关键词的相关度档位（越小越靠前；同级保持上游原序）。"""
+    normalized_keyword = normalize_search_match_text(keyword)
+    title = normalize_search_match_text(item.get("title") or item.get("name") or "")
+    if not normalized_keyword or not title:
+        return 3
+    if title == normalized_keyword:
+        return 0
+    if title.startswith(normalized_keyword):
+        return 1
+    if normalized_keyword in title:
+        return 2
+    return 3
+
+
+def sort_online_items_for_keyword(items: list[dict], keyword: str) -> list[dict]:
+    """按标题相关度稳定排序在线结果池（去重后、合并前调用）。"""
+    if not keyword or len(items) < 2:
+        return items
+    return sorted(items, key=lambda item: online_result_match_rank(item, keyword))
 
 
 def play_format_from_ext(ext: str | None) -> str:
@@ -6531,6 +6584,7 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
     global _LX_SCRIPT_MAP_TASK, _LIKED_EPOCH, _LIKED_BUILD_LOCK
+    maintenance_startup = _MAINTENANCE_STARTUP
     # 安装/升级期间 venv 里包目录可能被原子替换；Python 3.11 的 FileFinder 仅按秒级
     # mtime 判断目录缓存是否过期，替换发生在同一秒内会保留缺子包的旧清单（症状：
     # 首个请求期 "No module named anyio._backends"，重试进程则正常）。服务开始对外
@@ -6545,14 +6599,16 @@ async def lifespan(fastapi_app: FastAPI):
         logger.info("  %s = %s", k, _conf_log_value(k, v))
     logger.info("  llm_enabled = %s", dailyrec.llm_enabled())
     logger.info("==================================")
-    # 运行环境快照（issue 诊断 + 日志导出）：宿主视角落 proxy.log 与 env_snapshot.txt
-    for line in env_snapshot_lines("host"):
-        logger.info(line)
-    write_env_snapshot("host")
-    # 版本变化失效当日推荐缓存（issue #49）：升级重启后旧歌单曲目的音源侧
-    # songInfo 反查全冷，重建才能进持久层，不留"第二天才好"的空窗
-    _sync_recommend_version_marker()
-    if _background_jobs_enabled():
+    if not maintenance_startup:
+        # 运行环境快照（issue 诊断 + 日志导出）：宿主视角落 proxy.log 与 env_snapshot.txt
+        for line in env_snapshot_lines("host"):
+            logger.info(line)
+        write_env_snapshot("host")
+        # 版本变化失效当日推荐缓存（issue #49）：升级重启后旧歌单曲目的音源侧
+        # songInfo 反查全冷，重建才能进持久层，不留"第二天才好"的空窗
+        _sync_recommend_version_marker()
+    background_jobs_enabled = _background_jobs_enabled() and not maintenance_startup
+    if background_jobs_enabled:
         try:
             await asyncio.to_thread(initialize_netease_playlist_users)
             _refresh_recommend_config(apply_env_hot_reload())
@@ -6613,7 +6669,7 @@ async def lifespan(fastapi_app: FastAPI):
         created_llm = True
 
     maintenance_server = None
-    if _background_jobs_enabled():
+    if background_jobs_enabled:
         try:
             from . import maintenance_socket
         except ImportError:
@@ -6627,11 +6683,14 @@ async def lifespan(fastapi_app: FastAPI):
     # root-only 初始化已完成：先以 root 探测曲库目录（music.db 可能仅 root 可读），
     # 再降权；_drop_privileges 会把暂存 socket 目录交给目标用户，uvicorn 在
     # lifespan 结束后 bind --uds 才不会 EACCES。
-    detect_library_dir()
-    _drop_privileges()
+    # 维护模式（FNMUSIC_MAINTENANCE_STARTUP=1）必须保持 root 身份只做一次维护操作：
+    # 此处若降权，后续特权维护请求会因权限不足而失败。
+    if not maintenance_startup:
+        detect_library_dir()
+        _drop_privileges()
 
     # 后台任务在降权之后创建，避免首个 await 期间以 root 写用户目录。
-    if _background_jobs_enabled():
+    if background_jobs_enabled:
         # 目录名表在降权后读取：读库会临时提权，写下载目录仍用运行身份；此时尚无请求
         users = await _load_user_dir_names_on_startup()
         # 旧目录改名同样放在服务开始处理请求之前，不会与下载写入并发
@@ -6645,7 +6704,7 @@ async def lifespan(fastapi_app: FastAPI):
     # 预热 平台→激活脚本名 映射：首次搜索的标记渲染是同步读缓存，映射刷新又是
     # 搜索触发的后台任务，冷启动时来不及完成，第一屏会全部退回 [lx-平台]。
     # 启动即拉一次（失败静默，搜索路径自带兜底与 TTL 重试）。
-    if CONF.get("lx_enabled"):
+    if CONF.get("lx_enabled") and not maintenance_startup:
         _LX_SCRIPT_MAP_TASK = asyncio.create_task(
             refresh_lx_script_map(get_lx_client(fastapi_app))
         )
@@ -6836,11 +6895,23 @@ async def log_client_requests(request: Request, call_next):
 
 @app.get("/_ext/livez")
 async def ext_livez():
-    return {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}
+    result = {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}
+    if _MAINTENANCE_STARTUP:
+        result["maintenance_startup"] = True
+    return result
 
 
 @app.get("/_ext/healthz")
 async def ext_healthz(request: Request):
+    # A maintenance unit must fail closed even if its caller accidentally uses
+    # the ordinary dependency readiness probe. Do not construct clients or
+    # reach any configured audio source from this path.
+    if _MAINTENANCE_STARTUP:
+        return JSONResponse(
+            content={"ok": False, "error": "maintenance-startup-readiness-unavailable"},
+            status_code=503,
+        )
+
     async def probe(name: str, client: httpx.AsyncClient, path: str) -> dict:
         try:
             response = await asyncio.wait_for(client.get(path, timeout=2.0), timeout=2.4)
@@ -7014,11 +7085,17 @@ async def search_track(request: Request):
         entry["task"] = task
     # 在线搜索只有一个超时。有在线条目就立刻回复（本地在前、在线在后）；
     # 到点仍没有，就放弃这次还没回来的结果，只交本地列表。
+    # 首屏（page=1）另有一套更短的等待上限：到点先交已有结果，聚合任务继续
+    # 在后台补全并落缓存（同词再次请求直接命中），避免首屏被慢音源拖垮。
     if task and not task.done():
-        budget = max(0.05, float(CONF["search_timeout"])) + max(0.0, float(CONF.get("search_debounce_s") or 0))
+        debounce = max(0.0, float(CONF.get("search_debounce_s") or 0))
+        aggregate_budget = max(0.05, float(CONF["search_timeout"])) + debounce
+        budget = _search_first_screen_budget_s() if page <= 1 else aggregate_budget
+        first_screen_cut = budget < aggregate_budget
         deadline = asyncio.get_running_loop().time() + budget
         entry["waiters"] = entry.get("waiters", 0) + 1
         abandon = False
+        cut_short = False
         try:
             while not task.done() and asyncio.get_running_loop().time() < deadline:
                 if entry.get("items"):
@@ -7028,19 +7105,25 @@ async def search_track(request: Request):
                     break
                 await asyncio.wait({task}, timeout=min(0.05, remaining))
             abandon = not entry.get("items") and not task.done()
+            cut_short = abandon and first_screen_cut
         except asyncio.CancelledError:
             abandon = not entry.get("items")
             raise
         finally:
             entry["waiters"] -= 1
             if abandon and not entry["waiters"]:
-                entry["abandoned"] = True
-                entry["items"] = []
-                entry["partial"] = True
-                entry["ts"] = 0
-                # Cancellation cleanup is not part of the response budget.
-                # New requests replace this round without awaiting task.done().
-                task.cancel()
+                if cut_short:
+                    entry["first_screen_timeout"] = True
+                    logger.info("搜索首屏预算用尽先回复: keyword=%r items=%d",
+                                keyword, len(entry.get("items") or []))
+                else:
+                    entry["abandoned"] = True
+                    entry["items"] = []
+                    entry["partial"] = True
+                    entry["ts"] = 0
+                    # Cancellation cleanup is not part of the response budget.
+                    # New requests replace this round without awaiting task.done().
+                    task.cancel()
     local_list = ensure_search_list(upstream_json)
     local_keys = {(title_from_track(x), artist_from_track(x)) for x in local_list}
     total_online = sum(1 for x in entry["items"] if (title_from_track(x), artist_from_track(x)) not in local_keys)
@@ -7063,7 +7146,10 @@ async def search_track(request: Request):
     if CONF.get("search_deep_page"):
         need_end = max(0, page * size - original_total)
         if need_end > len(entry["items"]):
-            await _wait_deep_pages(request, keyword, entry, need_end)
+            if page <= 1 and not web_window:
+                _schedule_deep_fill(request, keyword, entry, need_end)
+            else:
+                await _wait_deep_pages(request, keyword, entry, need_end)
             total_online = sum(1 for x in entry["items"] if (title_from_track(x), artist_from_track(x)) not in local_keys)
     # 本地优先全局布局：本地条目占据全局前 local_total 位，在线条目紧随其后。
     # 本页在线切片 = 全局分页区间与在线区间的交集；纯本地页（区间未触及在线段）
@@ -7155,7 +7241,8 @@ async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None
                     ordered = [item for source_task in tasks for item in results.get(source_task, [])]
                 else:
                     ordered = entry["items"] + items
-                entry["items"] = deduplicate_online_items(ordered)[:2000]
+                entry["items"] = sort_online_items_for_keyword(
+                    deduplicate_online_items(ordered)[:2000], keyword)
             if (not pending and not entry["items"] and failed
                     and not entry.get("abandoned") and not _user_search_stale(entry, scope)
                     and retries < max(0, min(1, int(CONF.get("search_empty_retry", 1))))):
@@ -7288,7 +7375,8 @@ async def _extend_search(request: Request, keyword: str, entry: dict) -> None:
             # 该源成功获取新数据，推进该源的独立游标
             cursors[name] = cursors.get(name, 1) + 1
 
-            merged = deduplicate_online_items(merged + items)[:2000]
+            merged = sort_online_items_for_keyword(
+                deduplicate_online_items(merged + items)[:2000], keyword)
 
         if len(merged) >= 2000:
             exhausted.update({"netease", "lx"})
@@ -7303,41 +7391,75 @@ async def _extend_search(request: Request, keyword: str, entry: dict) -> None:
         _FETCH_SCOPE.reset(token)
 
 
-async def _wait_deep_pages(request: Request, keyword: str, entry: dict, need_end: int) -> None:
-    """确保在线池覆盖到 need_end：创建/加入增量任务并在预算内等待填满。
+def _deep_fill_budget_s() -> float:
+    """后台深页补齐预算（秒）：不占用响应，给足时间取完剩余页（max_pages 封顶）。"""
+    return max(5.0, float(CONF.get("search_timeout") or 15))
 
-    到点没填满就交现有切片（短页自愈：total 仍大于客户端已见条数，下次
-    翻页会再次触发）。首屏聚合仍在跑时先等它交卷，避免增量页与首屏页
-    乱序（聚合的最后写回会覆盖增量结果）。
-    """
+
+async def _fill_deep_pages(request: Request, keyword: str, entry: dict, need_end: int,
+                           budget: float) -> None:
+    """后台把在线池补齐到 need_end：循环增量取页，不阻塞当前响应。"""
+    scope = entry.get("credentials") or _credential_scope(request)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.05, budget)
+    try:
+        while len(entry.get("items") or []) < need_end and _deep_sources_available(entry):
+            if loop.time() >= deadline or _user_search_stale(entry, scope):
+                break
+            if not entry.get("items"):
+                break
+            await _extend_search(request, keyword, entry)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.warning("deep page fill failed for %r: %s", keyword, e)
+
+
+def _ensure_deep_fill(request: Request, keyword: str, entry: dict, need_end: int) -> asyncio.Task | None:
+    """确保有一个后台补齐任务指向 need_end；已有在跑的任务直接复用。"""
+    if need_end <= len(entry.get("items") or []):
+        return None
+    if not entry.get("items") or not _deep_sources_available(entry):
+        return None
+    task = entry.get("extend_task")
+    if task and not task.done():
+        return task
+    task = asyncio.create_task(
+        _fill_deep_pages(request, keyword, entry, need_end, _deep_fill_budget_s()))
+    entry["extend_task"] = task
+    return task
+
+
+async def _wait_deep_pages(request: Request, keyword: str, entry: dict, need_end: int) -> None:
+    """翻页时确保在线池覆盖到 need_end：只在预算内阻塞等待，到点交现有切片。"""
     if not entry.get("items"):
         # 首屏池还空（聚合被放弃/超时）：深取第 2 页会留下永久空洞，不做
         return
+    loop = asyncio.get_running_loop()
+    budget = _search_deep_wait_budget_s()
+    deadline = loop.time() + budget
     agg = entry.get("task")
     if agg and not agg.done():
-        await asyncio.wait({agg}, timeout=min(10.0, max(0.05, float(CONF["search_timeout"]))))
-    deadline = asyncio.get_running_loop().time() + min(10.0, max(0.05, float(CONF["search_timeout"])))
-    while len(entry["items"]) < need_end and _deep_sources_available(entry):
-        task = entry.get("extend_task")
-        if not task or task.done():
-            task = asyncio.create_task(_extend_search(request, keyword, entry))
-            entry["extend_task"] = task
-        remaining = deadline - asyncio.get_running_loop().time()
+        await asyncio.wait({agg}, timeout=budget)
+    task = _ensure_deep_fill(request, keyword, entry, need_end)
+    while task and not task.done() and len(entry.get("items") or []) < need_end:
+        remaining = deadline - loop.time()
         if remaining <= 0:
             break
         await asyncio.wait({task}, timeout=min(0.05, remaining))
+        task = entry.get("extend_task")
+    if len(entry.get("items") or []) < need_end:
+        _ensure_deep_fill(request, keyword, entry, need_end)
+
+
+def _schedule_deep_fill(request: Request, keyword: str, entry: dict, need_end: int) -> None:
+    """首屏不等深页：把当前页需要的在线段补齐交给后台任务。"""
+    _ensure_deep_fill(request, keyword, entry, need_end)
 
 
 def _schedule_deep_prefetch(request: Request, keyword: str, entry: dict, next_need: int) -> None:
-    """预取：下一页的在线段未填满且源未取尽时后台先取一轮，连续翻页零等待。"""
-    if not entry.get("items") or next_need <= len(entry["items"]):
-        return
-    if not _deep_sources_available(entry):
-        return
-    task = entry.get("extend_task")
-    if task and not task.done():
-        return
-    entry["extend_task"] = asyncio.create_task(_extend_search(request, keyword, entry))
+    """预取：下一页的在线段未填满且源未取尽时后台先补，连续翻页零等待。"""
+    _ensure_deep_fill(request, keyword, entry, next_need)
 
 
 @app.get("/music/api/v1/search/suggest")
@@ -17388,6 +17510,222 @@ async def shared_library_change(request: Request):
     if envelope.get("code") == 0:
         invalidate_library_dir()
     return JSONResponse(content=envelope, headers=headers)
+
+
+_MANUAL_SAVE_BRIDGE_ROUTES: dict[str, tuple[str, float]] = {
+    "status": ("GET", 35.0),
+    "search": ("GET", 35.0),
+    "track": ("POST", 1210.0),
+    "playlist/playlists": ("GET", 125.0),
+    "playlist/tracks": ("GET", 125.0),
+    "playlist/snapshot": ("GET", 125.0),
+    "playlist/jobs": ("POST", 35.0),
+    "playlist/job": ("GET", 35.0),
+    "playlist/advance": ("POST", 1210.0),
+    "playlist/cancel": ("POST", 35.0),
+    "cloud/sync/state": ("GET", 35.0),
+    "cloud/sync/config": ("POST", 35.0),
+    "cloud/sync/subscribe": ("POST", 125.0),
+    "cloud/sync/unsubscribe": ("POST", 35.0),
+    "cloud/sync/run": ("POST", 35.0),
+    "cloud/sync/clear-logs": ("POST", 35.0),
+    "cloud/backfill/scan": ("GET", 125.0),
+    "cloud/backfill/start": ("POST", 125.0),
+    "cloud/backfill/stop": ("POST", 35.0),
+}
+_MANUAL_SAVE_BRIDGE_MAX_BODY = 65536
+
+
+def _webui_gateway_socket_path() -> str:
+    override = (os.environ.get("FNMUSIC_GATEWAY_SOCK") or "").strip()
+    if override:
+        return override
+    return "/run/fnmusic-ext/manual-save-bridge.sock"
+
+
+def _build_gateway_client(timeout_s: float) -> httpx.AsyncClient | None:
+    sock_path = _webui_gateway_socket_path()
+    if not sock_path or not os.path.exists(sock_path):
+        return None
+    transport = httpx.AsyncHTTPTransport(uds=sock_path)
+    return httpx.AsyncClient(
+        transport=transport,
+        base_url="http://gateway",
+        limits=httpx.Limits(max_keepalive_connections=0),
+        timeout=timeout_s,
+    )
+
+
+def _is_valid_trim_uid_claim(value: str) -> bool:
+    if not value or not value.isascii():
+        return False
+    return not any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in " \t," for ch in value)
+
+
+async def _verify_manual_save_admin(
+    request: Request,
+    upstream_client: httpx.AsyncClient,
+) -> tuple[tuple[str, str] | None, JSONResponse | None]:
+    """Verify caller music-token with upstream trim_music and extract canonical admin identity."""
+    headers = {
+        k: v
+        for k, v in copy_incoming_headers(request).items()
+        if k.lower() not in ("x-trim-isadmin", "x-trim-userid", "x-trim-username")
+    }
+    try:
+        probe_resp = await upstream_client.get("/music/api/v1/user/me", headers=headers)
+    except Exception as exc:
+        logger.warning("manual-save bridge user/me probe failed: %s", type(exc).__name__)
+        return None, JSONResponse(
+            status_code=503,
+            content={"ok": False, "code": "service_unavailable", "message": "无法校验飞牛音乐账号身份"},
+        )
+
+    if probe_resp.status_code == 401:
+        return None, JSONResponse(
+            status_code=401,
+            content={"ok": False, "code": "unauthorized", "message": "请先登录飞牛音乐账号"},
+        )
+    if probe_resp.status_code != 200:
+        return None, JSONResponse(
+            status_code=503,
+            content={"ok": False, "code": "service_unavailable", "message": "无法校验飞牛音乐账号身份"},
+        )
+
+    try:
+        probe_json = probe_resp.json()
+    except Exception:
+        return None, JSONResponse(
+            status_code=503,
+            content={"ok": False, "code": "service_unavailable", "message": "无法解析飞牛音乐账号身份响应"},
+        )
+
+    if isinstance(probe_json, dict) and probe_json.get("code") == 99999:
+        return None, JSONResponse(
+            status_code=401,
+            content={"ok": False, "code": "unauthorized", "message": "请先登录飞牛音乐账号"},
+        )
+    data = probe_json.get("data") if isinstance(probe_json, dict) and probe_json.get("code") == 0 else None
+    if not isinstance(data, dict):
+        return None, JSONResponse(
+            status_code=503,
+            content={"ok": False, "code": "service_unavailable", "message": "飞牛音乐账号身份响应异常"},
+        )
+
+    if data.get("isBanned") is True:
+        return None, JSONResponse(
+            status_code=403,
+            content={"ok": False, "code": "forbidden", "message": "当前账号已被禁用"},
+        )
+    if str(data.get("role") or "").strip().lower() != "admin":
+        return None, JSONResponse(
+            status_code=403,
+            content={"ok": False, "code": "forbidden", "message": "仅管理员可执行手动保存"},
+        )
+
+    raw_nas_uid = data.get("trimNasUserId")
+    uid_candidate = (
+        str(raw_nas_uid).strip()
+        if isinstance(raw_nas_uid, (int, str)) and not isinstance(raw_nas_uid, bool)
+        else ""
+    )
+    if not uid_candidate:
+        raw_guid = data.get("guid")
+        uid_candidate = str(raw_guid).strip() if isinstance(raw_guid, str) else ""
+    if not _is_valid_trim_uid_claim(uid_candidate):
+        return None, JSONResponse(
+            status_code=403,
+            content={"ok": False, "code": "forbidden", "message": "当前账号未关联有效的管理员身份"},
+        )
+
+    raw_name = data.get("trimNasUsername") or data.get("name") or ""
+    clean_name = "".join(
+        ch for ch in str(raw_name) if 0x20 <= ord(ch) < 0x7F
+    ).strip()[:128]
+    return (uid_candidate, clean_name), None
+
+
+@app.api_route("/music/api/v1/_ext/manual-save/{subpath:path}", methods=["GET", "POST"])
+async def manual_save_client_bridge(request: Request, subpath: str):
+    """桌面端免二次登录桥接：校验 music-token 管理员身份后转发本机 webui_gateway UDS。"""
+    clean_subpath = (subpath or "").strip("/")
+    route_spec = _MANUAL_SAVE_BRIDGE_ROUTES.get(clean_subpath)
+    if route_spec is None:
+        return JSONResponse(
+            status_code=404,
+            content={"ok": False, "code": "not_found", "message": "未知手动保存端点"},
+        )
+
+    expected_method, timeout_s = route_spec
+    if request.method.upper() != expected_method:
+        return JSONResponse(
+            status_code=405,
+            content={"ok": False, "code": "method_not_allowed", "message": "不支持的请求方法"},
+        )
+
+    if (request.headers.get("x-fnmusic-save") or "").strip() != "1":
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "code": "forbidden", "message": "仅管理员可执行手动保存"},
+        )
+
+    body = await request.body()
+    if (expected_method == "GET" and body) or len(body) > _MANUAL_SAVE_BRIDGE_MAX_BODY:
+        return JSONResponse(
+            status_code=400,
+            content={"ok": False, "code": "invalid_request", "message": "请求无效"},
+        )
+
+    identity, err_resp = await _verify_manual_save_admin(request, get_upstream_client(request.app))
+    if err_resp is not None or identity is None:
+        return err_resp
+
+    uid_claim, username_claim = identity
+    gw_client = _build_gateway_client(timeout_s)
+    if gw_client is None:
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "code": "service_unavailable", "message": "桌面扩展保存网关未就绪，请稍后重试"},
+        )
+
+    target_url = f"/app/fnmusic-ext/api/manual-save/{clean_subpath}"
+    if request.url.query:
+        target_url = f"{target_url}?{request.url.query}"
+
+    gw_headers: dict[str, str] = {
+        "x-fnmusic-save": "1",
+        "x-trim-isadmin": "true",
+        "x-trim-userid": uid_claim,
+        "connection": "close",
+    }
+    bridge_token = (os.environ.get("FNMUSIC_BRIDGE_TOKEN") or "").strip()
+    if bridge_token:
+        gw_headers["x-fnmusic-bridge-token"] = bridge_token
+    if username_claim:
+        gw_headers["x-trim-username"] = username_claim
+    if expected_method == "POST":
+        gw_headers["content-type"] = "application/json"
+
+    try:
+        async with gw_client:
+            gw_resp = await gw_client.request(
+                method=expected_method,
+                url=target_url,
+                headers=gw_headers,
+                content=body if expected_method == "POST" else None,
+            )
+    except (httpx.TransportError, OSError) as exc:
+        logger.warning("manual-save bridge gateway transport error: %s", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={"ok": False, "code": "service_unavailable", "message": "桌面扩展保存网关连接失败，请稍后重试"},
+        )
+
+    media_type = (
+        (gw_resp.headers.get("content-type") or "application/json").split(";", 1)[0].strip()
+        or "application/json"
+    )
+    return Response(content=gw_resp.content, status_code=gw_resp.status_code, media_type=media_type)
 
 
 # 官方端点取证：未拦截路径 -> 转发次数（仅内存，重启清零；用于首见告警与采样）

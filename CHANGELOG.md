@@ -7,9 +7,16 @@
 
 ## [3.3.1] - 2026-12-05
 
-本版本为正式版本。
+本版本为 `woowss/fnos_music_ext` 基于上游 `v3.3.1`（`6ec4a87`，安装包版本 `3.3.1-1`）合并的正式版本，集成上游完整能力与 `woowss` 分支独占增强：
 
-### 修复
+### 新增（woowss 分支合并）
+- **手动保存到 NAS（单曲 / 整歌单 / 批量选曲）**：基于上游 `@neteasecloudmusicapienhanced/api` (`netease-service`) 扩展 `mode=manual_save` 真实音质/权益元数据与 `GET /api/v1/user/playlists/:playlist_id/member-snapshot` 快照端点，支持任意 64 位公开歌单 URL/ID 解析、曲目展开勾选、目标音质上限（`jymaster` → `hires` → `lossless` → `exhigh`）、封面内嵌（`p1`–`p4.music.126.net` + IPv4 优先 DNS）、同名 `.lrc` 歌词、本地查重防覆盖及安全原子落盘。
+- **24/7 云同步与桌面客户端桥接**：新增 `/music/api/v1/_ext/manual-save/*` 桌面端桥接路由与 `proxy/manual_save_cloud_sync.py` 后台云同步/回填能力。
+- **网关信任边界与观测加固**：新增 `proxy/gateway_identity.py`、`proxy/gateway_observation.py`，严格校验网关头部声明、禁用非 Upgrade 复用绕过，并提供 `--maintenance-startup` 维护就绪保护。
+- **大模型与搜索体验增强**：WebUI「高级 → 大模型」暴露 `FNMUSIC_LLM_EXTRA_HEADERS`、协议与 Base URL 一致性校验，LLM 请求超时上限提升至 180 秒；搜索保留关键词排序优化与首屏/深分页延迟参数，并兼容上游 `#139` 网页端条数限制。
+- **开机自启动对齐**：`packaging/fpk/cmd/main` 启动时有界等待官方音乐套接字（默认 90 秒）并在直调 CLI 时同步 `appcenter-cli start` 状态。
+
+### 修复（上游 v3.3.1）
 - 修复安装或升级时，FastAPI 与 OpenTelemetry API 版本不兼容导致健康检查返回 500、安装超时回滚的问题。（#163）
 
 ## [3.3.0] - 2026-12-03

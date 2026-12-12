@@ -690,6 +690,7 @@ body.is-public-reordering #public-selected .public-selected {
 .update-prompt[hidden], .update-progress-block[hidden], .update-error-block[hidden] { display: none; }
 #llm-liked-settings[hidden], .help-modal[hidden], .btn-row[hidden], .field[hidden],
 .pt-panel[hidden], .pt-progress[hidden], .pt-table-wrap[hidden],
+#playlist-tracks-panel[hidden], #playlist-job-panel[hidden],
 .update-prompt[hidden], .update-progress-block[hidden], .update-error-block[hidden] { display: none; }
 
 /* -------------------------------------------------- 移动端 */
@@ -860,3 +861,25 @@ body.is-public-reordering #public-selected .public-selected {
   .pt-toolbar-actions .btn { flex: 1; }
   .pt-sample { max-width: 200px; }
 }
+
+/* -------------------------------------------------- 保存到 NAS */
+.rule-callout {
+  margin-top: 14px; padding: 12px 15px;
+  background: var(--surface-2); border: 1px solid var(--line);
+  border-left: 3px solid var(--accent); border-radius: var(--radius-sm);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.rule-item {
+  display: grid; grid-template-columns: 84px 1fr; gap: 10px; align-items: baseline;
+  font-size: 12.5px; line-height: 1.62; color: var(--muted);
+}
+.rule-item b { color: var(--text); font-weight: 600; white-space: nowrap; }
+.save-track-quality {
+  width: auto; min-width: 118px; padding: 5px 8px; font-size: 12px;
+}
+#playlist-tracks-panel {
+  margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line);
+}
+#playlist-tracks-list { max-height: 420px; overflow-y: auto; }
+.playlist-track-check { flex: none; margin-right: 4px; }
+.badge.err { background: var(--err-soft); color: var(--err); }

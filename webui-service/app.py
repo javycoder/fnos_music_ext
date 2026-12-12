@@ -59,6 +59,7 @@ from proxy.fnlog import (  # noqa: E402
     setup_logging,
 )
 from proxy import llm_usage  # noqa: E402  # 每日大模型 token 账本（纯 stdlib）
+from proxy.gateway_identity import HeaderClaimsError, UntrustedIdentityClaims, parse_untrusted_identity  # noqa: E402
 from proxy import publicplaylists as pubpl
 from config_jobs import ConfigJobStore
 
@@ -154,13 +155,13 @@ STATIC_BUILD_ID = _static_build_id()
 UPDATE_SOURCES = (
     {
         "name": "github",
-        "api": "https://api.github.com/repos/javycoder/fnos_music_ext/releases/latest",
-        "page": "https://github.com/javycoder/fnos_music_ext/releases",
+        "api": "https://api.github.com/repos/woowss/fnos_music_ext/releases/latest",
+        "page": "https://github.com/woowss/fnos_music_ext/releases",
     },
     {
         "name": "gitee",
-        "api": "https://gitee.com/api/v5/repos/javycoder/fnos_music_ext/releases/latest",
-        "page": "https://gitee.com/javycoder/fnos_music_ext/releases",
+        "api": "https://gitee.com/api/v5/repos/woowss/fnos_music_ext/releases/latest",
+        "page": "https://gitee.com/woowss/fnos_music_ext/releases",
     },
 )
 # 成功缓存 6 小时（GitHub 匿名限额 60 次/小时），双源皆败负缓存 10 分钟——
@@ -223,6 +224,12 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_PUBLIC_PLAYLISTS_SELECTION": {"kind": "str", "default": "[]", "group": "recommend", "reload": "hot", "label": "公共歌单选择"},
     "FNMUSIC_PUBLIC_PLAYLISTS_BY_USER": {"kind": "str", "default": "", "group": "recommend", "reload": "hot", "label": "各用户公共歌单"},
     "FNMUSIC_TEE_SAVE_ENABLED": {"kind": "bool", "default": "true", "group": "tee", "reload": "hot", "label": "边听边存"},
+    # 整歌单保存开关：宿主网关每次请求都会重读 .env，保存后即生效，无需重启代理。
+    "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED": {"kind": "bool", "default": "false", "group": "storage", "reload": "hot", "label": "整歌单保存"},
+    # 手动保存（单曲/整歌单共用）：每次保存从 .env 实时读取上限音质及封面/歌词开关。
+    "FNMUSIC_MANUAL_SAVE_QUALITY": {"kind": "enum", "values": ["jymaster", "hires", "lossless", "exhigh"], "default": "jymaster", "group": "save", "reload": "hot", "label": "保存目标音质"},
+    "FNMUSIC_MANUAL_SAVE_COVER_ENABLED": {"kind": "bool", "default": "true", "group": "save", "reload": "hot", "label": "保存内嵌封面"},
+    "FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED": {"kind": "bool", "default": "true", "group": "save", "reload": "hot", "label": "保存同名 .lrc 歌词"},
     "FNMUSIC_TEE_SAVE_DIR": {"kind": "dir", "default": "", "group": "storage", "reload": "hot", "label": "下载目录（留空自动探测共享曲库）"},
     "FNMUSIC_TEE_SAVE_BY_USER": {"kind": "bool", "default": "false", "group": "storage", "reload": "hot", "label": "按用户分开保存"},
     "FNMUSIC_TEE_SAVE_DIR_BY_USER": {"kind": "str", "default": "{}", "group": "storage", "reload": "hot", "label": "各用户下载目录"},
@@ -249,6 +256,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LLM_MAX_TOKENS": {"kind": "int", "default": "8192", "min": 256, "max": 131072, "group": "llm", "reload": "hot", "label": "单次输出上限（token）"},
     "FNMUSIC_LLM_DAILY_TOKEN_LIMIT": {"kind": "int", "default": "1000000", "min": 0, "max": 1000000000, "group": "llm", "reload": "hot", "label": "每日 token 上限（0=不限制）"},
     "FNMUSIC_LLM_EXTRA_BODY": {"kind": "str", "default": "", "group": "llm", "reload": "hot", "label": "附加请求参数（JSON 对象）"},
+    "FNMUSIC_LLM_EXTRA_HEADERS": {"kind": "str", "default": "", "group": "llm", "reload": "hot", "label": "附加请求头（JSON 对象）"},
     "FNMUSIC_LLM_LIKED_ENABLED": {"kind": "bool", "default": "false", "group": "llm", "reload": "hot", "label": "大模型用于猜你喜欢"},
     "FNMUSIC_LLM_DAILY_ENABLED": {"kind": "bool", "default": "false", "group": "llm", "reload": "hot", "label": "大模型用于每日推荐"},
     "FNMUSIC_LIKED_REFRESH_HOURS": {"kind": "float", "default": "0.5", "min": 0.5, "step": "any", "group": "llm", "reload": "hot", "label": "猜你喜欢生成间隔（小时）"},
@@ -396,6 +404,13 @@ def _write_env_unlocked(updates: dict[str, str]) -> list[str]:
     merged = [(k, updates.get(k, v)) if k in updates else (k, v) for k, v in existing_kv]
     seen = {k for k, _ in merged}
     merged.extend((k, v) for k, v in updates.items() if k not in seen)
+    # 整歌单保存开启/关闭时同步 FNMUSIC_PLAYLIST_MANIFEST_READONLY（不污染 changed 返回清单）
+    if "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED" in updates and "FNMUSIC_PLAYLIST_MANIFEST_READONLY" not in updates:
+        ro_val = updates["FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"]
+        if "FNMUSIC_PLAYLIST_MANIFEST_READONLY" in seen:
+            merged = [(k, ro_val if k == "FNMUSIC_PLAYLIST_MANIFEST_READONLY" else v) for k, v in merged]
+        else:
+            merged.append(("FNMUSIC_PLAYLIST_MANIFEST_READONLY", ro_val))
     write_env_atomic(
         ENV_PATH,
         render_env(
@@ -1258,6 +1273,21 @@ def validate_updates(values: dict) -> dict[str, str]:
         raise ValueError(f"音源三选一：{'、'.join(enabled)} 同时启用，请只保留一个")
     if updates.keys() & _PROVIDER_KEYS and not enabled:
         raise ValueError("至少需要启用一个音源")
+    # LLM 协议与 Base URL 一致性：推荐链路会按协议自动在 base 后拼接 /chat/completions 或
+    # /responses；若 base 已带另一套路径后缀，实际请求会落到 .../chat/completions/responses
+    # 这类不存在的路由（2026-11-08 装机后复查实测 404）。
+    if updates.keys() & {"FNMUSIC_LLM_BASE_URL", "FNMUSIC_LLM_PROTOCOL"}:
+        llm_base = str(final.get("FNMUSIC_LLM_BASE_URL") or "").strip().rstrip("/")
+        llm_proto = str(final.get("FNMUSIC_LLM_PROTOCOL") or "chat").strip().lower()
+        if llm_base:
+            if llm_proto == "responses" and llm_base.endswith("/chat/completions"):
+                raise ValueError(
+                    "接口协议为 responses，但 Base URL 已指向 /chat/completions；"
+                    "请把 Base URL 改成 …/v1，或把协议改为 chat")
+            if llm_proto == "chat" and llm_base.endswith("/responses"):
+                raise ValueError(
+                    "接口协议为 chat，但 Base URL 已指向 /responses；"
+                    "请把 Base URL 改成 …/v1，或把协议改为 responses")
     if "FNMUSIC_LLM_EXTRA_BODY" in updates:
         # 附加请求参数必须是可解析的 JSON 对象；归一成紧凑串保证 .env 值稳定
         raw = updates["FNMUSIC_LLM_EXTRA_BODY"].strip()
@@ -1271,6 +1301,27 @@ def validate_updates(values: dict) -> dict[str, str]:
             updates["FNMUSIC_LLM_EXTRA_BODY"] = json.dumps(extra, ensure_ascii=False, separators=(",", ":"))
         else:
             updates["FNMUSIC_LLM_EXTRA_BODY"] = ""
+    if "FNMUSIC_LLM_EXTRA_HEADERS" in updates:
+        # 附加请求头必须是可解析的 JSON 对象（键=头名，值=标量）：
+        # OpenCode Go 需要 x-opencode-session，前置 Cloudflare 的网关还需要浏览器 UA。
+        raw = updates["FNMUSIC_LLM_EXTRA_HEADERS"].strip()
+        if raw:
+            try:
+                hdrs = json.loads(raw)
+            except Exception as exc:
+                raise ValueError(f"附加请求头不是合法 JSON: {exc}") from exc
+            if not isinstance(hdrs, dict) or not hdrs:
+                raise ValueError(
+                    "附加请求头必须是形如 {\"x-opencode-session\":\"ses_...\"} 的非空 JSON 对象")
+            for name, value in hdrs.items():
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("附加请求头的键必须是非空字符串")
+                if not isinstance(value, (str, int, float, bool)):
+                    raise ValueError(f"附加请求头 {name} 的值必须是字符串/数字/布尔")
+            updates["FNMUSIC_LLM_EXTRA_HEADERS"] = json.dumps(
+                hdrs, ensure_ascii=False, separators=(",", ":"))
+        else:
+            updates["FNMUSIC_LLM_EXTRA_HEADERS"] = ""
     if "FNMUSIC_PUBLIC_PLAYLISTS_SELECTION" in updates:
         try:
             selection = json.loads(str(updates["FNMUSIC_PUBLIC_PLAYLISTS_SELECTION"] or "[]"))
@@ -1495,15 +1546,33 @@ async def healthz():
     return {"ok": True}
 
 
-def _header_map(scope) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for key, value in scope.get("headers") or []:
-        out[key.decode("latin-1").lower()] = value.decode("latin-1")
-    return out
+def _identity_claims_from_scope(scope) -> UntrustedIdentityClaims | None:
+    """Parse identity claims from raw ASGI headers without trusting them.
+
+    ASGI supplies a sequence of byte pairs. Keep every pair so duplicate or
+    malformed identity fields fail closed instead of depending on dict order.
+    A parsed admin claim is still only a claim from the gateway header chain.
+    """
+    raw_headers = scope.get("headers")
+    if type(raw_headers) not in (list, tuple):
+        return None
+    pairs: list[tuple[bytes, bytes]] = []
+    for pair in raw_headers:
+        if type(pair) not in (list, tuple) or len(pair) != 2:
+            return None
+        name, value = pair
+        if type(name) is not bytes or type(value) is not bytes:
+            return None
+        pairs.append((name, value))
+    try:
+        return parse_untrusted_identity(pairs)
+    except HeaderClaimsError:
+        return None
 
 
-def _is_admin(headers: dict[str, str]) -> bool:
-    return headers.get("x-trim-isadmin", "").lower() == "true"
+def _has_admin_claim(scope) -> bool:
+    claims = _identity_claims_from_scope(scope)
+    return claims is not None and claims.admin_claim is True
 
 
 # ---------------------------------------------------------------- 分段健康 --
@@ -2999,13 +3068,26 @@ async def api_maintenance_organize(job_id: str = "", request: Request = None):
     raise HTTPException(status_code=501, detail="直连模式不支持整理下载目录，请在飞牛桌面内打开管理台")
 
 
+@app.api_route("/api/manual-save", methods=["GET", "POST", "PUT", "DELETE"])
+@app.api_route("/api/manual-save/{target:path}", methods=["GET", "POST", "PUT", "DELETE"])
+async def api_manual_save_placeholder(target: str = ""):
+    """手动保存占位端点（直连 8774 场景）。
+
+    特权端点在宿主网关：桌面链路中 /api/manual-save/* 由宿主机侧
+    webui_gateway（root，经统一网关 socket）拦截应答，不会到达这里。
+    WebUI 不是信任边界，也不持有手动保存引擎；任何能直连到这里的请求
+    都不可信，一律回 501，不得降级为可执行路径。
+    """
+    raise HTTPException(status_code=501, detail="直连模式不支持手动保存，请从飞牛桌面打开管理台，或稍后重试")
+
+
 # ------------------------------------------------------------------ 关于页 --
 
 ABOUT = {
-    "author": "javycoder",
-    "author_url": "https://github.com/javycoder",
-    "repo_url": "https://github.com/javycoder/fnos_music_ext",
-    "issues_url": "https://github.com/javycoder/fnos_music_ext/issues",
+    "author": "woowss",
+    "author_url": "https://github.com/woowss",
+    "repo_url": "https://github.com/woowss/fnos_music_ext",
+    "issues_url": "https://github.com/woowss/fnos_music_ext/issues",
 }
 
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
@@ -3383,7 +3465,7 @@ class AuthMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path") or ""
-        if not path.startswith("/api/") or _is_admin(_header_map(scope)):
+        if not path.startswith("/api/") or _has_admin_claim(scope):
             await self.app(scope, receive, send)
             return
         body = '{"ok":false,"error":"需要管理员"}'.encode()

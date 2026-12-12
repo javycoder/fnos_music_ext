@@ -4,6 +4,7 @@ on:
   push:
     branches: [main, dev, "3.0.0", v2.9.0]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -50,7 +51,12 @@ jobs:
       - name: Python compile check
         run: >
           python -m py_compile proxy/app.py proxy/recommend.py proxy/publicplaylists.py proxy/env_merge.py proxy/version.py
-          proxy/netease_legacy.py
+          proxy/netease_legacy.py proxy/webui_gateway.py proxy/takeover.py proxy/self_update.py
+          proxy/gateway_identity.py proxy/gateway_observation.py
+          proxy/manual_save_core.py proxy/manual_save_posix.py proxy/manual_save_anonymous.py
+          proxy/manual_save_quality_policy.py proxy/manual_save_best_quality.py
+          proxy/manual_save_verified_pipeline.py proxy/manual_save_jobs.py proxy/manual_save_route.py
+          proxy/manual_save_playlist.py proxy/manual_save_playlist_jobs.py proxy/manual_save_cloud_sync.py
           lxmusic-service/app.py lxmusic-service/lxserver_client.py lxmusic-service/verify_source.py
           musicdl-service/app.py musicdl-service/hardening.py
           webui-service/app.py

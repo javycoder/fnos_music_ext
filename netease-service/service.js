@@ -3,6 +3,7 @@
  * Powered by @neteasecloudmusicapienhanced/api
  */
 const express = require('express');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -55,7 +56,74 @@ function mapPrivilegeMaxbr(privilege) {
   return nonnegativeIntOrZero(privilege.maxbr);
 }
 
-function mapSongDetail(item, privilege = null) {
+function computeManualSaveMeta(item, privilege = null, vipEntitled = true) {
+  const priv = (privilege && typeof privilege === 'object')
+    ? privilege
+    : (item && typeof item.privilege === 'object' && item.privilege ? item.privilege : {});
+  const maxBrLevel = String(priv.maxBrLevel || '').trim().toLowerCase();
+  const plLevel = String(priv.plLevel || '').trim().toLowerCase();
+  const dlLevel = String(priv.dlLevel || '').trim().toLowerCase();
+  const maxbr = nonnegativeIntOrZero(priv.maxbr);
+  const fee = (priv.fee !== undefined && priv.fee !== null)
+    ? nonnegativeIntOrZero(priv.fee)
+    : nonnegativeIntOrZero(item && item.fee);
+
+  const hasSq = Boolean(item && item.sq)
+    || maxBrLevel === 'lossless'
+    || maxBrLevel === 'hires'
+    || maxBrLevel === 'jymaster'
+    || maxBrLevel === 'sky'
+    || maxbr >= 999000;
+  const hasHr = Boolean(item && item.hr)
+    || maxBrLevel === 'hires'
+    || maxBrLevel === 'jymaster';
+  const hasJm = Boolean(item && (item.jm || item.jyeff))
+    || maxBrLevel === 'jymaster';
+  const hasSky = maxBrLevel === 'sky' || plLevel === 'sky' || dlLevel === 'sky';
+
+  let maxQuality = 'standard';
+  if (hasSky) {
+    maxQuality = 'sky';
+  } else if (hasJm) {
+    maxQuality = 'jymaster';
+  } else if (hasHr) {
+    maxQuality = 'hires';
+  } else if (hasSq) {
+    maxQuality = 'lossless';
+  } else if ((item && item.h) || maxBrLevel === 'exhigh' || maxbr >= 320000) {
+    maxQuality = 'exhigh';
+  } else if ((item && item.m) || maxBrLevel === 'higher' || maxbr >= 192000) {
+    maxQuality = 'higher';
+  }
+
+  const rawSt = priv.st;
+  const st = (rawSt !== undefined && rawSt !== null && rawSt !== '') ? Number(rawSt) : null;
+  const freeTrialPriv = (priv.freeTrialPrivilege && typeof priv.freeTrialPrivilege === 'object')
+    ? priv.freeTrialPrivilege
+    : {};
+  const resConsumable = Boolean(freeTrialPriv.resConsumable);
+
+  let playableStatus = 'ok';
+  if (st !== null && Number.isFinite(st) && st < 0) {
+    playableStatus = 'copyright';
+  } else if (fee === 4) {
+    playableStatus = 'paid_album';
+  } else if (resConsumable || (plLevel === 'none' && fee === 1) || (fee === 1 && !vipEntitled)) {
+    playableStatus = 'vip_required';
+  }
+
+  return {
+    has_sq: hasSq,
+    has_hr: hasHr,
+    has_jm: hasJm,
+    has_sky: hasSky,
+    max_quality: maxQuality,
+    playable_status: playableStatus,
+    fee,
+  };
+}
+
+function mapSongDetail(item, privilege = null, vipEntitled = true) {
   const sid = item.id || item.song_id || 0;
   const songId = nonnegativeIntOrZero(sid);
   const name = String(item.name || item.title || item.song_name || '');
@@ -78,8 +146,8 @@ function mapSongDetail(item, privilege = null) {
   const albumName = String(al.name || item.album_name || '');
   const albumPicUrl = String(al.picUrl || al.pic_url || item.album_pic_url || '');
   const durationMs = nonnegativeIntOrZero(item.dt || item.duration || 0);
-  const fee = nonnegativeIntOrZero(item.fee || 0);
   const priv = privilege || (typeof item.privilege === 'object' ? item.privilege : null);
+  const meta = computeManualSaveMeta(item, priv, vipEntitled);
   return {
     song_id: songId,
     name,
@@ -90,11 +158,15 @@ function mapSongDetail(item, privilege = null) {
     album_id: nonnegativeIntOrZero(al.id || item.album_id || 0),
     album_pic_url: albumPicUrl,
     duration_ms: durationMs,
-    has_sq: Boolean(item.sq),
-    has_hr: Boolean(item.hr),
+    has_sq: meta.has_sq,
+    has_hr: meta.has_hr,
+    has_jm: meta.has_jm,
+    has_sky: meta.has_sky,
+    max_quality: meta.max_quality,
+    playable_status: meta.playable_status,
     qualities: mapQualitySlots(item),
     maxbr: mapPrivilegeMaxbr(priv),
-    fee,
+    fee: meta.fee,
   };
 }
 
@@ -409,7 +481,7 @@ function createService(options = {}) {
     );
   }
 
-  async function resolveTracksFromPlaylistDetail(pResp, targetIds) {
+  async function resolveTracksFromPlaylistDetail(pResp, targetIds, vipEntitled = true) {
     if (!Array.isArray(targetIds) || targetIds.length === 0) return [];
     const parsedIds = targetIds.map(nonnegativeIntOrZero).filter(x => x > 0);
     if (parsedIds.length === 0) return [];
@@ -427,13 +499,13 @@ function createService(options = {}) {
       if (!hasEmbeddedTrackDetails(item)) continue;
       const sid = nonnegativeIntOrZero(item.id || item.song_id);
       if (sid && !rowMap.has(sid)) {
-        rowMap.set(sid, mapSongDetail(item, privMap.get(sid)));
+        rowMap.set(sid, mapSongDetail(item, privMap.get(sid), vipEntitled));
       }
     }
 
     const missingIds = parsedIds.filter(sid => !rowMap.has(sid));
     if (missingIds.length > 0) {
-      const fetched = await batchSongDetails(missingIds);
+      const fetched = await batchSongDetails(missingIds, vipEntitled);
       for (const row of fetched) {
         if (row && row.song_id && !rowMap.has(row.song_id)) {
           rowMap.set(row.song_id, row);
@@ -443,7 +515,7 @@ function createService(options = {}) {
     return parsedIds.map(sid => rowMap.get(sid)).filter(Boolean);
   }
 
-  async function batchSongDetails(ids) {
+  async function batchSongDetails(ids, vipEntitled = true) {
     if (!Array.isArray(ids) || ids.length === 0) return [];
     const cookie = getCookieString();
     const parsedIds = ids.map(nonnegativeIntOrZero).filter(x => x > 0);
@@ -462,7 +534,7 @@ function createService(options = {}) {
       for (const s of songs) {
         if (s && s.id) {
           const sid = nonnegativeIntOrZero(s.id);
-          allRows.push(mapSongDetail(s, privMap.get(sid)));
+          allRows.push(mapSongDetail(s, privMap.get(sid), vipEntitled));
         }
       }
     }
@@ -635,6 +707,8 @@ function createService(options = {}) {
       }
       const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
       const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+      const modeRaw = String(req.query.mode || 'playback').trim().toLowerCase();
+      const searchMode = modeRaw === 'manual_save' ? 'manual_save' : 'playback';
 
       const typeMap = { song: 1, album: 10, artist: 100, playlist: 1000 };
       const typeCode = typeMap[typeStr] || 1;
@@ -672,18 +746,42 @@ function createService(options = {}) {
       const result = searchRes && searchRes.body ? (searchRes.body.result || searchRes.body) : {};
       if (typeStr === 'song') {
         const rawSongs = Array.isArray(result.songs) ? result.songs : [];
-        let mapped = rawSongs.map(s => {
-          const detail = mapSongDetail(s);
-          return {
-            ...detail,
-            id: detail.song_id,
-            song_name: detail.name,
-            title: detail.name,
-            album: detail.album_name,
-            duration: detail.duration_ms / 1000.0,
-            quality: detail.has_sq ? 'lossless' : 'exhigh',
-          };
-        });
+        const vipEntitled = searchMode === 'manual_save' ? await checkVipEntitled() : true;
+        let mapped = null;
+        if (searchMode === 'manual_save' && fallbackNeeded && rawSongs.length > 0 && typeof sdk.song_detail === 'function') {
+          try {
+            const rawIds = rawSongs.map(s => nonnegativeIntOrZero(s.id || s.song_id)).filter(x => x > 0);
+            const enriched = await batchSongDetails(rawIds, vipEntitled);
+            if (enriched.length > 0) {
+              mapped = enriched.map(detail => ({
+                ...detail,
+                id: detail.song_id,
+                song_name: detail.name,
+                title: detail.name,
+                album: detail.album_name,
+                duration: detail.duration_ms / 1000.0,
+                quality: detail.has_sq ? 'lossless' : 'exhigh',
+              }));
+            }
+          } catch {}
+        }
+        if (!mapped) {
+          mapped = rawSongs.map(s => {
+            const detail = mapSongDetail(s, null, vipEntitled);
+            return {
+              ...detail,
+              id: detail.song_id,
+              song_name: detail.name,
+              title: detail.name,
+              album: detail.album_name,
+              duration: detail.duration_ms / 1000.0,
+              quality: detail.has_sq ? 'lossless' : 'exhigh',
+            };
+          });
+        }
+        if (searchMode === 'manual_save') {
+          return res.json({ ok: true, code: 200, data: mapped, mode: 'manual_save' });
+        }
         const songIds = mapped.map(x => x.song_id).filter(x => x > 0);
         if (songIds.length > 0) {
           const playable = await filterPlayableSongIds(songIds);
@@ -1025,6 +1123,312 @@ function createService(options = {}) {
     }
   });
 
+  // 11b. Read-only playlist member snapshot for manual-save job verification
+  const SNAPSHOT_MAX_POSITIONS = 100000;
+  const SNAPSHOT_VERSION_FIELDS = ['updateTime', 'trackUpdateTime', 'trackNumberUpdateTime'];
+  const SNAPSHOT_ARTIFACT = Object.freeze({
+    provider: 'netease',
+    package: 'fnmusic-netease',
+    version: '1.0.0',
+    wheel_sha256: '0'.repeat(64),
+    installed_version: '1.0.0',
+    dist_info_present: true,
+  });
+
+  function isSnapshotProducerEnabled() {
+    if (typeof options.snapshotEnabled === 'boolean') {
+      return options.snapshotEnabled;
+    }
+    const raw = process.env.FNMUSIC_PLAYLIST_MANIFEST_READONLY;
+    const candidate = (raw !== undefined && String(raw).trim() !== '')
+      ? String(raw)
+      : String(process.env.FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED || '');
+    return new Set(['1', 'true', 'yes', 'on']).has(candidate.trim().toLowerCase());
+  }
+
+  function isPositiveSafeInt(val) {
+    return typeof val === 'number' && Number.isSafeInteger(val) && val > 0;
+  }
+
+  function isNonNegativeSafeInt(val) {
+    return typeof val === 'number' && Number.isSafeInteger(val) && val >= 0;
+  }
+
+  function snapshotPayload({
+    status,
+    errorCode,
+    playlistId,
+    accountUid = null,
+    trackCount = null,
+    versions = [],
+    positions = [],
+    enumerationComplete = false,
+    fingerprint = null,
+  }) {
+    return {
+      ok: true,
+      status,
+      error_code: errorCode,
+      schema_version: 1,
+      provider: 'netease',
+      account_uid: accountUid,
+      playlist_id: playlistId,
+      track_count: trackCount,
+      position_count: positions.length,
+      enumeration_complete: enumerationComplete,
+      source_fingerprint: fingerprint,
+      source_versions: versions,
+      positions,
+      metadata_status: 'not_requested',
+      metadata_complete: false,
+      import_ready: false,
+      production_ready: false,
+      provider_verified: false,
+      source_artifact: { ...SNAPSHOT_ARTIFACT },
+      artifact_error_code: null,
+    };
+  }
+
+  function extractAccountBody(resp) {
+    if (!resp || typeof resp !== 'object') return null;
+    const body = resp.body;
+    if (!body || typeof body !== 'object') return null;
+    if (body.data && typeof body.data === 'object' && !body.account && !body.profile) {
+      return body.data;
+    }
+    return body;
+  }
+
+  function isSnapshotAccountLoggedOut(accountBody) {
+    if (!accountBody || typeof accountBody !== 'object') return true;
+    if (accountBody.code === 301) return true;
+    if (accountBody.account || accountBody.profile) return false;
+    return 'code' in accountBody;
+  }
+
+  function normalizeSnapshotObservation(accountBody, playlistBody, expectedPlaylistId) {
+    if (isSnapshotAccountLoggedOut(accountBody)) {
+      return { failure: { status: 'not_logged_in', errorCode: 'NOT_LOGGED_IN' } };
+    }
+    if (!accountBody || typeof accountBody !== 'object' || !playlistBody || typeof playlistBody !== 'object') {
+      return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+    }
+    if (accountBody.code !== 200 || playlistBody.code !== 200) {
+      return { failure: { status: 'upstream_error', errorCode: 'SOURCE_READ_FAILED' } };
+    }
+    const account = accountBody.account;
+    if (!account || typeof account !== 'object' || !isPositiveSafeInt(account.id)) {
+      return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+    }
+    const playlist = playlistBody.playlist;
+    if (!playlist || typeof playlist !== 'object') {
+      return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+    }
+    if (!isPositiveSafeInt(playlist.id) || playlist.id !== expectedPlaylistId) {
+      return { failure: { status: 'unsupported', errorCode: 'PLAYLIST_ID_MISMATCH' } };
+    }
+    const trackCount = playlist.trackCount;
+    const trackIds = playlist.trackIds;
+    if (!isNonNegativeSafeInt(trackCount) || !Array.isArray(trackIds)) {
+      return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+    }
+    if (trackCount > SNAPSHOT_MAX_POSITIONS || trackIds.length > SNAPSHOT_MAX_POSITIONS) {
+      return { failure: { status: 'unsupported', errorCode: 'POSITION_LIMIT_EXCEEDED' } };
+    }
+    if (trackCount === SNAPSHOT_MAX_POSITIONS || trackIds.length === SNAPSHOT_MAX_POSITIONS) {
+      return { failure: { status: 'unsupported', errorCode: 'SOURCE_LIMIT_REACHED' } };
+    }
+    const versions = [];
+    for (const field of SNAPSHOT_VERSION_FIELDS) {
+      if (!(field in playlist)) continue;
+      const val = playlist[field];
+      if (!isPositiveSafeInt(val)) {
+        return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+      }
+      versions.push([field, val]);
+    }
+    if (versions.length === 0) {
+      return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+    }
+    const positions = [];
+    for (let idx = 0; idx < trackIds.length; idx += 1) {
+      const entry = trackIds[idx];
+      const rawId = (entry && typeof entry === 'object' && !Array.isArray(entry) && 'id' in entry)
+        ? entry.id
+        : entry;
+      const rawIdJson = JSON.stringify(rawId === undefined ? null : rawId);
+      if (isPositiveSafeInt(rawId)) {
+        positions.push({ position: idx + 1, track_id: rawId, error_code: null, rawIdJson });
+      } else {
+        positions.push({ position: idx + 1, track_id: null, error_code: 'INVALID_TRACK_ID', rawIdJson });
+      }
+    }
+    return {
+      snapshot: {
+        schema_version: 1,
+        provider: 'netease',
+        account_uid: account.id,
+        playlist_id: playlist.id,
+        track_count: trackCount,
+        versions,
+        positions,
+      },
+    };
+  }
+
+  function snapshotFingerprint(snap) {
+    const canonicalObj = {
+      account_uid: snap.account_uid,
+      ordered_ids: snap.positions.map(p => (p.error_code === null ? p.track_id : { invalid: p.rawIdJson })),
+      playlist_id: snap.playlist_id,
+      provider: snap.provider,
+      schema_version: snap.schema_version,
+      track_count: snap.track_count,
+      versions: snap.versions,
+    };
+    return crypto.createHash('sha256').update(JSON.stringify(canonicalObj)).digest('hex');
+  }
+
+  async function observeSnapshotOnce(playlistId) {
+    try {
+      const cookie = getCookieString();
+      let accResp;
+      if (typeof sdk.user_account === 'function') {
+        accResp = await sdk.user_account({ cookie, timeout: timeoutMs });
+      } else if (typeof sdk.login_status === 'function') {
+        accResp = await sdk.login_status({ cookie, timeout: timeoutMs });
+      } else {
+        return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
+      }
+      const accBody = extractAccountBody(accResp);
+      if (isSnapshotAccountLoggedOut(accBody)) {
+        return { failure: { status: 'not_logged_in', errorCode: 'NOT_LOGGED_IN' } };
+      }
+      const plResp = await sdk.playlist_detail({ id: playlistId, n: 1001, s: 0, cookie, timeout: timeoutMs });
+      return normalizeSnapshotObservation(accBody, plResp ? plResp.body : null, playlistId);
+    } catch {
+      return { failure: { status: 'upstream_error', errorCode: 'SOURCE_READ_FAILED' } };
+    }
+  }
+
+  app.get('/api/v1/user/playlists/:playlist_id/member-snapshot', async (req, res) => {
+    if (!isSnapshotProducerEnabled()) {
+      return res.status(503).json({ ok: false, error: 'manifest_disabled' });
+    }
+    const rawId = String(req.params.playlist_id || '').trim();
+    if (!/^[1-9]\d{0,18}$/.test(rawId)) {
+      return res.status(400).json({ detail: 'Invalid playlist_id' });
+    }
+    const playlistId = Number(rawId);
+    if (!Number.isSafeInteger(playlistId) || playlistId <= 0) {
+      return res.json(snapshotPayload({
+        status: 'unsupported',
+        errorCode: 'UNSUPPORTED_SOURCE',
+        playlistId: null,
+      }));
+    }
+
+    const obs1 = await observeSnapshotOnce(playlistId);
+    if (obs1.failure) {
+      return res.json(snapshotPayload({
+        status: obs1.failure.status,
+        errorCode: obs1.failure.errorCode,
+        playlistId,
+      }));
+    }
+    const obs2 = await observeSnapshotOnce(playlistId);
+    if (obs2.failure) {
+      return res.json(snapshotPayload({
+        status: obs2.failure.status,
+        errorCode: obs2.failure.errorCode,
+        playlistId,
+      }));
+    }
+
+    const before = obs1.snapshot;
+    const after = obs2.snapshot;
+    let driftCode = null;
+    if (before.account_uid !== after.account_uid) {
+      driftCode = 'ACCOUNT_CHANGED';
+    } else if (before.playlist_id !== after.playlist_id) {
+      driftCode = 'PLAYLIST_CHANGED';
+    } else if (JSON.stringify(before.versions) !== JSON.stringify(after.versions)) {
+      driftCode = 'SOURCE_VERSION_CHANGED';
+    } else if (before.track_count !== after.track_count) {
+      driftCode = 'TRACK_COUNT_CHANGED';
+    } else if (before.positions.length !== after.positions.length) {
+      driftCode = 'TRACK_SEQUENCE_CHANGED';
+    } else {
+      for (let i = 0; i < before.positions.length; i += 1) {
+        if (before.positions[i].track_id !== after.positions[i].track_id
+          || before.positions[i].error_code !== after.positions[i].error_code
+          || before.positions[i].rawIdJson !== after.positions[i].rawIdJson) {
+          driftCode = 'TRACK_SEQUENCE_CHANGED';
+          break;
+        }
+      }
+    }
+
+    const stripRaw = rows => rows.map(({ position, track_id, error_code }) => ({
+      position,
+      track_id,
+      error_code,
+    }));
+    const fp = snapshotFingerprint(after);
+    const outPositions = stripRaw(after.positions);
+
+    if (driftCode) {
+      return res.json(snapshotPayload({
+        status: 'source_changed',
+        errorCode: driftCode,
+        playlistId: after.playlist_id,
+        accountUid: after.account_uid,
+        trackCount: after.track_count,
+        versions: after.versions,
+        positions: outPositions,
+        enumerationComplete: false,
+        fingerprint: fp,
+      }));
+    }
+    if (after.track_count !== after.positions.length) {
+      return res.json(snapshotPayload({
+        status: 'incomplete',
+        errorCode: 'TRACK_COUNT_MISMATCH',
+        playlistId: after.playlist_id,
+        accountUid: after.account_uid,
+        trackCount: after.track_count,
+        versions: after.versions,
+        positions: outPositions,
+        enumerationComplete: false,
+        fingerprint: fp,
+      }));
+    }
+    if (after.positions.some(p => p.error_code !== null)) {
+      return res.json(snapshotPayload({
+        status: 'incomplete',
+        errorCode: 'INVALID_TRACK_ID',
+        playlistId: after.playlist_id,
+        accountUid: after.account_uid,
+        trackCount: after.track_count,
+        versions: after.versions,
+        positions: outPositions,
+        enumerationComplete: false,
+        fingerprint: fp,
+      }));
+    }
+    return res.json(snapshotPayload({
+      status: 'complete',
+      errorCode: null,
+      playlistId: after.playlist_id,
+      accountUid: after.account_uid,
+      trackCount: after.track_count,
+      versions: after.versions,
+      positions: outPositions,
+      enumerationComplete: true,
+      fingerprint: fp,
+    }));
+  });
+
   // 12. Recommend songs
   app.get('/api/v1/recommend/songs', async (req, res, next) => {
     try {
@@ -1315,7 +1719,8 @@ function createService(options = {}) {
         seen.add(sid);
         dedupedIds.push(sid);
       }
-      const detailed = await resolveTracksFromPlaylistDetail(pResp, dedupedIds);
+      const vipEntitled = await checkVipEntitled();
+      const detailed = await resolveTracksFromPlaylistDetail(pResp, dedupedIds, vipEntitled);
       const marked = await markNeedsVip(detailed);
       const total = Math.max(trackIds.length, nonnegativeIntOrZero(pl.trackCount));
       return res.json({

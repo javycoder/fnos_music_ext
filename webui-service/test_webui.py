@@ -2763,10 +2763,10 @@ def test_about_fields_and_disclaimer(about_env):
     assert r.status_code == 200
     rj = r.json()
     assert rj["version"] == "v2.0.0"
-    assert rj["author"] == "javycoder"
-    assert rj["author_url"] == "https://github.com/javycoder"
-    assert rj["repo_url"] == "https://github.com/javycoder/fnos_music_ext"
-    assert rj["issues_url"] == "https://github.com/javycoder/fnos_music_ext/issues"
+    assert rj["author"] == "woowss"
+    assert rj["author_url"] == "https://github.com/woowss"
+    assert rj["repo_url"] == "https://github.com/woowss/fnos_music_ext"
+    assert rj["issues_url"] == "https://github.com/woowss/fnos_music_ext/issues"
     assert rj["donate"] is False  # 无 alipay.png 时不展示打赏
     assert rj["donate_alipay"] is False
     assert rj["donate_wechat"] is False
@@ -3238,8 +3238,8 @@ GH_RELEASE = {
     "tag_name": "v2.9.0",
     "name": "fnmusic-ext 2.9.0",
     "published_at": "2026-10-11T08:00:00Z",
-    "body": "### 修复\n\n- **热门推荐播放失败**：详见 [issue #49](https://github.com/javycoder/fnos_music_ext/issues/49)",
-    "html_url": "https://github.com/javycoder/fnos_music_ext/releases/tag/v2.9.0",
+    "body": "### 修复\n\n- **热门推荐播放失败**：详见 [issue #49](https://github.com/woowss/fnos_music_ext/issues/49)",
+    "html_url": "https://github.com/woowss/fnos_music_ext/releases/tag/v2.9.0",
 }
 GT_RELEASE = {
     "tag_name": "v2.9.0",
@@ -3336,7 +3336,7 @@ def test_update_check_gitee_fallback_on_403(env_file, update_cache_clean):
     assert rj["has_update"] is True
     assert rj["latest"]["version"] == "2.9.0"
     # gitee 响应无 html_url/published_at：按 tag 构造发行版页，时间取 created_at
-    assert rj["latest"]["html_url"] == "https://gitee.com/javycoder/fnos_music_ext/releases/tag/v2.9.0"
+    assert rj["latest"]["html_url"] == "https://gitee.com/woowss/fnos_music_ext/releases/tag/v2.9.0"
     assert rj["latest"]["published_at"] == "2026-10-11T08:00:00+08:00"
     assert calls == [webui.UPDATE_SOURCES[0]["api"], webui.UPDATE_SOURCES[1]["api"]]
 
@@ -3607,3 +3607,164 @@ def test_scan_timing_ui_bindings():
     assert 'FNMUSIC_SCAN_DELAY_S: parseFloat($("#scan-delay").value)' in js
     assert 'FNMUSIC_SCAN_COOLDOWN_S: parseFloat($("#scan-cooldown").value)' in js
     assert "updateScanLabels" in js
+
+
+# ---------------------------------------------------------------- woowss 功能回归 ---
+
+def test_config_schema_exposes_playlist_save_switch(env_file):
+    """整歌单保存开关进 Schema，管理页才能自动渲染开关。"""
+    with authed_client() as client:
+        body = client.get("/api/config").json()
+    spec = body["schema"]["FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"]
+    assert spec["kind"] == "bool"
+    assert spec["default"] == "false"
+    assert spec["group"] == "storage"
+    assert spec["reload"] == "hot"
+    assert body["values"]["FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"] == "false"
+
+
+def test_playlist_save_switch_round_trip(env_file):
+    """保存/读取 round-trip：PUT 后 .env（含 MANIFEST_READONLY 联动）与 GET 都反映新值。"""
+    with authed_client() as client:
+        r = client.put("/api/config", json={
+            "values": {"FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED": True}})
+        assert r.status_code == 200
+        assert r.json()["changed"] == ["FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"]
+        env_text = env_file.read_text(encoding="utf-8")
+        assert "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED='true'" in env_text
+        assert "FNMUSIC_PLAYLIST_MANIFEST_READONLY='true'" in env_text
+        assert client.get("/api/config").json()["values"][
+            "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"] == "true"
+
+        r = client.put("/api/config", json={
+            "values": {"FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED": False}})
+        assert r.status_code == 200
+        env_text = env_file.read_text(encoding="utf-8")
+        assert "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED='false'" in env_text
+        assert "FNMUSIC_PLAYLIST_MANIFEST_READONLY='false'" in env_text
+        assert client.get("/api/config").json()["values"][
+            "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"] == "false"
+
+
+def test_playlist_save_switch_accepts_truthy_strings(env_file):
+    """bool 归一化沿用 _normalize_value 的既有 true/1/yes/on 语义。"""
+    with authed_client() as client:
+        r = client.put("/api/config", json={
+            "values": {"FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED": "on"}})
+        assert r.status_code == 200
+        assert client.get("/api/config").json()["values"][
+            "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"] == "true"
+
+
+def test_put_rejects_llm_protocol_base_url_mismatch(env_file):
+    """协议会自动拼接 /chat/completions 或 /responses；base 已带另一套后缀时必须拒绝。"""
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_LLM_BASE_URL": "https://api.example/v1/chat/completions",
+            "FNMUSIC_LLM_PROTOCOL": "responses",
+        }})
+        assert r.status_code == 400
+        assert "chat/completions" in r.json()["error"]
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_LLM_BASE_URL": "https://api.example/v1/responses",
+            "FNMUSIC_LLM_PROTOCOL": "chat",
+        }})
+        assert r.status_code == 400
+        assert "/responses" in r.json()["error"]
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_LLM_BASE_URL": "https://api.example/v1",
+            "FNMUSIC_LLM_PROTOCOL": "chat",
+        }})
+        assert r.status_code == 200
+        assert client.get("/api/config").json()["values"]["FNMUSIC_LLM_BASE_URL"] == "https://api.example/v1"
+
+
+def test_llm_extra_headers_schema_roundtrip_and_validation(env_file):
+    """附加请求头校验、紧凑序列化与前端输入绑定。"""
+    with authed_client() as client:
+        cfg = client.get("/api/config").json()
+        assert "FNMUSIC_LLM_EXTRA_HEADERS" in cfg["schema"]
+        bad = client.put("/api/config", json={"values": {"FNMUSIC_LLM_EXTRA_HEADERS": "[]"}})
+        assert bad.status_code == 400
+        bad_val = client.put("/api/config", json={"values": {"FNMUSIC_LLM_EXTRA_HEADERS": '{"x":{"nested":1}}'}})
+        assert bad_val.status_code == 400
+        ok = client.put("/api/config", json={"values": {
+            "FNMUSIC_LLM_EXTRA_HEADERS": ' { "x-opencode-session" : "ses_1" } ',
+        }})
+        assert ok.status_code == 200
+        assert client.get("/api/config").json()["values"]["FNMUSIC_LLM_EXTRA_HEADERS"] == '{"x-opencode-session":"ses_1"}'
+    html = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+    js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="llm-extra-headers"' in html
+    assert "FNMUSIC_LLM_EXTRA_HEADERS" in js
+
+
+def test_manual_save_direct_returns_501(env_file):
+    """直连 8774 不得执行手动保存，所有方法一律返回 501。"""
+    with authed_client() as client:
+        assert client.get("/api/manual-save").status_code == 501
+        assert client.post("/api/manual-save/track", json={"song_id": 1}).status_code == 501
+        assert client.delete("/api/manual-save/cloud/sync/jobs/j1").status_code == 501
+
+
+def test_app_js_user_facing_manual_save_copy():
+    """手动保存前端文案与 501 有限重试回归。"""
+    js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
+    assert "MANUAL_SAVE_PLAYLIST_ENABLED" in js
+    assert "整歌单保存未开启，可在本页上方的开关开启" in js
+    assert "manual-save-playlist-toggle" in js
+    assert "MANUAL_SAVE_STATUS_RETRIES = 2" in js
+    assert "扩展服务正在启动，请稍后刷新页面。" in js
+    assert "请确认正通过飞牛桌面打开管理台" not in js
+    assert "词/曲：上游未提供" in js
+    assert "词：未提供" not in js
+    assert "曲：未提供" not in js
+
+
+def test_app_js_playlist_toggle_uses_schema_gate():
+    """整歌单开关只在后端 Schema 暴露该键时注入，旧后端不提交未知键。"""
+    js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
+    assert "function playlistToggleSupported()" in js
+    assert "configSchema.FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED" in js
+    assert '"/api/config"' in js
+    assert "await loadPlaylistSaveStatus();" in js
+
+
+def test_manual_save_preferences_schema_roundtrip_and_ui_bindings(env_file):
+    """保存到 NAS 偏好（音质上限 / 封面 / 歌词）：Schema、round-trip 与前后端控件齐备。"""
+    with authed_client() as client:
+        r = client.get("/api/config")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["schema"]["FNMUSIC_MANUAL_SAVE_QUALITY"]["values"] == [
+            "jymaster", "hires", "lossless", "exhigh",
+        ]
+        assert body["schema"]["FNMUSIC_MANUAL_SAVE_QUALITY"]["default"] == "jymaster"
+        assert body["schema"]["FNMUSIC_MANUAL_SAVE_COVER_ENABLED"]["kind"] == "bool"
+        assert body["schema"]["FNMUSIC_MANUAL_SAVE_COVER_ENABLED"]["default"] == "true"
+        assert body["schema"]["FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED"]["kind"] == "bool"
+        assert body["schema"]["FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED"]["default"] == "true"
+        assert body["values"]["FNMUSIC_MANUAL_SAVE_QUALITY"] == "jymaster"
+        assert body["values"]["FNMUSIC_MANUAL_SAVE_COVER_ENABLED"] == "true"
+        assert body["values"]["FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED"] == "true"
+
+        put = client.put("/api/config", json={"values": {
+            "FNMUSIC_MANUAL_SAVE_QUALITY": "lossless",
+            "FNMUSIC_MANUAL_SAVE_COVER_ENABLED": False,
+            "FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED": False,
+        }})
+        assert put.status_code == 200
+        rj = client.get("/api/config").json()
+        assert rj["values"]["FNMUSIC_MANUAL_SAVE_QUALITY"] == "lossless"
+        assert rj["values"]["FNMUSIC_MANUAL_SAVE_COVER_ENABLED"] == "false"
+        assert rj["values"]["FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED"] == "false"
+
+    html = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+    js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
+    for el in ("manual-save-quality", "manual-save-cover", "manual-save-lyric"):
+        assert f'id="{el}"' in html, el
+    assert 'data-help="save"' in html
+    assert 'data-help-id="save"' in html
+    assert "FNMUSIC_MANUAL_SAVE_QUALITY" in js
+    assert "FNMUSIC_MANUAL_SAVE_COVER_ENABLED" in js
+    assert "FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED" in js

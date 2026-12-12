@@ -45,6 +45,9 @@ PROXY_ROOT = "proxy/tests"
 PROXY_EXCLUSIVE = (
     "test_build_fingerprint.py",
     "test_fnlog.py",
+    "test_gateway_channel_linux.py",
+    "test_gateway_identity_linux.py",
+    "test_gateway_process_linux.py",
     "test_image_bundle.py",
     "test_install_edges.py",
     "test_installation_no_download.py",
@@ -52,7 +55,13 @@ PROXY_EXCLUSIVE = (
     "test_log_retention.py",
     "test_maintenance.py",
     "test_maintenance_jobs.py",
+    "test_maintenance_readiness.py",
     "test_maintenance_socket.py",
+    "test_maintenance_startup.py",
+    "test_manual_save_bridge.py",
+    "test_manual_save_cloud_sync.py",
+    "test_manual_save_gateway.py",
+    "test_manual_save_playlist_gateway.py",
     "test_musicdl_distribution.py",
     "test_native_deploy.py",
     "test_netease_sky_quality.py",
@@ -184,7 +193,7 @@ def run_phase(
                 # Shards share one checkout, so give each interpreter its own app
                 # home, registry and caches; no two processes write the same file.
                 isolated = work / name
-                for sub in ("home", "logs", "cache", "config", "data", "library", "fav", "tmp"):
+                for sub in ("home", "logs", "cache", "config", "data", "library", "fav", "recommend", "tmp"):
                     (isolated / sub).mkdir(parents=True, exist_ok=True)
                 env.pop("NETEASE_COOKIE", None)
                 env.update({
@@ -196,12 +205,19 @@ def run_phase(
                     "WEBUI_REPO_DIR": str(isolated / "home"),
                     "SOURCES_DATA_DIR": str(isolated / "data"),
                     "NETEASE_SESSION_FILE": str(isolated / "data" / "netease" / "session.json"),
-                    "FNMUSIC_HOME": str(isolated / "home"),
+                    "FNMUSIC_TEST_ISOLATION_ROOT": str(isolated),
+                    "FNMUSIC_HOME": str(isolated),
                     "FNMUSIC_LOG_DIR": str(isolated / "logs"),
                     "FNMUSIC_ALBUM_REGISTRY": str(isolated / "home" / "album_registry.json"),
                     "FNMUSIC_CACHE_DIR": str(isolated / "cache"),
                     "FNMUSIC_LIBRARY_DIR": str(isolated / "library"),
+                    "FNMUSIC_TEE_SAVE_DIR": str(isolated / "library"),
                     "FNMUSIC_FAV_DIR": str(isolated / "fav"),
+                    "FNMUSIC_RECOMMEND_DIR": str(isolated / "recommend"),
+                    "FNMUSIC_MUSIC_DB": str(isolated / "music.db"),
+                    "FNMUSIC_UPSTREAM_SOCK": str(isolated / "upstream.sock"),
+                    "FNMUSIC_ENV_FILE": str(isolated / ".env"),
+                    "FNMUSIC_LLM_USAGE_FILE": str(isolated / "llm_usage.json"),
                 })
                 command = pytest_command(paths, coverage)
                 command.extend([

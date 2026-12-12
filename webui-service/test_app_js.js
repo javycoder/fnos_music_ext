@@ -143,6 +143,7 @@ global.fetch = async (url, options = {}) => {
   fetchCalls.push({ path: p, url: String(url), method: (options.method || "GET").toUpperCase(), body: options.body });
   if (routes.has(p) && routes.get(p).length) {
     const body = routes.get(p).shift();
+    if (body && body.__throw) { throw body.__throw; }
     if (body && body.__rawResponse) { return body.resp; }
     if (body instanceof Error) {
       return { ok: false, status: 502, json: async () => ({ detail: body.message }) };
@@ -4368,6 +4369,1418 @@ test("loadStatus：musicdl 搜索健康为 ok、idle 或字段缺失时，保持
     assert.ok(!svcHtml.includes("dot warn"), "非 warn 等级不得出现黄点");
   }
 });
+
+/* 501/503 重试退避（800ms）在测试中即时返回：unref 定时器不会保持事件循环，
+ * 真等待会让 node 进程在测试中途提前退出。 */
+global.manualSaveStatusSleep = () => Promise.resolve();
+
+test("手动保存状态：501/503 自动重试 2 次后成功，不再误报直连模式", async () => {
+  for (const status of [501, 503]) {
+    enqueue("/app/fnmusic-ext/api/manual-save/status", { __rawResponse: true, resp: {
+      ok: false, status, json: async () => ({ detail: "gateway starting" }),
+    } });
+  }
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  enqueue("/app/fnmusic-ext/api/manual-save/playlist/playlists", { ok: true, data: { playlists: [] } });
+  await global.loadSaveStatus();
+  const statusCalls = fetchCalls.filter((c) => c.path.endsWith("/manual-save/status"));
+  assert.strictEqual(statusCalls.length, 3, "501/503 各重试一次后成功");
+  assert.ok(els.get("#save-status").textContent.includes("手动保存已启用"));
+});
+
+test("手动保存状态：501 重试耗尽 → 提示扩展服务正在启动", async () => {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    enqueue("/app/fnmusic-ext/api/manual-save/status", { __rawResponse: true, resp: {
+      ok: false, status: 501, json: async () => ({ detail: "gateway starting" }),
+    } });
+  }
+  await global.loadSaveStatus();
+  const statusCalls = fetchCalls.filter((c) => c.path.endsWith("/manual-save/status"));
+  assert.strictEqual(statusCalls.length, 3, "首次 + 2 次重试");
+  assert.ok(els.get("#save-status").textContent.includes("扩展服务正在启动，请稍后刷新页面"));
+  assert.ok(!els.get("#save-status").textContent.includes("飞牛桌面"));
+});
+
+test("手动保存状态：403 不重试，显示后端返回的信息", async () => {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", { __rawResponse: true, resp: {
+    ok: false, status: 403, json: async () => ({ detail: "仅管理员可执行手动保存" }),
+  } });
+  await global.loadSaveStatus();
+  const statusCalls = fetchCalls.filter((c) => c.path.endsWith("/manual-save/status"));
+  assert.strictEqual(statusCalls.length, 1, "403 不得自动重试");
+  assert.ok(els.get("#save-status").textContent.includes("仅管理员可执行手动保存"));
+});
+
+/* N1（2026-11-12）：扩展重启后 30–60s 内网关对保存/搜索返回 501/502/503，
+ * 旧版只对状态接口重试，用户点「保存」/「搜索」直接看到失败。 */
+test("手动保存请求：501/502/503 自动重试，403 不重试（N1）", async () => {
+  for (const status of [501, 502, 503]) {
+    reset();
+    enqueue("/app/fnmusic-ext/api/manual-save/track", { __rawResponse: true, resp: {
+      ok: false, status, json: async () => ({ detail: "gateway starting" }),
+    } });
+    enqueue("/app/fnmusic-ext/api/manual-save/track", { ok: true, code: "ok" });
+    const response = await manualSaveApiWithRetry("/api/manual-save/track", { method: "POST" });
+    assert.strictEqual(response.status, 200, status + " 后应重试至成功");
+    assert.strictEqual(
+      fetchCalls.filter((c) => c.path.endsWith("/manual-save/track")).length, 2,
+      status + " 后应重试一次",
+    );
+  }
+  reset();
+  enqueue("/app/fnmusic-ext/api/manual-save/track", { __rawResponse: true, resp: {
+    ok: false, status: 403, json: async () => ({ detail: "仅管理员可执行手动保存" }),
+  } });
+  const denied = await manualSaveApiWithRetry("/api/manual-save/track", { method: "POST" });
+  assert.strictEqual(denied.status, 403);
+  assert.strictEqual(fetchCalls.length, 1, "403 不得自动重试");
+});
+
+test("手动保存：保存请求遇 503 自动重试后仍显示已保存（N1）", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  await global.loadSaveStatus();
+  enqueue("/app/fnmusic-ext/api/manual-save/track", { __rawResponse: true, resp: {
+    ok: false, status: 503, json: async () => ({ detail: "gateway starting" }),
+  } });
+  enqueue("/app/fnmusic-ext/api/manual-save/track", {
+    ok: true, code: "ok", data: {
+      status: "published", format: "flac", size: 1024,
+      basename: "歌 手 - 歌曲.flac", target_dir: "/library",
+      cover_status: "embedded", lyric_status: "published", artist_status: "tagged",
+      lyricist: "", lyricist_status: "unavailable", composer: "", composer_status: "unavailable",
+    },
+  });
+  const button = stubEl();
+  button.dataset.songId = "42";
+  const stateEl = stubEl();
+  button.closest = () => ({ querySelector: () => stateEl });
+  await global.saveOneTrack(button);
+  assert.strictEqual(stateEl.textContent, "已保存");
+  assert.ok(!els.get("#save-result").textContent.includes("失败"));
+});
+
+test("手动保存：显示封面/歌词/词曲状态并明确标注附加项部分失败", async () => {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  await global.loadSaveStatus();
+  enqueue("/app/fnmusic-ext/api/manual-save/track", {
+    ok: true, code: "ok", data: {
+      status: "published", quality_actual: "jymaster", format: "flac", size: 1024,
+      basename: "歌手 - 歌曲.flac", target_dir: "/library",
+      cover_status: "error", lyric_status: "unknown", artist_status: "tagged",
+      lyricist: "作词者", lyricist_status: "tagged", composer: "", composer_status: "unavailable",
+    },
+  });
+  const button = stubEl();
+  button.dataset.songId = "42";
+  const row = { querySelector: () => stateEl };
+  const stateEl = stubEl();
+  button.closest = () => row;
+  await global.saveOneTrack(button);
+  const message = els.get("#save-result").textContent;
+  assert.ok(message.includes("音频已发布；部分元数据/歌词附加项失败"));
+  assert.ok(message.includes("封面获取或嵌入失败"));
+  assert.ok(message.includes("歌词发布结果待核对"));
+  assert.ok(message.includes("词：作词者 / 曲：上游未提供"));
+  assert.strictEqual(stateEl.textContent, "已保存");
+});
+
+test("手动保存：作词作曲上游都取不到时合并为「词/曲：上游未提供」", async () => {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  await global.loadSaveStatus();
+  enqueue("/app/fnmusic-ext/api/manual-save/track", {
+    ok: true, code: "ok", data: {
+      status: "published", format: "flac", size: 1024,
+      basename: "歌手 - 歌曲.flac", target_dir: "/library",
+      cover_status: "embedded", lyric_status: "published", artist_status: "tagged",
+      lyricist: "", lyricist_status: "unavailable",
+      composer: "", composer_status: "unavailable",
+    },
+  });
+  const button = stubEl();
+  button.dataset.songId = "42";
+  const stateEl = stubEl();
+  button.closest = () => ({ querySelector: () => stateEl });
+  await global.saveOneTrack(button);
+  const message = els.get("#save-result").textContent;
+  assert.ok(message.includes("词/曲：上游未提供"));
+  assert.ok(!message.includes("词：未提供"), "不应再出现两个「未提供」占位");
+  assert.ok(!message.includes("曲：未提供"), "不应再出现两个「未提供」占位");
+});
+
+async function savePublishedTrack(data) {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  await global.loadSaveStatus();
+  enqueue("/app/fnmusic-ext/api/manual-save/track", {
+    ok: true, code: "ok", data: {
+      status: "published", format: "flac", size: 1024,
+      basename: "歌手 - 歌曲.flac", target_dir: "/library",
+      cover_status: "unavailable", lyric_status: "unavailable",
+      artist_status: "tagged", lyricist: "", lyricist_status: "unavailable",
+      composer: "", composer_status: "unavailable", ...data,
+    },
+  });
+  const button = stubEl();
+  button.dataset.songId = "42";
+  const stateEl = stubEl();
+  button.closest = () => ({ querySelector: () => stateEl });
+  await global.saveOneTrack(button);
+  return { message: els.get("#save-result").textContent, stateEl };
+}
+
+test("手动保存：显示服务端上报的实际档位并标注回退与请求档", async () => {
+  // 2026-11-01 真机：请求 jymaster，服务端上报 lossless —— 成功路径。
+  const { message } = await savePublishedTrack({
+    quality_requested: "jymaster", quality_actual: "lossless",
+    quality_actual_status: "reported", quality_fallback: true,
+  });
+  assert.ok(message.includes("实际档位：lossless"));
+  assert.ok(message.includes("请求档位：jymaster"));
+  assert.ok(message.includes("回退"));
+  for (const banned of ["超清母带", "母带", "无损", "高品质"]) {
+    assert.ok(!message.includes(banned), `不应出现营销档位名 ${banned}`);
+  }
+});
+
+test("手动保存：档位未知时显式标注未知且不回填请求档", async () => {
+  const { message } = await savePublishedTrack({
+    quality_requested: "jymaster", quality_actual: "",
+    quality_actual_status: "unknown", quality_fallback: false,
+  });
+  assert.ok(message.includes("档位未知"));
+  assert.ok(!message.includes("jymaster"));
+  assert.ok(!message.includes("请求档位"));
+});
+
+test("手动保存：阶梯回退时标注回退", async () => {
+  // selected_index > 0 时即使上报档与请求档同名，也必须标注回退。
+  const { message } = await savePublishedTrack({
+    quality_requested: "hires", quality_actual: "hires",
+    quality_actual_status: "reported", quality_fallback: true,
+  });
+  assert.ok(message.includes("实际档位：hires"));
+  assert.ok(message.includes("请求档位：hires"));
+  assert.ok(message.includes("回退"));
+});
+
+test("手动保存：封面域名未验证时显示明确原因", async () => {
+  const { message } = await savePublishedTrack({
+    cover_status: "error", cover_error: "host_untrusted",
+  });
+  assert.ok(message.includes("封面域名不在已验证列表（p1/p2），已跳过抓取"));
+  assert.ok(!message.includes("p2.music.126.net"));
+  assert.ok(!message.includes("http"));
+});
+
+test("手动保存：封面错误原因未知时保持通用文案", async () => {
+  for (const coverError of ["unknown", "bogus", undefined]) {
+    const { message } = await savePublishedTrack({
+      cover_status: "error", cover_error: coverError,
+    });
+    assert.ok(message.includes("封面获取或嵌入失败"));
+  }
+});
+
+test("手动保存：封面成功时不显示失败原因", async () => {
+  const { message } = await savePublishedTrack({
+    cover_status: "embedded", cover_error: "",
+  });
+  assert.ok(message.includes("封面已嵌入"));
+  assert.ok(!message.includes("封面获取或嵌入失败"));
+});
+
+/* ---------------------------------------- 手动保存歌单（整歌单，P6） -------- */
+/* 合同 docs/MANUAL_SAVE_PLAYLIST_JOB.md §3.5/§6.3/§6.4/§6.5/§7.2/§8：用真实
+ * app.js 驱动，断言开关/列表/快照/创建/推进/恢复/取消/错误文案/脱敏。计时用可
+ * 控桩（playlistSleep 被替换为即时记录），不真 sleep、无网络、无 NAS。 */
+const PL_PATH = "/app/fnmusic-ext/api/manual-save/playlist";
+const PL_JOB = "a".repeat(48);
+const PL_FP = "c".repeat(64);
+const PL_STORAGE_KEY = "fnmusic.save.playlist.job.v1";
+
+const sleepCalls = [];
+function plSleepStub(ms) { sleepCalls.push(ms); return Promise.resolve(ms); }
+global.playlistSleep = plSleepStub;
+
+/* localStorage 三态桩：可用/抛异常/损坏。用 defineProperty 覆盖，避免 Node 原生
+ * localStorage 只读访问器在 strict mode 下赋值报错。 */
+const originalStorageDescriptor = Object.getOwnPropertyDescriptor(global, "localStorage");
+function plSetStorage(stub) {
+  Object.defineProperty(global, "localStorage", { value: stub, configurable: true, writable: true });
+}
+function plResetStorage() {
+  try { delete global.localStorage; } catch (_) { /* 忽略 */ }
+  if (originalStorageDescriptor) {
+    Object.defineProperty(global, "localStorage", originalStorageDescriptor);
+  }
+}
+function plStorage(options = {}) {
+  const saved = new Map();
+  if (options.raw != null) saved.set(PL_STORAGE_KEY, options.raw);
+  if (options.prefill) saved.set(PL_STORAGE_KEY, JSON.stringify(options.prefill));
+  return {
+    _saved: saved,
+    getItem(key) {
+      if (options.throwAll) throw new Error("storage denied");
+      return saved.has(key) ? saved.get(key) : null;
+    },
+    setItem(key, value) {
+      if (options.throwAll) throw new Error("storage denied");
+      saved.set(key, String(value));
+    },
+    removeItem(key) {
+      if (options.throwAll) throw new Error("storage denied");
+      saved.delete(key);
+    },
+  };
+}
+
+function plResetState() {
+  vm.runInThisContext(`(function () {
+    playlistState.enabled = false;
+    playlistState.loaded = false;
+    playlistState.disabledCode = "";
+    playlistState.playlists = [];
+    playlistState.selectedId = 0;
+    playlistState.snapshot = null;
+    playlistState.jobId = "";
+    playlistState.job = null;
+    playlistState.positions = [];
+    playlistState.running = false;
+    playlistState.stopRequested = false;
+    playlistState.terminal = false;
+    playlistState.message = "";
+    playlistState.storageAvailable = true;
+    saveState.enabled = false;
+    saveState.statusLoaded = false;
+  })()`);
+  global.playlistSleep = plSleepStub;
+  // 面板 hidden/按钮 disabled 是渲染态：状态清零后重新渲染一次，避免跨用例泄漏
+  global.playlistRenderJob();
+}
+
+function plTest(name, fn) {
+  test("手动保存歌单：" + name, async () => {
+    plResetState();
+    sleepCalls.length = 0;
+    plResetStorage();
+    await fn();
+  });
+}
+
+function plJob(overrides = {}) {
+  return Object.assign({
+    job_id: PL_JOB, state: "queued", cancel_requested: false, counts: {},
+    positions_total: 0, manifest_sha256: "d".repeat(64),
+    audio_verified: false, production_ready: false, import_ready: false,
+  }, overrides);
+}
+function plOk(data) { return { ok: true, code: "ok", message: "", data }; }
+function plErr(code, data = {}) { return { ok: false, code, message: "", data }; }
+function plEnqueueRaw(p, status, body) {
+  enqueue(p, {
+    __rawResponse: true,
+    resp: { ok: status >= 200 && status < 300, status, json: async () => body },
+  });
+}
+function plEnqueueThrow(p, error) { enqueue(p, { __throw: error || new Error("network down") }); }
+function plCalls(suffix) { return fetchCalls.filter((call) => call.path === PL_PATH + suffix); }
+function plPostBody(call) { return JSON.parse(call.body || "{}"); }
+function plAdvanceOk(run, job) { enqueue(PL_PATH + "/advance", plOk({ run, job })); }
+function plAdvanceErr(status, body) { plEnqueueRaw(PL_PATH + "/advance", status, body); }
+function plBusyErr(data = {}) {
+  return { ok: false, code: "busy", message: "已有保存任务进行中", data };
+}
+function plJobResp(job, positions = []) { enqueue(PL_PATH + "/job", plOk({ job, positions })); }
+function plRun(status, overrides = {}) {
+  return Object.assign({
+    status, disposition: "continue", position: null, outcome: null, reason: null, detail: null,
+  }, overrides);
+}
+function plRow(position, state, reason, reasonMessage, sourceId = "", detail = null) {
+  return {
+    position, source_id: sourceId || null, state, reason: reason || null,
+    reason_message: reasonMessage || "", cleanup_pending: false,
+    detail,
+  };
+}
+function plDetail(overrides = {}) {
+  return Object.assign({
+    status: "published", title: "曲目🎵 <img src=x>", artist: "歌手", album: "专辑",
+    quality_actual: "", quality_actual_status: "unknown", format: "flac",
+    cover_status: "unavailable", cover_embedded: false, lyric_status: "error",
+  }, overrides);
+}
+
+plTest("歌单逐位置展示已提交字节指纹，旧记录明确显示未知", async () => {
+  await plEnable();
+  const digest = "c".repeat(64);
+  await plPrimeJob(
+    plJob({ state: "completed_bytes_reported", positions_total: 2 }),
+    [
+      plRow(1, "published", "bytes_published", "已发布", "1", plDetail({
+        published_sha256: digest, published_size: 12345, quality_actual: "jymaster",
+        quality_actual_status: "reported",
+      })),
+      plRow(2, "published", "bytes_published", "已发布", "1", plDetail()),
+    ],
+  );
+  const html = els.get("#playlist-positions").innerHTML;
+  assert.ok(html.includes(digest), "新记录的 SHA-256 可供逐项文件核对");
+  assert.ok(html.includes("已提交字节 12345 B"));
+  assert.ok(html.includes("已提交字节指纹未知"), "旧记录不伪造文件指纹");
+  assert.ok(html.includes("jymaster"), "文件指纹不覆盖实际音质档位");
+});
+
+async function plEnable(playlists = [{ playlist_id: 7, name: "测试歌单", track_count: 3 }]) {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  enqueue(PL_PATH + "/playlists", plOk({ account_uid: 1, playlists }));
+  await global.loadSaveStatus();
+  return global.playlistUiState();
+}
+
+async function plPrimeJob(job, positions = []) {
+  plJobResp(job, positions);
+  const ok = await global.playlistRefreshJob(job.job_id || PL_JOB);
+  assert.strictEqual(ok, true, "预置 job 状态应成功");
+}
+
+plTest("单曲开关关闭时不发起任何 playlist 请求", async () => {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", { ok: false, code: "disabled", message: "", data: {} });
+  await global.loadSaveStatus();
+  assert.strictEqual(fetchCalls.filter((c) => c.path.includes("/manual-save/playlist/")).length, 0);
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, true);
+  assert.ok(els.get("#playlist-status").textContent.includes("不可用"));
+});
+
+plTest("状态刷新网络失败：清空旧任务面板，不残留过期进度", async () => {
+  await plEnable();
+  await plPrimeJob(
+    plJob({ state: "running", positions_total: 2 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1")],
+  );
+  assert.ok(els.get("#playlist-positions").innerHTML.includes("已发布"));
+  plEnqueueThrow(PL_PATH + "/playlists");
+  const ok = await global.loadPlaylistSaveStatus();
+  assert.strictEqual(ok, false);
+  assert.strictEqual(els.get("#playlist-positions").innerHTML, "");
+  assert.strictEqual(global.playlistUiState().jobId, "");
+  assert.ok(els.get("#playlist-status").textContent.includes("网络错误"));
+});
+
+plTest("整歌单开关关闭：整卡禁用 + 固定文案 + 不发后续请求", async () => {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  plEnqueueRaw(PL_PATH + "/playlists", 403, plErr("playlist_disabled"));
+  await global.loadSaveStatus();
+  const state = global.playlistUiState();
+  assert.strictEqual(state.enabled, false);
+  assert.strictEqual(state.disabledCode, "playlist_disabled");
+  assert.ok(els.get("#playlist-status").textContent.includes("FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"));
+  for (const id of ["#playlist-select", "#playlist-refresh-btn", "#playlist-snapshot-btn",
+    "#playlist-start-btn", "#playlist-cancel-btn"]) {
+    assert.strictEqual(els.get(id).disabled, true, id + " 必须禁用");
+  }
+  assert.strictEqual(plCalls("/snapshot").length, 0);
+  assert.strictEqual(plCalls("/advance").length, 0);
+});
+
+plTest("未登录：整歌单保存禁用并提示先登录", async () => {
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  plEnqueueRaw(PL_PATH + "/playlists", 403, plErr("not_logged_in"));
+  await global.loadSaveStatus();
+  assert.strictEqual(global.playlistUiState().enabled, false);
+  assert.ok(els.get("#playlist-status").textContent.includes("未登录"));
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, true);
+});
+
+plTest("歌单列表最多 100 张，名称转义且不展示 cover_url", async () => {
+  const rows = [{ playlist_id: 9999, name: "<b>evil</b>", track_count: 5, updated_at: 0, owned: true }];
+  for (let i = 0; i < 119; i += 1) {
+    rows.push({
+      playlist_id: 1000 + i, name: "歌单" + i, track_count: i, updated_at: 0,
+      owned: true, cover_url: "http://cdn.example/" + i + ".jpg",
+    });
+  }
+  const state = await plEnable(rows);
+  assert.strictEqual(state.enabled, true);
+  assert.strictEqual(state.playlistCount, 100);
+  const html = els.get("#playlist-select").innerHTML;
+  assert.strictEqual((html.match(/<option value="/g) || []).length, 100, "最多渲染 100 个选项");
+  assert.ok(html.includes("&lt;b&gt;evil&lt;/b&gt;"), "歌单名必须 escapeHtml");
+  assert.ok(!html.includes("<b>evil</b>"));
+  assert.ok(!html.includes("http://"), "不得展示 cover_url/URL");
+  assert.ok(!html.includes("cdn.example"));
+  assert.ok(els.get("#playlist-status").textContent.includes("最多显示 100 张"));
+});
+
+plTest("快照预检：显示共 N 首与重复位置并开放开始按钮", async () => {
+  await plEnable();
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, true, "读取清单前不可开始");
+  enqueue(PL_PATH + "/snapshot", plOk({
+    playlist_id: 7, track_count: 12, position_count: 12, duplicate_position_count: 1,
+    enumeration_complete: true, source_fingerprint: PL_FP, manifest_schema_version: 1,
+  }));
+  const ok = await global.playlistReadSnapshot();
+  assert.strictEqual(ok, true);
+  assert.strictEqual(
+    els.get("#playlist-snapshot-status").textContent,
+    "共 12 首（含 1 个重复位置），可以开始保存。",
+  );
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, false);
+  assert.strictEqual(global.playlistUiState().snapshot.source_fingerprint, PL_FP);
+  assert.ok(plCalls("/snapshot")[0].url.includes("playlist_id=7"));
+});
+
+plTest("快照无重复位置时显示含 0 个重复位置", async () => {
+  await plEnable();
+  enqueue(PL_PATH + "/snapshot", plOk({
+    playlist_id: 7, track_count: 3, position_count: 3, duplicate_position_count: 0,
+    enumeration_complete: true, source_fingerprint: PL_FP,
+  }));
+  await global.playlistReadSnapshot();
+  assert.ok(els.get("#playlist-snapshot-status").textContent.includes("含 0 个重复位置"));
+});
+
+plTest("快照不完整：固定失败文案且禁止创建", async () => {
+  await plEnable();
+  enqueue(PL_PATH + "/snapshot", plErr("manifest_incomplete", {
+    playlist_id: 7, track_count: 13, position_count: 12,
+    enumeration_complete: false, source_error_code: "TRACK_COUNT_MISMATCH",
+  }));
+  const ok = await global.playlistReadSnapshot();
+  assert.strictEqual(ok, false);
+  const text = els.get("#playlist-snapshot-status").textContent;
+  assert.ok(text.includes("歌单成员清单不完整"));
+  assert.ok(text.includes("TRACK_COUNT_MISMATCH"));
+  assert.ok(text.includes("不能创建保存任务"));
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, true);
+  await global.playlistCreateAndStart();
+  assert.strictEqual(plCalls("/jobs").length, 0, "不完整快照不得创建任务");
+});
+
+plTest("快照 409 过大：固定码文案且禁止创建", async () => {
+  await plEnable();
+  plEnqueueRaw(PL_PATH + "/snapshot", 409, plErr("playlist_too_large", {}));
+  const ok = await global.playlistReadSnapshot();
+  assert.strictEqual(ok, false);
+  assert.ok(els.get("#playlist-snapshot-status").textContent.includes("歌单成员超过 1000 个"));
+  await global.playlistCreateAndStart();
+  assert.strictEqual(plCalls("/jobs").length, 0);
+});
+
+plTest("创建任务：请求体只含 playlist_id 与 source_fingerprint，终态不再推进", async () => {
+  await plEnable();
+  enqueue(PL_PATH + "/snapshot", plOk({
+    playlist_id: 7, track_count: 3, position_count: 3, duplicate_position_count: 0,
+    enumeration_complete: true, source_fingerprint: PL_FP,
+  }));
+  await global.playlistReadSnapshot();
+  enqueue(PL_PATH + "/jobs", plOk({
+    job: plJob({ state: "completed_bytes_reported", positions_total: 3, counts: { published: 3 } }),
+    manifest_sha256: "f".repeat(64), manifest: { kind: "playlist" },
+  }));
+  plJobResp(plJob({ state: "completed_bytes_reported", positions_total: 3, counts: { published: 3 } }));
+  const ok = await global.playlistCreateAndStart();
+  assert.strictEqual(ok, true);
+  assert.strictEqual(plCalls("/jobs").length, 1);
+  assert.deepStrictEqual(
+    plPostBody(plCalls("/jobs")[0]), { playlist_id: 7, source_fingerprint: PL_FP },
+  );
+  assert.strictEqual(plCalls("/advance").length, 0, "终态任务不发起推进");
+  assert.ok(els.get("#playlist-job-state").textContent.includes("已完成"));
+});
+
+plTest("创建幂等：同歌单同指纹复用同一 job 并提示已存在", async () => {
+  await plEnable();
+  enqueue(PL_PATH + "/snapshot", plOk({
+    playlist_id: 7, track_count: 3, position_count: 3, duplicate_position_count: 0,
+    enumeration_complete: true, source_fingerprint: PL_FP,
+  }));
+  await global.playlistReadSnapshot();
+  enqueue(PL_PATH + "/jobs", plOk({
+    job: plJob({ state: "completed_bytes_reported", positions_total: 3 }),
+  }));
+  plJobResp(plJob({ state: "completed_bytes_reported", positions_total: 3 }));
+  await global.playlistCreateAndStart();
+  assert.ok(!els.get("#playlist-snapshot-status").textContent.includes("已存在同一任务"));
+  enqueue(PL_PATH + "/jobs", plOk({
+    job: plJob({ state: "completed_bytes_reported", positions_total: 3 }),
+  }));
+  plJobResp(plJob({ state: "completed_bytes_reported", positions_total: 3 }));
+  await global.playlistCreateAndStart();
+  assert.ok(els.get("#playlist-snapshot-status").textContent.includes("已存在同一任务"));
+  assert.strictEqual(global.playlistUiState().jobId, PL_JOB);
+  assert.strictEqual(plCalls("/jobs").length, 2);
+});
+
+plTest("推进串行：逐首推进到终态后停止，两次之间不退避", async () => {
+  await plEnable();
+  await plPrimeJob(
+    plJob({ state: "running", counts: { running: 1, queued: 2 }, positions_total: 3 }),
+    [plRow(1, "running", null, "", "1"), plRow(2, "queued", null, "", "2"), plRow(3, "queued", null, "", "3")],
+  );
+  plAdvanceOk(
+    plRun("completed", { position: 1, outcome: "published", reason: "bytes_published" }),
+    plJob({ state: "running", counts: { published: 1, running: 1, queued: 1 }, positions_total: 3 }),
+  );
+  plJobResp(plJob({ state: "running", counts: { published: 1, running: 1, queued: 1 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "running", null, "", "2"), plRow(3, "queued", null, "", "3")]);
+  plAdvanceOk(
+    plRun("completed", { position: 2, outcome: "published", reason: "bytes_published" }),
+    plJob({ state: "running", counts: { published: 2, running: 1 }, positions_total: 3 }),
+  );
+  plJobResp(plJob({ state: "running", counts: { published: 2, running: 1 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "published", "bytes_published", "已发布", "2"), plRow(3, "running", null, "", "3")]);
+  plAdvanceOk(
+    plRun("completed", { position: 3, outcome: "published", reason: "bytes_published" }),
+    plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }),
+  );
+  plJobResp(plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "published", "bytes_published", "已发布", "2"),
+      plRow(3, "published", "bytes_published", "已发布", "3")]);
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 3, "每请求只跑一首");
+  assert.strictEqual(plCalls("/job").length, 4, "预置 1 次 + 每首刷新 1 次");
+  assert.deepStrictEqual(sleepCalls, [], "completed+continue 立即下一首，不留空转延迟");
+  assert.strictEqual(global.playlistUiState().running, false);
+  assert.ok(els.get("#playlist-progress").textContent.includes("已处理 3/3"));
+  assert.ok(els.get("#playlist-job-state").textContent.includes("已完成"));
+});
+
+plTest("推进 disposition=abort：立即停止且只跑一首", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 2 }), []);
+  plAdvanceOk(
+    plRun("completed", { disposition: "abort", position: 1, outcome: "failed", reason: "busy" }),
+    plJob({ state: "running", counts: { rejected: 1 }, positions_total: 2 }),
+  );
+  plJobResp(plJob({ state: "running", counts: { rejected: 1 }, positions_total: 2 }),
+    [plRow(1, "rejected", "busy", "已有保存任务进行中", "1"), plRow(2, "queued", null, "", "2")]);
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("已有保存任务进行中"));
+});
+
+plTest("commit_unknown：对账横幅 + 停止推进 + 禁用开始 + 保留取消", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 3 }), []);
+  plAdvanceOk(
+    plRun("commit_unknown", { disposition: "freeze" }),
+    plJob({ state: "reconciliation_required", counts: { commit_unknown: 1 }, positions_total: 3 }),
+  );
+  plJobResp(
+    plJob({ state: "reconciliation_required", counts: { commit_unknown: 1, queued: 2 }, positions_total: 3 }),
+    [plRow(1, "commit_unknown", "commit_unknown", "执行结果未知，需要人工对账", "1"),
+      plRow(2, "queued", null, "", "2"), plRow(3, "queued", null, "", "3")],
+  );
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  const banner = els.get("#playlist-reconcile-banner");
+  assert.strictEqual(banner.hidden, false);
+  assert.strictEqual(banner.textContent,
+    "存在结果未知的位置，已停止推进。请核对 NAS 上是否已出现该文件后再人工处理。");
+  assert.ok(els.get("#playlist-job-state").textContent.includes("需要对账"));
+  // P2 修复：commit_unknown 计为"结果未知"，不计入"失败"。
+  assert.ok(els.get("#playlist-progress").textContent.includes("结果未知 1"));
+  assert.ok(!els.get("#playlist-progress").textContent.includes("失败 1"));
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, true);
+  assert.strictEqual(els.get("#playlist-cancel-btn").disabled, false);
+  assert.ok(els.get("#playlist-positions").innerHTML.includes("执行结果未知，需要人工对账"));
+});
+
+plTest("no_work 且任务已终态：队尾停止，只推进一次", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 3 }), []);
+  plAdvanceOk(
+    plRun("no_work"),
+    plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }),
+  );
+  plJobResp(plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.deepStrictEqual(sleepCalls, [], "终态后不再退避");
+});
+
+plTest("no_work 连续 5 次非终态：停止并提示另一窗口", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", counts: { queued: 3 }, positions_total: 3 }), []);
+  for (let i = 0; i < 5; i += 1) {
+    plAdvanceOk(plRun("no_work"), plJob({ state: "running", counts: { queued: 3 }, positions_total: 3 }));
+  }
+  for (let i = 0; i < 10; i += 1) {
+    plJobResp(plJob({ state: "running", counts: { queued: 3 }, positions_total: 3 }));
+  }
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 5);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("另一窗口正在推进或状态异常"));
+  assert.deepStrictEqual(sleepCalls, [600, 600, 600, 600]);
+});
+
+plTest("busy：退避递增到上限 3s，恢复后继续", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", counts: { queued: 3 }, positions_total: 3 }), []);
+  for (let i = 0; i < 4; i += 1) plAdvanceErr(409, plBusyErr());
+  for (let i = 0; i < 4; i += 1) {
+    plJobResp(plJob({ state: "running", counts: { queued: 3 }, positions_total: 3 }));
+  }
+  plAdvanceOk(
+    plRun("completed", { position: 1, outcome: "published", reason: "bytes_published" }),
+    plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }),
+  );
+  plJobResp(plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 5);
+  assert.deepStrictEqual(sleepCalls, [600, 1200, 2400, 3000], "退避 600→1200→2400→3000 上限");
+  assert.ok(els.get("#playlist-run-message").textContent.includes("已发布"));
+});
+
+plTest("busy 信封含已完成 run：只读核对后停止，不重发 advance", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 2 }), []);
+  plAdvanceErr(409, plBusyErr({ run: {
+    status: "completed", disposition: "continue", position: 1,
+    outcome: "published", reason: "bytes_published",
+  } }));
+  plJobResp(plJob({ state: "queued", counts: { queued: 2 }, positions_total: 2 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1, "非空 data 不得被当成无副作用 busy 并重试");
+  assert.strictEqual(plCalls("/job").length, 2, "异常 busy 信封只允许只读观察一次");
+  assert.deepStrictEqual(sleepCalls, []);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("已停止本页推进"));
+});
+
+plTest("busy 信封缺少固定 message：停止且不重试", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 2 }), []);
+  plAdvanceErr(409, { ok: false, code: "busy", data: {} });
+  plJobResp(plJob({ state: "queued", counts: { queued: 2 }, positions_total: 2 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.strictEqual(plCalls("/job").length, 2);
+  assert.deepStrictEqual(sleepCalls, []);
+});
+
+plTest("504 超时：只查 job 并停止，不依据 GET 自动继续", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 3 }), []);
+  plAdvanceErr(504, plErr("timeout"));
+  plJobResp(plJob({ state: "running", counts: { running: 1, queued: 2 }, positions_total: 3 }),
+    [plRow(1, "running", null, "", "1"), plRow(2, "queued", null, "", "2"), plRow(3, "queued", null, "", "3")]);
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1, "504 后不得立即重放 advance");
+  assert.strictEqual(plCalls("/job").length, 2, "504 后必须先 GET job");
+  assert.ok(els.get("#playlist-run-message").textContent.includes("无法确认旧请求结束"));
+});
+
+plTest("504 body 错误码为 busy：超时优先，只观察一次并停止", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 3 }), []);
+  plAdvanceErr(504, plErr("busy"));
+  plJobResp(plJob({ state: "queued", counts: { queued: 3 }, positions_total: 3 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1, "504 不得进入 busy 自动重试分支");
+  assert.strictEqual(plCalls("/job").length, 2, "504 后只 GET 一次观察");
+  assert.deepStrictEqual(sleepCalls, []);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("超时"));
+});
+
+plTest("504 超时且任务已终态：停止推进", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 2 }), []);
+  plAdvanceErr(504, plErr("timeout"));
+  plJobResp(plJob({ state: "completed_bytes_reported", counts: { published: 2 }, positions_total: 2 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.strictEqual(global.playlistUiState().terminal, true);
+});
+
+plTest("未知错误码：通用 internal 文案，不回显服务端 message/路径", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  plEnqueueRaw(PL_PATH + "/advance", 500, {
+    ok: false, code: "weird_code", message: "boom /vol1/a http://x Cookie", data: {},
+  });
+  await global.playlistAdvanceLoop(PL_JOB);
+  const text = els.get("#playlist-run-message").textContent;
+  assert.ok(text.includes("内部错误"));
+  for (const banned of ["boom", "/vol1", "http://", "Cookie", "weird_code"]) {
+    assert.ok(!text.includes(banned), "不得回显 " + banned);
+  }
+});
+
+plTest("推进响应丢失：只读对账一次，绝不重发 advance", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  plEnqueueThrow(PL_PATH + "/advance", new Error("socket hang up"));
+  plJobResp(plJob({ state: "paused", counts: { published: 1, failed: 1, queued: 1 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "failed", "config_invalid", "配置无效", "2"), plRow(3, "queued", null, "", "3")]);
+  await global.playlistAdvanceLoop(PL_JOB);  // 不得抛
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.strictEqual(plCalls("/job").length, 2, "异常后只 GET 一次观察状态");
+  assert.deepStrictEqual(sleepCalls, []);
+  assert.strictEqual(global.playlistUiState().jobState, "paused");
+  assert.ok(els.get("#playlist-run-message").textContent.includes("核对位置"));
+});
+
+plTest("成功结果响应丢失：GET 观察成功位置后不自动推进下一首", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  plEnqueueThrow(PL_PATH + "/advance", new Error("connection reset after commit"));
+  plJobResp(plJob({ state: "queued", counts: { published: 1, queued: 2 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "queued", null, "", "2"), plRow(3, "queued", null, "", "3")]);
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.strictEqual(plCalls("/job").length, 2);
+  assert.strictEqual(global.playlistUiState().jobState, "queued");
+});
+
+plTest("畸形推进响应：只 GET 观察并停止，不发第二个 POST", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  plEnqueueRaw(PL_PATH + "/advance", 200, { ok: true, code: "ok", message: "", data: {} });
+  plJobResp(plJob({ state: "queued", counts: { queued: 3 }, positions_total: 3 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1);
+  assert.strictEqual(plCalls("/job").length, 2);
+});
+
+plTest("成功信封含空 run：视为 malformed，GET 后停止不再推进", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  plEnqueueRaw(PL_PATH + "/advance", 200, {
+    ok: true, code: "ok", message: "",
+    data: { run: {}, job: plJob({ state: "queued", positions_total: 3 }) },
+  });
+  plJobResp(plJob({ state: "queued", counts: { queued: 3 }, positions_total: 3 }));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1, "缺少 run.status 时必须 fail closed");
+  assert.strictEqual(plCalls("/job").length, 2, "畸形响应后仅查询状态一次");
+  assert.strictEqual(global.playlistUiState().jobState, "queued");
+});
+
+plTest("矛盾的 completed tuple 不推进：GET 失败仍不重发 POST", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 2 }), []);
+  plAdvanceOk(
+    plRun("completed", { disposition: "continue", position: 1, outcome: "failed", reason: "config_invalid" }),
+    plJob({ state: "queued", counts: { queued: 2 }, positions_total: 2 }),
+  );
+  plEnqueueThrow(PL_PATH + "/job", new Error("job query unavailable"));
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 1, "矛盾 outcome/reason/disposition 后不得重发 POST");
+  assert.strictEqual(plCalls("/job").length, 2, "malformed 响应后只做一次观察 GET，即使 GET 失败也停止");
+  assert.strictEqual(global.playlistUiState().running, false);
+});
+
+plTest("原型属性 run.status 安全拒绝且不抛、不重发", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running", positions_total: 2 }), []);
+  plAdvanceOk(
+    plRun("toString", { disposition: "continue" }),
+    plJob({ state: "queued", counts: { queued: 2 }, positions_total: 2 }),
+  );
+  plJobResp(plJob({ state: "queued", counts: { queued: 2 }, positions_total: 2 }));
+  await assert.doesNotReject(global.playlistAdvanceLoop(PL_JOB));
+  assert.strictEqual(plCalls("/advance").length, 1, "未知/prototype status 必须 fail closed");
+  assert.strictEqual(plCalls("/job").length, 2, "未知 status 后仅观察一次");
+});
+
+plTest("串行守卫：已在推进时不发第二个并行 advance", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  vm.runInThisContext("playlistState.running = true");
+  const result = await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(result, null);
+  assert.strictEqual(plCalls("/advance").length, 0);
+  vm.runInThisContext("playlistState.running = false");
+});
+
+plTest("失败逐首可见：位置状态中文 + reason_message + 重复位置标记", async () => {
+  await plEnable();
+  await plPrimeJob(
+    plJob({ state: "partial", counts: { published: 1, conflict: 1, failed: 1 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "111"),
+      plRow(2, "conflict", "destination_conflict", "目标已存在同名文件，未覆盖", "111"),
+      plRow(3, "failed", "download_failed", "下载失败", "222")],
+  );
+  const html = els.get("#playlist-positions").innerHTML;
+  assert.ok(html.includes("#1 已发布"));
+  assert.ok(html.includes("已存在（未覆盖）"));
+  assert.ok(html.includes("目标已存在同名文件，未覆盖"));
+  assert.ok(html.includes("下载失败"));
+  assert.strictEqual((html.match(/重复位置/g) || []).length, 2, "同 source_id 的两个位置都标重复");
+  assert.ok(els.get("#playlist-job-state").textContent.includes("部分完成（有失败项）"));
+  assert.ok(els.get("#playlist-progress").textContent.includes("失败 1"));
+  const text = els.get("#playlist-job-state").textContent + els.get("#playlist-progress").textContent;
+  for (const banned of ["整单成功", "全部成功"]) {
+    assert.ok(!text.includes(banned), "不得把部分完成说成整单成功");
+  }
+});
+
+plTest("已发布详情：每位置展示实际音质/格式/封面/歌词且转义标题", async () => {
+  await plEnable();
+  const row = plRow(1, "published", "bytes_published", "已发布", "101");
+  row.detail = plDetail({ title: "曲目🎵 / <img src=x>" });
+  await plPrimeJob(
+    plJob({ state: "completed_bytes_reported", counts: { published: 1 }, positions_total: 1 }),
+    [row],
+  );
+  const html = els.get("#playlist-positions").innerHTML;
+  assert.ok(html.includes("曲名 曲目🎵 / &lt;img src=x&gt;"));
+  assert.ok(html.includes("歌手 歌手"));
+  assert.ok(html.includes("专辑 专辑"));
+  assert.ok(html.includes("曲目🎵 / &lt;img src=x&gt;"));
+  assert.ok(!html.includes("<img src=x>"), "详情必须按纯文本渲染");
+  assert.ok(html.includes("音质 未知"), "unknown 不得回填请求档位");
+  assert.ok(html.includes("格式 FLAC"));
+  assert.ok(html.includes("封面 未获取，未内嵌"));
+  assert.ok(html.includes("歌词 保存失败"));
+});
+
+plTest("歌单详情：内嵌任意绝对路径逐字段隐藏，质量和正常斜杠标题保留", async () => {
+  await plEnable();
+  const pathRow = plRow(1, "published", "bytes_published", "已发布", "101");
+  pathRow.detail = plDetail({
+    title: "saved in /secrets.flac",
+    artist: "保存于\u00a0/vault",
+    album: "archive (//server/share/private.flac)",
+    quality_actual: "jymaster", quality_actual_status: "reported",
+  });
+  const slashRow = plRow(2, "published", "bytes_published", "已发布", "102");
+  slashRow.detail = plDetail({ title: "A/B", artist: "Artist / Choir", album: "片头 / 片尾主题" });
+  await plPrimeJob(
+    plJob({ state: "completed_bytes_reported", counts: { published: 2 }, positions_total: 2 }),
+    [pathRow, slashRow],
+  );
+  const html = els.get("#playlist-positions").innerHTML;
+  for (const banned of ["secrets.flac", "vault", "server", "private.flac"]) {
+    assert.ok(!html.includes(banned), "绝对路径片段不得渲染：" + banned);
+  }
+  assert.ok(html.includes("曲名 未知"));
+  assert.ok(html.includes("歌手 未知"));
+  assert.ok(html.includes("专辑 未知"));
+  assert.ok(html.includes("音质 jymaster"), "文本字段清空不能丢掉服务端确认的档位");
+  assert.ok(html.includes("格式 FLAC"));
+  assert.ok(html.includes("曲名 A/B"));
+  assert.ok(html.includes("歌手 Artist / Choir"));
+  assert.ok(html.includes("专辑 片头 / 片尾主题"));
+});
+
+plTest("歌单详情：隐藏 Unicode 和中文前缀不能暴露敏感字段且保留音质", async () => {
+  const makeRow = (position, overrides) => {
+    const row = plRow(position, "published", "bytes_published", "已发布", String(100 + position));
+    row.detail = plDetail(Object.assign({
+      quality_actual: "jymaster", quality_actual_status: "reported",
+    }, overrides));
+    return row;
+  };
+  const rows = [
+    makeRow(1, { title: "Cookie\ufe0f: secret-value" }),
+    makeRow(2, { artist: "曲Cookie: cjk-secret" }),
+    makeRow(3, { album: "ｈｔｔｐｓ：／／private.invalid/hidden" }),
+    makeRow(4, { title: "/vo\ufe0fl1/1000/private/hidden.flac" }),
+    makeRow(5, { title: "夏の冒険🎵", artist: "山田タマル", album: "Summer Adventure" }),
+  ];
+  await plPrimeJob(
+    plJob({ state: "completed_bytes_reported", counts: { published: rows.length }, positions_total: rows.length }),
+    rows,
+  );
+
+  const html = els.get("#playlist-positions").innerHTML;
+  for (const banned of ["Cookie", "secret-value", "cjk-secret", "private.invalid", "hidden.flac"]) {
+    assert.ok(!html.includes(banned), "Unicode 变体隐藏的敏感字段不得渲染：" + banned);
+  }
+  assert.strictEqual((html.match(/音质 jymaster/g) || []).length, rows.length,
+    "文本字段清空不能丢掉每首歌服务端确认的档位");
+  assert.ok(html.includes("曲名 夏の冒険🎵"));
+  assert.ok(html.includes("歌手 山田タマル"));
+  assert.ok(html.includes("专辑 Summer Adventure"));
+});
+
+plTest("已发布详情缺失的文本字段明确显示未知", async () => {
+  await plEnable();
+  const row = plRow(1, "published", "bytes_published", "已发布", "101");
+  row.detail = plDetail({ title: "", artist: "", album: "" });
+  await plPrimeJob(
+    plJob({ state: "completed_bytes_reported", counts: { published: 1 }, positions_total: 1 }),
+    [row],
+  );
+  const html = els.get("#playlist-positions").innerHTML;
+  assert.ok(html.includes("曲名 未知"));
+  assert.ok(html.includes("歌手 未知"));
+  assert.ok(html.includes("专辑 未知"));
+  assert.ok(html.includes("音质 未知"));
+});
+
+plTest("刷新恢复：localStorage 命中未完成任务 → 只恢复状态，不自动推进", async () => {
+  plSetStorage(plStorage({
+    prefill: {
+      playlist_id: 7, job_id: PL_JOB, source_fingerprint: PL_FP,
+      manifest_sha256: "d".repeat(64),
+    },
+  }));
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  enqueue(PL_PATH + "/playlists", plOk({
+    account_uid: 1, playlists: [{ playlist_id: 7, name: "测试歌单", track_count: 3 }],
+  }));
+  plJobResp(plJob({ state: "running", counts: { published: 1, queued: 2 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "queued", null, "", "2"), plRow(3, "queued", null, "", "3")]);
+  await global.loadSaveStatus();
+  assert.strictEqual(global.playlistUiState().jobId, PL_JOB);
+  assert.strictEqual(els.get("#playlist-job-panel").hidden, false);
+  assert.ok(els.get("#playlist-progress").textContent.includes("已处理 1/3"));
+  assert.strictEqual(plCalls("/advance").length, 0, "GET 状态不能证明旧 worker 已停止，因此不自动 POST");
+  assert.ok(els.get("#playlist-run-message").textContent.includes("不会自动继续"));
+});
+
+plTest("刷新恢复：命中的任务已结束 → 清理存储且不再推进", async () => {
+  const store = plStorage({
+    prefill: { playlist_id: 7, job_id: PL_JOB, source_fingerprint: PL_FP },
+  });
+  plSetStorage(store);
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  enqueue(PL_PATH + "/playlists", plOk({
+    account_uid: 1, playlists: [{ playlist_id: 7, name: "测试歌单", track_count: 3 }],
+  }));
+  plJobResp(plJob({ state: "completed_bytes_reported", counts: { published: 3 }, positions_total: 3 }));
+  await global.loadSaveStatus();
+  await tick(20);
+  assert.strictEqual(plCalls("/advance").length, 0);
+  assert.strictEqual(store._saved.has(PL_STORAGE_KEY), false, "终态任务应清理缓存");
+  assert.ok(els.get("#playlist-run-message").textContent.includes("任务已结束"));
+});
+
+plTest("刷新恢复：paused 任务保留位置快照，不自动推进或清理 job id", async () => {
+  const store = plStorage({
+    prefill: { playlist_id: 7, job_id: PL_JOB, source_fingerprint: PL_FP },
+  });
+  plSetStorage(store);
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  enqueue(PL_PATH + "/playlists", plOk({
+    account_uid: 1, playlists: [{ playlist_id: 7, name: "测试歌单", track_count: 3 }],
+  }));
+  plJobResp(plJob({ state: "paused", counts: { published: 1, failed: 1, queued: 1 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "failed", "config_invalid", "配置无效", "2"), plRow(3, "queued", null, "", "3")]);
+  await global.loadSaveStatus();
+  assert.strictEqual(global.playlistUiState().jobId, PL_JOB);
+  assert.strictEqual(global.playlistUiState().jobState, "paused");
+  assert.strictEqual(plCalls("/advance").length, 0);
+  assert.strictEqual(store._saved.has(PL_STORAGE_KEY), true, "刷新后应保留暂停任务以便查看位置");
+  assert.ok(els.get("#playlist-run-message").textContent.includes("不支持自动恢复"));
+});
+
+plTest("paused 任务可取消剩余队列，但不能开始或自动推进", async () => {
+  await plEnable();
+  await plPrimeJob(
+    plJob({ state: "paused", counts: { published: 1, failed: 1, queued: 1 }, positions_total: 3 }),
+    [plRow(1, "published", "bytes_published", "已发布", "1"),
+      plRow(2, "failed", "config_invalid", "配置无效", "2"), plRow(3, "queued", null, "", "3")],
+  );
+  assert.strictEqual(els.get("#playlist-start-btn").disabled, true);
+  assert.strictEqual(els.get("#playlist-cancel-btn").disabled, false);
+  enqueue(PL_PATH + "/cancel", plOk({
+    job: plJob({ state: "completed_with_issues", cancel_requested: true,
+      counts: { published: 1, failed: 1, cancelled: 1 }, positions_total: 3 }),
+  }));
+  assert.strictEqual(await global.playlistCancelJob(), true);
+  assert.strictEqual(plCalls("/cancel").length, 1);
+  assert.strictEqual(plCalls("/advance").length, 0);
+});
+
+plTest("刷新恢复：无缓存（存储可用）→ 不请求 job、不报错", async () => {
+  plSetStorage(plStorage());
+  await plEnable();
+  assert.strictEqual(plCalls("/job").length, 0);
+  assert.strictEqual(plCalls("/advance").length, 0);
+  assert.strictEqual(global.playlistUiState().storageAvailable, true);
+  assert.strictEqual(els.get("#playlist-job-panel").hidden, true);
+});
+
+plTest("localStorage 不可用：降级为会话内状态且不抛异常", async () => {
+  plSetStorage(plStorage({ throwAll: true }));
+  await plEnable();
+  enqueue(PL_PATH + "/snapshot", plOk({
+    playlist_id: 7, track_count: 3, position_count: 3, duplicate_position_count: 0,
+    enumeration_complete: true, source_fingerprint: PL_FP,
+  }));
+  await global.playlistReadSnapshot();
+  enqueue(PL_PATH + "/jobs", plOk({
+    job: plJob({ state: "completed_bytes_reported", positions_total: 3 }),
+  }));
+  plJobResp(plJob({ state: "completed_bytes_reported", positions_total: 3 }));
+  const ok = await global.playlistCreateAndStart();
+  assert.strictEqual(ok, true, "存储不可用不得阻断创建");
+  assert.strictEqual(global.playlistUiState().storageAvailable, false);
+  assert.strictEqual(global.playlistUiState().jobId, PL_JOB, "会话内状态仍然有效");
+});
+
+plTest("localStorage 数据损坏：忽略缓存、不发 job 请求", async () => {
+  plSetStorage(plStorage({ raw: "{not json" }));
+  await plEnable();
+  assert.strictEqual(plCalls("/job").length, 0);
+  plResetStorage();
+  plSetStorage(plStorage({ prefill: { playlist_id: 7, job_id: "short", source_fingerprint: PL_FP } }));
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  enqueue(PL_PATH + "/playlists", plOk({ account_uid: 1, playlists: [] }));
+  await global.loadSaveStatus();
+  assert.strictEqual(plCalls("/job").length, 0, "非法 job_id 不得触发查询");
+});
+
+plTest("取消：POST cancel 幂等，显示已取消并清理缓存", async () => {
+  const store = plStorage();
+  plSetStorage(store);
+  await plEnable();
+  await plPrimeJob(
+    plJob({ state: "running", counts: { published: 1, running: 1 }, positions_total: 3 }), [],
+  );
+  vm.runInThisContext(
+    'playlistState.snapshot = { playlist_id: 7, source_fingerprint: "' + PL_FP
+    + '", enumeration_complete: true }; playlistStoreJob();',
+  );
+  assert.strictEqual(store._saved.has(PL_STORAGE_KEY), true);
+  enqueue(PL_PATH + "/cancel", plOk({
+    job: plJob({
+      state: "cancelled", cancel_requested: true,
+      counts: { published: 1, cancelled: 2 }, positions_total: 3,
+    }),
+  }));
+  const ok = await global.playlistCancelJob();
+  assert.strictEqual(ok, true);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("已取消"));
+  assert.strictEqual(store._saved.has(PL_STORAGE_KEY), false, "取消后清理 localStorage");
+  assert.strictEqual(els.get("#playlist-cancel-btn").disabled, true);
+  enqueue(PL_PATH + "/cancel", plOk({
+    job: plJob({ state: "cancelled", cancel_requested: true, positions_total: 3 }),
+  }));
+  const again = await global.playlistCancelJob();
+  assert.strictEqual(again, true, "取消必须幂等");
+  assert.strictEqual(plCalls("/cancel").length, 2);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("已取消"));
+});
+
+plTest("停止推进：只置前端标志，不发取消请求", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "running" }), []);
+  vm.runInThisContext("playlistState.running = true");
+  assert.strictEqual(global.playlistStopLoop(), true);
+  assert.strictEqual(global.playlistUiState().stopRequested, true);
+  assert.strictEqual(plCalls("/cancel").length, 0);
+  assert.ok(els.get("#playlist-run-message").textContent.includes("已停止推进"));
+});
+
+plTest("禁用态矩阵：cancelling 不推进也不可取消", async () => {
+  await plEnable();
+  await plPrimeJob(plJob({ state: "cancelling", cancel_requested: true, positions_total: 3 }), []);
+  assert.ok(els.get("#playlist-job-state").textContent.includes("正在取消"));
+  assert.strictEqual(els.get("#playlist-cancel-btn").disabled, true);
+  await global.playlistAdvanceLoop(PL_JOB);
+  assert.strictEqual(plCalls("/advance").length, 0, "cancelling 不得推进");
+});
+
+plTest("脱敏：整卡渲染结果不含 URL/Cookie/本地路径", async () => {
+  await plEnable([{
+    playlist_id: 7, name: "歌单", track_count: 1, owned: true,
+    cover_url: "http://cdn.example/x.jpg",
+  }]);
+  enqueue(PL_PATH + "/snapshot", plOk({
+    playlist_id: 7, track_count: 1, position_count: 1, duplicate_position_count: 0,
+    enumeration_complete: true, source_fingerprint: PL_FP,
+  }));
+  await global.playlistReadSnapshot();
+  enqueue(PL_PATH + "/jobs", plOk({
+    job: plJob({ state: "completed_bytes_reported", positions_total: 1, counts: { published: 1 } }),
+  }));
+  plJobResp(plJob({ state: "completed_bytes_reported", positions_total: 1, counts: { published: 1 } }),
+    [plRow(1, "published", "bytes_published", "已发布", "1901371647")]);
+  await global.playlistCreateAndStart();
+  const ids = ["#playlist-status", "#playlist-snapshot-status", "#playlist-job-state",
+    "#playlist-progress", "#playlist-run-message", "#playlist-positions", "#playlist-select"];
+  const combined = ids.map((id) => (els.get(id).textContent || "") + (els.get(id).innerHTML || "")).join(" ");
+  for (const banned of ["http://", "https://", "Cookie", "/vol1", "/library", "/tmp"]) {
+    assert.ok(!combined.includes(banned), "DOM 不得出现 " + banned);
+  }
+});
+
+test("手动保存歌单：index.html 卡片 id 与 app.js 引用一一对应", () => {
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  const ids = new Set(Array.from(html.matchAll(/id="(playlist-[^"]+)"/g), (m) => m[1]));
+  const refs = new Set(Array.from(src.matchAll(/\$\("#(playlist-[^"]+)"\)/g), (m) => m[1]));
+  assert.ok(ids.size >= 14, "卡片应有至少 14 个 id，实际 " + ids.size);
+  assert.ok(refs.size >= 14, "app.js 应引用至少 14 个 playlist id，实际 " + refs.size);
+  for (const ref of refs) assert.ok(ids.has(ref), "index.html 缺少 #" + ref);
+  for (const id of ids) assert.ok(refs.has(id), "app.js 未引用 #" + id);
+});
+
+test("整歌单开关：Schema 暴露开关时提示页内开启（不再 .env 开发者口吻）", async () => {
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: "false" },
+    schema: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: { kind: "bool", default: "false" } },
+  });
+  await global.loadConfig();
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true, data: { enabled: true, target_dir: "/library" },
+  });
+  plEnqueueRaw(PL_PATH + "/playlists", 403, plErr("playlist_disabled"));
+  await global.loadSaveStatus();
+  const text = els.get("#playlist-status").textContent;
+  assert.ok(text.includes("本页上方的开关"), "应引导到页内开关: " + text);
+  assert.ok(!text.includes(".env"), "不应再出现 .env 开发者口吻: " + text);
+  // 开关状态与配置一致，且卡片仍按禁用态渲染
+  assert.strictEqual(els.get("#manual-save-playlist-toggle").checked, false);
+  assert.strictEqual(global.playlistUiState().enabled, false);
+  // 复位全局 configSchema，避免影响后续用例
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: {} });
+  await global.loadConfig();
+});
+
+test("手动保存偏好：音质上限/封面/歌词按 Schema 回填、校验、收集与 dirty 标记", async () => {
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: {
+      FNMUSIC_MANUAL_SAVE_QUALITY: "lossless",
+      FNMUSIC_MANUAL_SAVE_COVER_ENABLED: "false",
+      FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED: "true",
+    },
+    schema: {
+      FNMUSIC_MANUAL_SAVE_QUALITY: { kind: "enum" },
+      FNMUSIC_MANUAL_SAVE_COVER_ENABLED: { kind: "bool" },
+      FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED: { kind: "bool" },
+    },
+  });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#manual-save-quality").value, "lossless");
+  assert.strictEqual(els.get("#manual-save-quality").disabled, false);
+  assert.strictEqual(els.get("#manual-save-cover").checked, false);
+  assert.strictEqual(els.get("#manual-save-cover").disabled, false);
+  assert.strictEqual(els.get("#manual-save-lyric").checked, true);
+  assert.strictEqual(els.get("#manual-save-lyric").disabled, false);
+
+  els.get("#manual-save-quality").value = "hires";
+  els.get("#manual-save-cover").checked = true;
+  els.get("#manual-save-lyric").checked = false;
+  await els.get("#manual-save-quality").dispatch("change");
+  assert.ok(els.get("#save-bar").classList.contains("show"));
+
+  const collected = global.collectConfig();
+  assert.strictEqual(collected.FNMUSIC_MANUAL_SAVE_QUALITY, "hires");
+  assert.strictEqual(collected.FNMUSIC_MANUAL_SAVE_COVER_ENABLED, true);
+  assert.strictEqual(collected.FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED, false);
+
+  enqueue("/app/fnmusic-ext/api/manual-save/status", {
+    ok: true,
+    data: { enabled: true, target_dir: "/library", quality_order: ["lossless", "exhigh"] },
+  });
+  await global.loadSaveStatus();
+  assert.ok(els.get("#save-status").textContent.includes("无损 FLAC→极高 320k"));
+
+  // 无 Schema 时禁用控件且不提交未知键
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: {} });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#manual-save-quality").disabled, true);
+  assert.strictEqual(els.get("#manual-save-cover").disabled, true);
+  assert.strictEqual(els.get("#manual-save-lyric").disabled, true);
+  const withoutSchema = global.collectConfig();
+  assert.ok(!("FNMUSIC_MANUAL_SAVE_QUALITY" in withoutSchema));
+  assert.ok(!("FNMUSIC_MANUAL_SAVE_COVER_ENABLED" in withoutSchema));
+  assert.ok(!("FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED" in withoutSchema));
+});
+
+test("手动保存 B1-2：搜索结果渲染真实音质/VIP徽标并透传单曲音质选择与码率采样率", async () => {
+  global.renderSaveResults([
+    {
+      song_id: 501,
+      title: "Master Song",
+      artist: "Artist A",
+      album: "Album A",
+      max_quality: "jymaster",
+      playable_status: "vip_required",
+      fee: 1,
+      has_sky: false,
+      duration: 205000,
+    },
+    {
+      song_id: 502,
+      title: "Dolby Song",
+      artist: "Artist B",
+      album: "Album B",
+      max_quality: "sky",
+      playable_status: "ok",
+      fee: 0,
+      has_sky: true,
+      duration: 180000,
+    },
+  ]);
+  const html = els.get("#save-results").innerHTML;
+  assert.ok(html.includes("超清母带 · jymaster"));
+  assert.ok(html.includes("需黑胶VIP"));
+  assert.ok(html.includes("沉浸环绕声 · sky"));
+
+  enqueue("/app/fnmusic-ext/api/config", { values: { FNMUSIC_MANUAL_SAVE_QUALITY: "lossless" }, schema: {} });
+  enqueue("/app/fnmusic-ext/api/manual-save/status", { ok: true, data: { enabled: true } });
+  plEnqueueRaw(PL_PATH + "/playlists", 403, plErr("playlist_disabled"));
+  await global.loadSaveStatus();
+
+  enqueue("/app/fnmusic-ext/api/manual-save/track", {
+    ok: true,
+    code: "ok",
+    data: {
+      status: "published",
+      song_id: 501,
+      quality_requested: "hires",
+      quality_actual: "hires",
+      quality_actual_status: "reported",
+      quality_fallback: false,
+      br: 1920000,
+      sr: 96000,
+      format: "flac",
+      size: 4096,
+      basename: "Artist A - Master Song.flac",
+      target_dir: "/library",
+      cover_status: "embedded",
+      lyric_status: "published",
+      artist_status: "tagged",
+    },
+  });
+  const btn = stubEl();
+  btn.dataset.songId = "501";
+  const rowState = stubEl();
+  const rowSelect = stubEl();
+  rowSelect.value = "hires";
+  btn.closest = () => ({
+    querySelector: (sel) => (sel === ".save-track-quality" ? rowSelect : rowState),
+  });
+  await global.saveOneTrack(btn);
+
+  const posted = fetchCalls.filter((c) => c.path.endsWith("/manual-save/track")).pop();
+  assert.deepStrictEqual(JSON.parse(posted.body), { song_id: 501, quality: "hires" });
+  const resultText = els.get("#save-result").textContent;
+  assert.ok(resultText.includes("实际档位：hires"));
+  assert.ok(resultText.includes("1920 kbps"));
+  assert.ok(resultText.includes("96 kHz"));
+});
+
+plTest("B1-3：支持粘贴任意公开歌单链接/ID、展开曲目详情及勾选批量下载", async () => {
+  assert.strictEqual(global.playlistParseInputId("https://music.163.com/#/playlist?id=7368514547"), "7368514547");
+  assert.strictEqual(global.playlistParseInputId("7368514547"), "7368514547");
+  assert.strictEqual(global.playlistParseInputId("https://example.com/not-a-playlist"), "");
+
+  await plEnable([]);
+
+  const customInput = els.get("#playlist-custom-input");
+  customInput.value = "https://music.163.com/playlist?id=7368514547&userid=1001";
+  await customInput.dispatch("input");
+  assert.strictEqual(els.get("#playlist-load-tracks-btn").disabled, false);
+  assert.strictEqual(els.get("#playlist-snapshot-btn").disabled, false);
+
+  enqueue(PL_PATH + "/tracks", {
+    ok: true,
+    code: "ok",
+    message: "",
+    data: {
+      playlist_id: 7368514547,
+      total: 1250,
+      truncated: true,
+      tracks: [
+        {
+          song_id: 9001,
+          title: "Track One",
+          artist: "Artist 1",
+          album: "Album 1",
+          max_quality: "jymaster",
+          playable_status: "ok",
+          fee: 0,
+          has_sky: false,
+          duration: 200000,
+        },
+        {
+          song_id: 9002,
+          title: "VIP Track",
+          artist: "Artist 2",
+          album: "Album 2",
+          max_quality: "hires",
+          playable_status: "vip_required",
+          fee: 1,
+          has_sky: false,
+          duration: 180000,
+        },
+      ],
+    },
+  });
+  await global.playlistLoadTracks();
+  assert.strictEqual(els.get("#playlist-tracks-panel").hidden, false);
+  const summary = els.get("#playlist-tracks-summary").textContent;
+  assert.ok(summary.includes("1250") && summary.includes("1000"), summary);
+  const listHtml = els.get("#playlist-tracks-list").innerHTML;
+  assert.ok(listHtml.includes("超清母带 · jymaster"));
+  assert.ok(listHtml.includes("需黑胶VIP"));
+
+  // Snapshot returns tracks for 64-bit custom ID
+  enqueue(PL_PATH + "/snapshot", {
+    ok: true,
+    code: "ok",
+    message: "",
+    data: {
+      playlist_id: 7368514547,
+      track_count: 14,
+      position_count: 14,
+      duplicate_position_count: 0,
+      enumeration_complete: true,
+      source_fingerprint: PL_FP,
+    },
+  });
+  await global.playlistReadSnapshot();
+  const snapCall = fetchCalls.filter((c) => c.path.endsWith("/playlist/snapshot")).pop();
+  assert.ok(snapCall.url.includes("playlist_id=7368514547"), snapCall.url);
+
+  // Batch download selected playable track via playlistSaveSelectedTracks
+  const playableCheck = { checked: true, dataset: { songId: "9001", playable: "1" }, closest: () => null };
+  const rowState = stubEl();
+  const rowQuality = { value: "hires" };
+  playableCheck.closest = () => ({
+    querySelector: (sel) => (sel === ".playlist-track-quality" ? rowQuality : rowState),
+  });
+  els.get("#playlist-tracks-list").querySelectorAll = () => [playableCheck];
+  enqueue("/app/fnmusic-ext/api/manual-save/track", {
+    ok: true,
+    code: "ok",
+    data: { quality_actual_status: "reported", quality_actual: "hires", br: 1920000 },
+  });
+  await global.playlistSaveSelectedTracks();
+  const posted = fetchCalls.filter((c) => c.path.endsWith("/manual-save/track")).pop();
+  assert.deepStrictEqual(JSON.parse(posted.body), { song_id: 9001, quality: "hires" });
+  assert.ok(els.get("#playlist-tracks-batch-status").textContent.includes("成功 1"));
+});
+
 
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {

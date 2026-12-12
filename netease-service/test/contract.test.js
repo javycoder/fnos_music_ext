@@ -781,3 +781,141 @@ test('public playlist tracks retry transient -448 and map persistent -448 to 503
   assert.strictEqual(failRes.body.upstream_code, -448);
   assert.match(failRes.body.detail, /服务器忙碌/);
 });
+
+test('GET /api/v1/search?mode=manual_save exposes quality/entitlement metadata without playable filtering', async () => {
+  const mockSdk = {
+    login_status: async () => ({ body: { data: { profile: { userId: 42, vipType: 0 } } } }),
+    cloudsearch: async () => ({
+      body: {
+        result: {
+          songs: [
+            {
+              id: 201,
+              name: 'Sky Song',
+              ar: [{ name: 'Artist 1' }],
+              al: { name: 'Album 1' },
+              dt: 200000,
+              fee: 1,
+              sq: { size: 3000, br: 999000 },
+              privilege: { maxBrLevel: 'jymaster', plLevel: 'sky', maxbr: 1999000, fee: 1, st: 0 },
+            },
+            {
+              id: 202,
+              name: 'Copyright Song',
+              ar: [{ name: 'Artist 2' }],
+              al: { name: 'Album 2' },
+              dt: 180000,
+              fee: 0,
+              privilege: { st: -1, maxBrLevel: 'exhigh', maxbr: 320000 },
+            },
+          ],
+        },
+      },
+    }),
+    song_url_v1: async () => {
+      throw new Error('manual_save search must not invoke filterPlayableSongIds');
+    },
+  };
+  const service = createService({ sdk: mockSdk });
+  const res = await makeRequest(service.app, 'GET', '/api/v1/search?keyword=test&type=song&mode=manual_save');
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(res.body.mode, 'manual_save');
+  assert.strictEqual(res.body.data.length, 2);
+
+  assert.strictEqual(res.body.data[0].song_id, 201);
+  assert.strictEqual(res.body.data[0].has_sq, true);
+  assert.strictEqual(res.body.data[0].has_hr, true);
+  assert.strictEqual(res.body.data[0].has_jm, true);
+  assert.strictEqual(res.body.data[0].has_sky, true);
+  assert.strictEqual(res.body.data[0].max_quality, 'sky');
+  assert.strictEqual(res.body.data[0].playable_status, 'vip_required');
+
+  assert.strictEqual(res.body.data[1].song_id, 202);
+  assert.strictEqual(res.body.data[1].max_quality, 'exhigh');
+  assert.strictEqual(res.body.data[1].playable_status, 'copyright');
+});
+
+test('GET /api/v1/user/playlists/:id/member-snapshot enforces switch, auth, consistency, and complete manifest', async () => {
+  const disabledService = createService({ sdk: {}, snapshotEnabled: false });
+  const disabledRes = await makeRequest(disabledService.app, 'GET', '/api/v1/user/playlists/123/member-snapshot');
+  assert.strictEqual(disabledRes.status, 503);
+  assert.strictEqual(disabledRes.body.ok, false);
+  assert.strictEqual(disabledRes.body.error, 'manifest_disabled');
+
+  const loggedOutService = createService({
+    snapshotEnabled: true,
+    sdk: {
+      user_account: async () => ({ body: { code: 301 } }),
+    },
+  });
+  const loggedOutRes = await makeRequest(loggedOutService.app, 'GET', '/api/v1/user/playlists/123/member-snapshot');
+  assert.strictEqual(loggedOutRes.status, 200);
+  assert.strictEqual(loggedOutRes.body.ok, true);
+  assert.strictEqual(loggedOutRes.body.status, 'not_logged_in');
+  assert.strictEqual(loggedOutRes.body.error_code, 'NOT_LOGGED_IN');
+
+  const stableService = createService({
+    snapshotEnabled: true,
+    sdk: {
+      user_account: async () => ({ body: { code: 200, account: { id: 888 }, profile: { userId: 888 } } }),
+      playlist_detail: async ({ id, n, s }) => {
+        assert.strictEqual(id, 3234567890123);
+        assert.strictEqual(n, 1001);
+        assert.strictEqual(s, 0);
+        return {
+          body: {
+            code: 200,
+            playlist: {
+              id: 3234567890123,
+              trackCount: 2,
+              updateTime: 1700000000000,
+              trackIds: [{ id: 10 }, { id: 20 }],
+            },
+          },
+        };
+      },
+    },
+  });
+  const okRes = await makeRequest(stableService.app, 'GET', '/api/v1/user/playlists/3234567890123/member-snapshot');
+  assert.strictEqual(okRes.status, 200);
+  assert.strictEqual(okRes.body.ok, true);
+  assert.strictEqual(okRes.body.status, 'complete');
+  assert.strictEqual(okRes.body.error_code, null);
+  assert.strictEqual(okRes.body.enumeration_complete, true);
+  assert.strictEqual(okRes.body.account_uid, 888);
+  assert.strictEqual(okRes.body.position_count, 2);
+  assert.match(okRes.body.source_fingerprint, /^[0-9a-f]{64}$/);
+  assert.strictEqual(okRes.body.source_artifact.package, 'fnmusic-netease');
+  assert.strictEqual(okRes.body.source_artifact.dist_info_present, true);
+  assert.deepStrictEqual(okRes.body.positions, [
+    { position: 1, track_id: 10, error_code: null },
+    { position: 2, track_id: 20, error_code: null },
+  ]);
+
+  let callCount = 0;
+  const driftService = createService({
+    snapshotEnabled: true,
+    sdk: {
+      user_account: async () => ({ body: { code: 200, account: { id: 888 } } }),
+      playlist_detail: async () => {
+        callCount += 1;
+        return {
+          body: {
+            code: 200,
+            playlist: {
+              id: 123,
+              trackCount: 2,
+              updateTime: 1700000000000,
+              trackIds: callCount === 1 ? [{ id: 10 }, { id: 20 }] : [{ id: 10 }, { id: 30 }],
+            },
+          },
+        };
+      },
+    },
+  });
+  const driftRes = await makeRequest(driftService.app, 'GET', '/api/v1/user/playlists/123/member-snapshot');
+  assert.strictEqual(driftRes.status, 200);
+  assert.strictEqual(driftRes.body.status, 'source_changed');
+  assert.strictEqual(driftRes.body.error_code, 'TRACK_SEQUENCE_CHANGED');
+  assert.strictEqual(driftRes.body.enumeration_complete, false);
+});

@@ -418,7 +418,7 @@ function switchPage(page) {
   $$(".page").forEach((el) => el.classList.toggle("active", el.id === "page-" + page));
   $$("[data-page]").forEach((el) => el.classList.toggle("active", el.dataset.page === page));
 
-  const isStorageSub = page === "tee" || page === "dirs";
+  const isStorageSub = page === "tee" || page === "dirs" || page === "save";
   const isAdvancedSub = page === "llm" || page === "lx" || page === "search";
   const isExperimentalSub = page === "exp-direct" || page === "exp-musicdl-search" || page === "exp-layout" || page === "exp-cleanup";
 
@@ -441,6 +441,8 @@ function switchPage(page) {
   if (isExperimentalSub) setNavGroupExpanded("experimental", true, true);
 
   closeBottomSubMenu(false);
+
+  if (page === "save") loadSaveStatus().catch(() => {});
 
   if (typeof setLlmUsageActive === "function") {
     setLlmUsageActive(page === "llm");
@@ -775,6 +777,19 @@ function applyConfigToForm() {
   $("#download-layout").disabled = !configSchema.FNMUSIC_DOWNLOAD_LAYOUT;
   $("#tee-save-mode").value = ["auto", "direct", "staged"].includes(v.FNMUSIC_TEE_SAVE_MODE) ? v.FNMUSIC_TEE_SAVE_MODE : "auto";
   $("#tee-save-mode").disabled = !configSchema.FNMUSIC_TEE_SAVE_MODE;
+  if ($("#manual-save-quality")) {
+    $("#manual-save-quality").value = ["jymaster", "hires", "lossless", "exhigh"].includes(v.FNMUSIC_MANUAL_SAVE_QUALITY)
+      ? v.FNMUSIC_MANUAL_SAVE_QUALITY : "jymaster";
+    $("#manual-save-quality").disabled = !configSchema.FNMUSIC_MANUAL_SAVE_QUALITY;
+  }
+  if ($("#manual-save-cover")) {
+    $("#manual-save-cover").checked = v.FNMUSIC_MANUAL_SAVE_COVER_ENABLED !== "false";
+    $("#manual-save-cover").disabled = !configSchema.FNMUSIC_MANUAL_SAVE_COVER_ENABLED;
+  }
+  if ($("#manual-save-lyric")) {
+    $("#manual-save-lyric").checked = v.FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED !== "false";
+    $("#manual-save-lyric").disabled = !configSchema.FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED;
+  }
   $("#dir-cache").value = v.FNMUSIC_CACHE_DIR || "";
   $("#tee-max").value = v.FNMUSIC_TEE_CACHE_MAX || "2";
   $("#bind-timeout").value = v.FNMUSIC_OFFICIAL_BIND_TIMEOUT_S || "120";
@@ -806,6 +821,9 @@ function applyConfigToForm() {
   $("#llm-max-tokens").value = v.FNMUSIC_LLM_MAX_TOKENS || "8192";
   $("#llm-daily-limit").value = v.FNMUSIC_LLM_DAILY_TOKEN_LIMIT ?? "1000000";
   $("#llm-extra-body").value = v.FNMUSIC_LLM_EXTRA_BODY || "";
+  if ($("#llm-extra-headers")) {
+    $("#llm-extra-headers").value = v.FNMUSIC_LLM_EXTRA_HEADERS || "";
+  }
   $("#llm-liked").checked = v.FNMUSIC_LLM_LIKED_ENABLED === "true";
   $("#llm-daily").checked = v.FNMUSIC_LLM_DAILY_ENABLED === "true";
   $("#liked-refresh-hours").value = v.FNMUSIC_LIKED_REFRESH_HOURS ?? "0.5";
@@ -857,6 +875,7 @@ function applyConfigToForm() {
   renderLxSourceOrder();
   syncLxAddButton();
   renderPlatformChips();
+  renderPlaylistToggle();
 }
 
 function collectConfig() {
@@ -893,6 +912,9 @@ function collectConfig() {
     FNMUSIC_TEE_SAVE_DIR: $("#dir-download").value.trim(),
     ...(configSchema.FNMUSIC_DOWNLOAD_LAYOUT ? { FNMUSIC_DOWNLOAD_LAYOUT: $("#download-layout").value } : {}),
     ...(configSchema.FNMUSIC_TEE_SAVE_MODE ? { FNMUSIC_TEE_SAVE_MODE: ["auto", "direct", "staged"].includes($("#tee-save-mode").value) ? $("#tee-save-mode").value : "auto" } : {}),
+    ...(configSchema.FNMUSIC_MANUAL_SAVE_QUALITY && $("#manual-save-quality") ? { FNMUSIC_MANUAL_SAVE_QUALITY: ["jymaster", "hires", "lossless", "exhigh"].includes($("#manual-save-quality").value) ? $("#manual-save-quality").value : "jymaster" } : {}),
+    ...(configSchema.FNMUSIC_MANUAL_SAVE_COVER_ENABLED && $("#manual-save-cover") ? { FNMUSIC_MANUAL_SAVE_COVER_ENABLED: $("#manual-save-cover").checked } : {}),
+    ...(configSchema.FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED && $("#manual-save-lyric") ? { FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED: $("#manual-save-lyric").checked } : {}),
     FNMUSIC_CACHE_DIR: $("#dir-cache").value.trim(),
     FNMUSIC_TEE_CACHE_MAX: parseInt($("#tee-max").value || "2", 10),
     FNMUSIC_OFFICIAL_BIND_TIMEOUT_S: parseInt($("#bind-timeout").value || "120", 10) || 120,
@@ -914,6 +936,7 @@ function collectConfig() {
     FNMUSIC_LLM_MAX_TOKENS: parseInt($("#llm-max-tokens").value || "8192", 10) || 8192,
     FNMUSIC_LLM_DAILY_TOKEN_LIMIT: parseInt($("#llm-daily-limit").value ?? "1000000", 10),
     FNMUSIC_LLM_EXTRA_BODY: $("#llm-extra-body").value.trim(),
+    ...(configSchema.FNMUSIC_LLM_EXTRA_HEADERS && $("#llm-extra-headers") ? { FNMUSIC_LLM_EXTRA_HEADERS: $("#llm-extra-headers").value.trim() } : {}),
     FNMUSIC_LLM_LIKED_ENABLED: $("#llm-liked").checked,
     FNMUSIC_LLM_DAILY_ENABLED: $("#llm-daily").checked,
     FNMUSIC_SEARCH_TIMEOUT: parseInt($("#search-timeout").value || "30", 10) || 30,
@@ -1130,6 +1153,7 @@ async function saveConfig() {
     }
     void loadStatus(3000);
     refreshLlmUsage();
+    if (currentPage === "save" || saveState.statusLoaded) void loadSaveStatus();
   } catch (exc) {
     lxRuntimeSnapshot = null;
     renderLxSourceList();
@@ -3731,6 +3755,10 @@ const DIR_FIELDS = [
 $("#download-layout").addEventListener("change", () => {
   markDirty("文件夹归类方式需保存后生效；已有歌曲可稍后点击「整理」调整");
 });
+["#manual-save-quality", "#manual-save-cover", "#manual-save-lyric"].forEach((selector) => {
+  const el = $(selector);
+  if (el) el.addEventListener("change", () => markDirty("手动保存偏好需保存后生效"));
+});
 let _fsCheckSeq = 0;                // 防抖竞态：只采纳最后一次输入的校验结果
 const _authorizedDirs = new Set();  // authorizeUserFile 每个路径只尝试一次，避免重复弹授权框
 
@@ -3825,6 +3853,9 @@ DIR_FIELDS.forEach(bindDirField);
 /* -------------------------------------------------------------- 表单脏标记 */
 ["#tee-max", "#llm-base", "#llm-key", "#llm-model", "#liked-refresh-hours", "#liked-size", "#search-timeout", "#search-deep-max", "#search-web-limit", "#bind-timeout", "#handoff-max", "#scan-path", "#lx-resolver-timeout", "#lx-url-timeout", "#lx-probe-timeout"].forEach((sel) =>
   $(sel).addEventListener("input", () => markDirty()));
+if ($("#llm-extra-headers")) {
+  $("#llm-extra-headers").addEventListener("input", () => markDirty());
+}
 ["#llm-liked", "#llm-daily"].forEach((sel) => $(sel).addEventListener("change", () => {
   updateLlmLikedSettings();
   markDirty();
@@ -5022,6 +5053,1878 @@ $("#organize-confirm-btn").addEventListener("click", startOrganize);
 $("#organize-modal").addEventListener("click", (ev) => {
   if (ev.target === ev.currentTarget) closeOrganizeModal();
 });
+
+/* -------------------------------------------------------------- 保存到 NAS */
+const saveState = {
+  enabled: false,
+  statusLoaded: false,
+  searching: false,
+  saving: new Set(),
+  searchSeq: 0,
+};
+
+async function manualSaveApi(path, options = {}) {
+  const headers = Object.assign({}, options.headers || {}, { "x-fnmusic-save": "1" });
+  const resp = await fetch(APP_BASE + path, Object.assign({}, options, { headers }));
+  let body = {};
+  try { body = await resp.json(); } catch (_) { /* 非 JSON 响应 */ }
+  return { status: resp.status, ok: resp.ok, body };
+}
+
+function manualSaveMessage(body, fallback) {
+  if (body && body.code === "conflict") return "目标目录已存在同名文件，未覆盖。";
+  if (body && body.code === "busy") return "已有保存任务进行中，请稍后再试。";
+  if (body && typeof body.message === "string" && body.message) return body.message;
+  return fallback;
+}
+
+function formatSaveSize(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  return (value / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function formatSaveDuration(ms) {
+  const totalSeconds = Math.floor(Number(ms) / 1000);
+  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return "";
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return minutes + ":" + seconds;
+}
+
+function setSaveControlsEnabled(enabled) {
+  const input = $("#save-keyword");
+  const button = $("#save-search-btn");
+  if (input) input.disabled = !enabled;
+  if (button) button.disabled = !enabled;
+}
+
+// 手动保存状态请求的有限重试：扩展服务/网关刚启动时可能短暂返回 501/503。
+// 只重试这两个「正在启动」类状态（2 次，间隔 800ms）；403 等权限/直连错误
+// 不重试，保持原有语义并显示后端返回的信息。
+const MANUAL_SAVE_STATUS_RETRIES = 2;
+const MANUAL_SAVE_STATUS_RETRY_MS = 800;
+
+function manualSaveBackendMessage(body) {
+  if (!body || typeof body !== "object") return "";
+  if (typeof body.message === "string" && body.message) return body.message;
+  if (typeof body.detail === "string" && body.detail) return body.detail;
+  if (typeof body.error === "string" && body.error) return body.error;
+  return "";
+}
+
+function manualSaveStatusSleep(ms) {
+  // 测试替换点：Node 行为测试用即时桩替换（unref 定时器会让测试进程提前退出）
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+async function manualSaveStatusRequest(path) {
+  let response = null;
+  for (let attempt = 0; attempt <= MANUAL_SAVE_STATUS_RETRIES; attempt += 1) {
+    response = await manualSaveApi(path);
+    if (response.status !== 501 && response.status !== 503) return response;
+    if (attempt < MANUAL_SAVE_STATUS_RETRIES) {
+      const statusEl = $("#save-status");
+      if (statusEl) {
+        statusEl.textContent = "扩展服务正在启动，正在重试…（"
+          + (attempt + 1) + "/" + MANUAL_SAVE_STATUS_RETRIES + "）";
+      }
+      await manualSaveStatusSleep(MANUAL_SAVE_STATUS_RETRY_MS);
+    }
+  }
+  return response;
+}
+
+// 保存/搜索请求的同类重试：扩展服务或网关刚启动时，网关会短暂返回 501/503，
+// 502 表示网关到扩展的连接尚未建立。三者都代表请求未被后端受理，所以 POST
+// 重试不会产生重复保存；403 等权限/直连错误不重试，保持原有语义与文案。
+const MANUAL_SAVE_REQUEST_RETRIES = 2;
+const MANUAL_SAVE_REQUEST_RETRY_MS = 800;
+
+function manualSaveRetryableStatus(status) {
+  return status === 501 || status === 502 || status === 503;
+}
+
+async function manualSaveApiWithRetry(path, options = {}, onRetry = null) {
+  let response = await manualSaveApi(path, options);
+  for (let attempt = 0; attempt < MANUAL_SAVE_REQUEST_RETRIES; attempt += 1) {
+    if (!manualSaveRetryableStatus(response.status)) return response;
+    if (typeof onRetry === "function") onRetry(attempt + 1);
+    await manualSaveStatusSleep(MANUAL_SAVE_REQUEST_RETRY_MS);
+    response = await manualSaveApi(path, options);
+  }
+  return response;
+}
+
+async function loadSaveStatus() {
+  const statusEl = $("#save-status");
+  if (!statusEl) return;
+  try {
+    const { status, ok, body } = await manualSaveStatusRequest("/api/manual-save/status");
+    const data = (body && body.data) || {};
+    saveState.enabled = !!(ok && body && body.ok === true && data.enabled === true);
+    saveState.statusLoaded = true;
+    if (saveState.enabled) {
+      const target = typeof data.target_dir === "string" && data.target_dir ? "，目标目录 " + data.target_dir : "";
+      const qualityLabels = {
+        jymaster: "超清母带",
+        hires: "Hi-Res",
+        lossless: "无损 FLAC",
+        exhigh: "极高 320k",
+      };
+      const qualityChain = Array.isArray(data.quality_order) && data.quality_order.length
+        ? "，音质阶梯 " + data.quality_order.map((q) => qualityLabels[q] || q).join("→")
+        : "";
+      statusEl.textContent = "手动保存已启用" + target + qualityChain + "；保存不会覆盖同名文件。";
+      setSaveControlsEnabled(true);
+    } else if (body && body.code === "disabled") {
+      statusEl.textContent = "手动保存未启用：请在 .env 设置 FNMUSIC_MANUAL_SAVE_ENABLED=true，并填写 FNMUSIC_MANUAL_SAVE_TARGET / FNMUSIC_MANUAL_SAVE_STAGING 后重启代理。";
+      setSaveControlsEnabled(false);
+      const results = $("#save-results");
+      if (results) results.innerHTML = "";
+      const resultEl = $("#save-result");
+      if (resultEl) resultEl.textContent = "";
+    } else if (status === 501 || status === 503) {
+      // 重试后仍是 501/503：扩展服务还在启动，给用户可执行的下一步。
+      statusEl.textContent = "扩展服务正在启动，请稍后刷新页面。";
+      setSaveControlsEnabled(false);
+    } else {
+      // 其它状态（403 等）保持原有语义：不重试，显示后端返回的信息。
+      const backendMessage = manualSaveBackendMessage(body);
+      const fallback = status === 403
+        ? "请通过飞牛桌面打开管理台。"
+        : "请稍后刷新页面；若持续失败，请通过飞牛桌面打开管理台。";
+      statusEl.textContent = "无法读取手动保存状态（HTTP " + status + "）："
+        + (backendMessage || fallback);
+      setSaveControlsEnabled(false);
+    }
+  } catch (exc) {
+    saveState.enabled = false;
+    saveState.statusLoaded = true;
+    statusEl.textContent = "读取手动保存状态失败：" + (exc && exc.message ? exc.message : "网络错误");
+    setSaveControlsEnabled(false);
+  }
+  // 整歌单卡片：单曲开关判定后再读取歌单开关/列表（单曲开关关闭时本轮不会发任何
+  // playlist 请求，见 loadPlaylistSaveStatus 的守卫）。歌单卡片失败不影响单曲保存。
+  try { await loadPlaylistSaveStatus(); } catch (_) { /* 忽略：歌单卡片独立降级 */ }
+}
+
+function formatSaveTrackQualityBadge(item) {
+  const raw = String((item && (item.max_quality || item.quality)) || "").trim().toLowerCase();
+  const labels = {
+    sky: "沉浸环绕声 · sky",
+    jymaster: "超清母带 · jymaster",
+    hires: "Hi-Res · hires",
+    lossless: "无损 FLAC · lossless",
+    exhigh: "极高 320k · exhigh",
+    higher: "较高 192k · higher",
+    standard: "标准 128k · standard",
+  };
+  return labels[raw] || raw;
+}
+
+function formatSaveTrackPlayableBadge(item) {
+  const status = String((item && item.playable_status) || "").trim().toLowerCase();
+  const fee = Number(item && item.fee) || 0;
+  if (status === "vip_required") return { text: "需黑胶VIP", cls: "warn" };
+  if (status === "paid_album") return { text: "需数字专辑", cls: "warn" };
+  if (status === "copyright") return { text: "暂无版权", cls: "err" };
+  if (status === "trial") return { text: "仅试听", cls: "warn" };
+  if (status === "unavailable") return { text: "不可用", cls: "err" };
+  if (fee === 1 && status !== "ok") return { text: "VIP 曲目", cls: "dim" };
+  return null;
+}
+
+function renderSaveTrackQualityOptions(item) {
+  const rawMax = String((item && (item.max_quality || item.quality)) || "").trim().toLowerCase();
+  const hasSky = Boolean(item && item.has_sky) || rawMax === "sky";
+  const opts = [
+    ["auto", "跟随全局设置"],
+    ...(hasSky ? [["sky", "沉浸环绕声 · sky"]] : []),
+    ["jymaster", "超清母带 · jymaster"],
+    ["hires", "Hi-Res · hires"],
+    ["lossless", "无损 FLAC · lossless"],
+    ["exhigh", "极高 320k · exhigh"],
+  ];
+  return opts
+    .map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`)
+    .join("");
+}
+
+function renderSaveResults(items) {
+  const container = $("#save-results");
+  if (!container) return;
+  if (!items.length) {
+    container.innerHTML = `<span class="muted pad">没有找到匹配的歌曲</span>`;
+    return;
+  }
+  container.innerHTML = items.map((item) => {
+    const title = escapeHtml(item.title || "未知标题");
+    const qLabel = formatSaveTrackQualityBadge(item);
+    const qBadgeHtml = qLabel ? `<span class="badge save-q-badge">${escapeHtml(qLabel)}</span>` : "";
+    const pBadge = formatSaveTrackPlayableBadge(item);
+    const pBadgeHtml = pBadge
+      ? `<span class="badge save-p-badge ${escapeHtml(pBadge.cls)}">${escapeHtml(pBadge.text)}</span>`
+      : "";
+    const meta = [item.artist, item.album, formatSaveDuration(item.duration)]
+      .filter((part) => typeof part === "string" && part)
+      .map((part) => escapeHtml(part))
+      .join(" · ");
+    return `
+      <div class="lx-item save-item">
+        <div class="lx-item-main">
+          <div class="lx-item-header"><span class="lx-item-name">${title}</span>${qBadgeHtml}${pBadgeHtml}</div>
+          <div class="lx-item-url">${meta || "未知歌手"}</div>
+        </div>
+        <div class="lx-item-btns">
+          <select class="select small save-track-quality" aria-label="下载音质">
+            ${renderSaveTrackQualityOptions(item)}
+          </select>
+          <button class="btn small save-track-btn" type="button" data-song-id="${Number(item.song_id) || 0}">保存</button>
+          <span class="muted save-track-state"></span>
+        </div>
+      </div>`;
+  }).join("");
+  container.querySelectorAll(".save-track-btn").forEach((button) => {
+    button.addEventListener("click", () => { void saveOneTrack(button); });
+  });
+}
+
+async function searchSaveTracks() {
+  if (!saveState.enabled || saveState.searching) return;
+  const input = $("#save-keyword");
+  const resultEl = $("#save-result");
+  const keyword = input ? input.value.trim() : "";
+  if (!keyword) {
+    if (resultEl) resultEl.textContent = "请输入搜索关键词";
+    return;
+  }
+  const seq = ++saveState.searchSeq;
+  saveState.searching = true;
+  const button = $("#save-search-btn");
+  if (button) button.disabled = true;
+  if (resultEl) resultEl.textContent = "搜索中…";
+  try {
+    const { ok, body } = await manualSaveApiWithRetry(
+      "/api/manual-save/search?keyword=" + encodeURIComponent(keyword),
+      {},
+      (attempt) => {
+        if (resultEl) {
+          resultEl.textContent = "扩展服务正在启动，正在重试…（"
+            + attempt + "/" + MANUAL_SAVE_REQUEST_RETRIES + "）";
+        }
+      },
+    );
+    if (seq !== saveState.searchSeq) return;
+    if (!ok || !body || body.ok !== true) {
+      if (resultEl) resultEl.textContent = "搜索失败：" + manualSaveMessage(body, "服务不可用");
+      renderSaveResults([]);
+      return;
+    }
+    const items = body.data && Array.isArray(body.data.items) ? body.data.items : [];
+    if (resultEl) {
+      resultEl.textContent = items.length
+        ? "共找到 " + items.length + " 首，点击「保存」写入目标目录"
+        : "没有找到匹配的歌曲";
+    }
+    renderSaveResults(items);
+  } catch (exc) {
+    if (seq === saveState.searchSeq && resultEl) {
+      resultEl.textContent = "搜索失败：" + (exc && exc.message ? exc.message : "网络错误");
+    }
+  } finally {
+    if (seq === saveState.searchSeq) {
+      saveState.searching = false;
+      if (button) button.disabled = !saveState.enabled;
+    }
+  }
+}
+
+async function saveOneTrack(button) {
+  if (!saveState.enabled) return;
+  const songId = Number(button.dataset.songId);
+  if (!Number.isInteger(songId) || songId <= 0) return;
+  if (saveState.saving.has(songId)) return;
+  saveState.saving.add(songId);
+  button.disabled = true;
+  const row = button.closest(".save-item");
+  const stateEl = row ? row.querySelector(".save-track-state") : null;
+  const qualityEl = row ? row.querySelector(".save-track-quality") : null;
+  const selectedQuality = qualityEl && typeof qualityEl.value === "string"
+    && ["sky", "jymaster", "hires", "lossless", "exhigh"].includes(qualityEl.value)
+    ? qualityEl.value
+    : "";
+  if (stateEl) stateEl.textContent = "保存中…";
+  const resultEl = $("#save-result");
+  if (resultEl) resultEl.textContent = "正在保存，请保持页面打开…";
+  try {
+    const postPayload = selectedQuality ? { song_id: songId, quality: selectedQuality } : { song_id: songId };
+    const { body } = await manualSaveApiWithRetry("/api/manual-save/track", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(postPayload),
+    }, (attempt) => {
+      if (stateEl) {
+        stateEl.textContent = "服务正在启动，重试中…（"
+          + attempt + "/" + MANUAL_SAVE_REQUEST_RETRIES + "）";
+      }
+    });
+    if (body && body.ok === true && body.code === "ok") {
+      const data = body.data || {};
+      // 音质只展示服务端上报的原始 token：不翻译档位名，也不用请求档顶替未知档。
+      const qualityParts = [];
+      if (data.quality_actual_status === "reported" && data.quality_actual) {
+        qualityParts.push("实际档位：" + data.quality_actual);
+        if (data.quality_fallback === true || data.quality_actual !== data.quality_requested) {
+          const requested = typeof data.quality_requested === "string" ? data.quality_requested : "";
+          if (requested) qualityParts.push("请求档位：" + requested);
+          qualityParts.push("回退");
+        }
+      } else if (data.quality_actual_status === "unknown") {
+        qualityParts.push("档位未知");
+      } else if (typeof data.quality_actual === "string" && data.quality_actual) {
+        // 旧引擎没有 quality_actual_status：保持原有展示，不推断档位状态。
+        qualityParts.push(data.quality_actual);
+      } else {
+        qualityParts.push("档位未知");
+      }
+      if (Number.isInteger(data.br) && data.br > 0) {
+        qualityParts.push(Math.round(data.br / 1000) + " kbps");
+      }
+      if (Number.isInteger(data.sr) && data.sr > 0) {
+        qualityParts.push(String(Number((data.sr / 1000).toFixed(1))) + " kHz");
+      }
+      const parts = [
+        ...qualityParts, data.format, formatSaveSize(data.size),
+        data.basename, data.target_dir,
+      ].filter((part) => typeof part === "string" && part);
+      const coverLabels = {
+        embedded: "封面已嵌入", preserved: "源封面已保留",
+        unavailable: "音源未提供封面", unsupported: "封面格式不受 MP3 支持",
+        error: "封面获取或嵌入失败", not_attempted: "封面未处理（已关闭或跳过）",
+      };
+      // 封面失败只展示固定原因，绝不回显 host/URL。
+      const coverErrorLabels = {
+        host_untrusted: "封面域名不在已验证列表（p1/p2），已跳过抓取",
+        address_untrusted: "封面地址未通过公网校验，已跳过抓取",
+        url_invalid: "封面地址格式无效，已跳过抓取",
+        http_error: "封面获取失败",
+        payload_invalid: "封面内容无效",
+        decode_failed: "封面解码失败",
+        embed_failed: "封面嵌入失败",
+      };
+      const lyricLabels = {
+        published: "歌词已保存为同名 LRC", unavailable: "音源未提供歌词",
+        error: "歌词获取或保存失败", conflict: "同名 LRC 已存在，未覆盖",
+        not_attempted: "歌词未处理", unknown: "歌词发布结果待核对",
+      };
+      if (data.cover_status === "error") {
+        parts.push(coverErrorLabels[data.cover_error] || "封面获取或嵌入失败");
+      } else {
+        parts.push(coverLabels[data.cover_status] || "封面状态未知");
+      }
+      parts.push(lyricLabels[data.lyric_status] || "歌词状态未知");
+      parts.push(data.artist_status === "tagged" ? "歌手标签已写入" : "音源未提供歌手");
+      // 上游 NEMbox 详情没有作词/作曲字段（歌词富文本前两行含词曲但未解析），
+      // 两项都取不到时合并成一条准确说明，不再显示两个「未提供」占位。
+      const lyricistKnown = data.lyricist_status === "tagged" && Boolean(data.lyricist);
+      const composerKnown = data.composer_status === "tagged" && Boolean(data.composer);
+      if (lyricistKnown || composerKnown) {
+        parts.push((lyricistKnown ? "词：" + data.lyricist : "词：上游未提供")
+          + " / " + (composerKnown ? "曲：" + data.composer : "曲：上游未提供"));
+      } else {
+        parts.push("词/曲：上游未提供");
+      }
+      const metadataFailed = data.cover_status === "error"
+        || data.lyric_status === "error" || data.lyric_status === "unknown";
+      const prefix = metadataFailed
+        ? "音频已发布；部分元数据/歌词附加项失败（文件分开发布）："
+        : "音频已保存；元数据状态：";
+      if (stateEl) stateEl.textContent = "已保存";
+      if (resultEl) resultEl.textContent = prefix + parts.join(" · ");
+    } else if (body && body.code === "conflict") {
+      if (stateEl) stateEl.textContent = "已存在";
+      if (resultEl) resultEl.textContent = "目标目录已存在同名文件，未覆盖。";
+    } else {
+      if (stateEl) stateEl.textContent = "失败";
+      if (resultEl) {
+        resultEl.textContent = "保存失败：" + manualSaveMessage(body, "内部错误")
+          + "；可点击该行「保存」重试。";
+      }
+    }
+  } catch (exc) {
+    if (stateEl) stateEl.textContent = "失败";
+    if (resultEl) {
+      resultEl.textContent = "保存失败：" + (exc && exc.message ? exc.message : "网络错误")
+        + "；可点击该行「保存」重试。";
+    }
+  } finally {
+    saveState.saving.delete(songId);
+    button.disabled = false;
+  }
+}
+
+const saveSearchButton = $("#save-search-btn");
+if (saveSearchButton) saveSearchButton.addEventListener("click", () => { void searchSaveTracks(); });
+const saveKeywordInput = $("#save-keyword");
+if (saveKeywordInput) {
+  saveKeywordInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") { ev.preventDefault(); void searchSaveTracks(); }
+  });
+}
+
+/* --------------------------------------------------------- 手动保存歌单 */
+/* 合同：docs/MANUAL_SAVE_PLAYLIST_JOB.md §3.5/§6.3/§6.4/§6.5/§7.2/§8
+ * 纪律：
+ * - 所有请求复用 manualSaveApi（自动带 x-fnmusic-save: 1），信封固定 {ok,code,message,data}；
+ * - 文案只走固定表，未知 code 回落 internal 文案，绝不拼接服务端原始文本；
+ * - 推进严格串行：一次 advance 只跑一首，成功（disposition=continue）立即下一首；
+ *   只有 busy / no_work / 504 超时 / 网络错误才退避，且都不重放"未查询即重试"；
+ * - 终态（completed 系列 / partial / cancelled / reconciliation_required）或队尾停止轮询；
+ * - 前端不把任何 URL/Cookie/路径写进 DOM 或 console。 */
+const PLAYLIST_API = "/api/manual-save/playlist";
+const PLAYLIST_JOB_STORAGE_KEY = "fnmusic.save.playlist.job.v1";
+const PLAYLIST_MAX_OPTIONS = 100;      // §3.2：列表最多 100 张（服务端无分页）
+const PLAYLIST_BACKOFF_BASE_MS = 600;  // 退避：600 → 1200 → 2400 → 3000（上限 3s）
+const PLAYLIST_BACKOFF_MAX_MS = 3000;
+const PLAYLIST_MAX_NO_WORK = 5;        // §7.2：no_work 最多连续 5 次
+const PLAYLIST_MAX_TRANSIENT = 5;      // busy / 网络错误连续上限，避免无限轮询
+const PLAYLIST_JOB_ID_RE = /^[0-9a-f]{48}$/;
+const PLAYLIST_FINGERPRINT_RE = /^[0-9a-f]{64}$/;
+const PLAYLIST_RECONCILE_TEXT = "存在结果未知的位置，已停止推进。请核对 NAS 上是否已出现该文件后再人工处理。";
+const PLAYLIST_TERMINAL_STATES = new Set([
+  "cancelled", "partial", "completed_with_issues",
+  "completed_bytes_reported", "reconciliation_required", "paused",
+]);
+const PLAYLIST_JOB_STATES = new Set([
+  "queued", "running", "cancelling", "cancelled", "partial",
+  "completed_with_issues", "completed_bytes_reported", "reconciliation_required", "paused",
+]);
+const PLAYLIST_ADVANCE_DISPOSITIONS = new Map([
+  ["completed", new Set(["continue", "abort"])],
+  ["commit_unknown", new Set(["freeze"])],
+  ["no_work", new Set(["continue"])],
+  ["paused", new Set(["abort"])],
+]);
+// Contract §5.2: a completed run may continue only for an exact persisted
+// outcome/reason/disposition triple. A contradictory tuple must stop the UI
+// loop before another advance POST. JSON tuple keys avoid delimiter collisions.
+const PLAYLIST_ADVANCE_RESULT_DISPOSITIONS = new Map([
+  [JSON.stringify(["published", "bytes_published"]), "continue"],
+  [JSON.stringify(["conflict", "destination_conflict"]), "continue"],
+  [JSON.stringify(["rejected", "service_unavailable"]), "continue"],
+  [JSON.stringify(["rejected", "no_quality_available"]), "continue"],
+  [JSON.stringify(["rejected", "quality_unverified"]), "continue"],
+  [JSON.stringify(["rejected", "quality_identity_mismatch"]), "continue"],
+  [JSON.stringify(["rejected", "trial_only"]), "continue"],
+  [JSON.stringify(["rejected", "download_target_untrusted"]), "continue"],
+  [JSON.stringify(["rejected", "download_failed"]), "continue"],
+  [JSON.stringify(["rejected", "integrity_mismatch"]), "continue"],
+  [JSON.stringify(["rejected", "invalid_audio"]), "continue"],
+  [JSON.stringify(["rejected", "tag_failed"]), "continue"],
+  [JSON.stringify(["failed", "disabled"]), "abort"],
+  [JSON.stringify(["failed", "config_invalid"]), "abort"],
+  [JSON.stringify(["failed", "busy"]), "abort"],
+  [JSON.stringify(["failed", "stage_unavailable"]), "abort"],
+  [JSON.stringify(["rejected", "invalid_target"]), "abort"],
+  [JSON.stringify(["commit_unknown", "commit_unknown"]), "freeze"],
+]);
+
+function playlistIsRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function playlistHasExactKeys(value, expected) {
+  if (!playlistIsRecord(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length === expected.length
+    && expected.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
+const PLAYLIST_DETAIL_LEGACY_KEYS = [
+  "status", "title", "artist", "album", "quality_actual", "quality_actual_status",
+  "format", "cover_status", "cover_embedded", "lyric_status",
+];
+const PLAYLIST_DETAIL_KEYS = PLAYLIST_DETAIL_LEGACY_KEYS.concat(["published_sha256", "published_size"]);
+const PLAYLIST_DETAIL_COVER_STATUSES = new Set([
+  "preserved", "embedded", "unavailable", "unsupported", "error",
+  "not_published", "not_attempted", "unknown",
+]);
+const PLAYLIST_DETAIL_LYRIC_STATUSES = new Set([
+  "published", "unavailable", "error", "conflict", "not_attempted", "unknown",
+]);
+
+function playlistDetailDetectionProbe(value) {
+  return value.replace(/[\p{Cf}\p{M}]/gu, "").normalize("NFKC");
+}
+
+function playlistHasUnsafeDetailText(value) {
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(value)) return true;
+  for (const character of value) {
+    const point = character.codePointAt(0);
+    if (point >= 0xd800 && point <= 0xdfff) return true;
+  }
+  const probe = playlistDetailDetectionProbe(value);
+  return /(?:https?:\/\/|ftp:\/\/|www\.)/i.test(probe)
+    || /(?:^|[^A-Za-z0-9_])(?:authorization|set-cookie|cookie|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|secret)\s*[:=]/i.test(probe);
+}
+
+function playlistHasAbsolutePathText(value) {
+  const pathProbe = playlistDetailDetectionProbe(value);
+  return /(^|[^A-Za-z0-9_.-])\/(?!\s)[^/\s]+(?:\s+[^/\s]+)*(?:\/[^/\s]+(?:\s+[^/\s]+)*)*/u.test(pathProbe)
+    || /^\s*\/(?!\s)[^/]+(?:\/[^/]*)?\s*$/u.test(pathProbe)
+    || /(?:^|[\s([{;,])(?:path|file|directory|folder|location|路径|文件路径|目录|位置)\s*[:=：]\s*\/(?!\s)[^/]+(?:\/[^/]*)*/iu.test(pathProbe)
+    || /(^|[^A-Za-z0-9_.-])\/(?:vol(?:ume)?\d+|home|users?|tmp|var|mnt|media|root|etc|opt|srv|proc|sys|dev|run|boot|data|storage|shares?|private|workspace|downloads?|documents?)(?:\/|$)/iu.test(pathProbe)
+    || /(^|[^A-Za-z0-9_])[a-z]:[\\/][^\r\n]*/iu.test(pathProbe)
+    || /(^|[^\\/])(?:\\\\|\/\/)[^\\/\s]+[\\/][^\\/\s]+/u.test(pathProbe);
+}
+
+function playlistValidPositionDetail(detail) {
+  const legacy = playlistHasExactKeys(detail, PLAYLIST_DETAIL_LEGACY_KEYS);
+  const hasFileEvidence = playlistHasExactKeys(detail, PLAYLIST_DETAIL_KEYS);
+  if ((!legacy && !hasFileEvidence) || detail.status !== "published") return false;
+  for (const key of ["title", "artist", "album"]) {
+    if (typeof detail[key] !== "string" || detail[key].length > 512) {
+      return false;
+    }
+  }
+  if (detail.quality_actual_status === "reported") {
+    if (typeof detail.quality_actual !== "string"
+        || !/^[a-z0-9][a-z0-9._-]{0,63}$/.test(detail.quality_actual)) return false;
+  } else if (detail.quality_actual_status !== "unknown" || detail.quality_actual !== "") {
+    return false;
+  }
+  if (hasFileEvidence && (typeof detail.published_sha256 !== "string"
+      || !/^[0-9a-f]{64}$/.test(detail.published_sha256)
+      || !Number.isSafeInteger(detail.published_size) || detail.published_size <= 0)) return false;
+  return ["flac", "mp3", "unknown"].includes(detail.format)
+    && PLAYLIST_DETAIL_COVER_STATUSES.has(detail.cover_status)
+    && (detail.cover_embedded === null || typeof detail.cover_embedded === "boolean")
+    && PLAYLIST_DETAIL_LYRIC_STATUSES.has(detail.lyric_status);
+}
+
+function playlistValidPositionRows(positions) {
+  if (!Array.isArray(positions)) return false;
+  for (let index = 0; index < positions.length; index += 1) {
+    const row = positions[index];
+    if (!playlistHasExactKeys(row, [
+      "position", "source_id", "state", "reason", "reason_message", "cleanup_pending", "detail",
+    ]) || row.position !== index + 1 || !Number.isInteger(row.position)
+        || (row.source_id !== null && (typeof row.source_id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(row.source_id)))
+        || !PLAYLIST_POSITION_LABELS[row.state]
+        || (row.reason !== null && (typeof row.reason !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(row.reason)))
+        || typeof row.reason_message !== "string"
+        || typeof row.cleanup_pending !== "boolean"
+        || (row.detail !== null && (!playlistValidPositionDetail(row.detail) || row.state !== "published"))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function playlistIsFixedBusyResponse(response) {
+  if (!playlistHasExactKeys(response, ["status", "ok", "body"])
+      || response.status !== 409 || response.ok !== false) return false;
+  const body = response.body;
+  if (!playlistHasExactKeys(body, ["ok", "code", "message", "data"])
+      || body.ok !== false || body.code !== "busy"
+      || body.message !== PLAYLIST_CODE_MESSAGES.busy) return false;
+  return playlistHasExactKeys(body.data, []);
+}
+
+function playlistValidAdvanceResponse(response, expectedJobId) {
+  if (!response || response.status !== 200 || response.ok !== true) return false;
+  const body = response.body;
+  if (!playlistIsRecord(body) || body.ok !== true || body.code !== "ok"
+      || !playlistIsRecord(body.data)) return false;
+  const run = body.data.run;
+  const job = body.data.job;
+  if (!playlistIsRecord(run) || !playlistIsRecord(job)
+      || job.job_id !== expectedJobId || !PLAYLIST_JOB_STATES.has(job.state)) return false;
+  const allowedDispositions = PLAYLIST_ADVANCE_DISPOSITIONS.get(run.status);
+  if (!allowedDispositions || !allowedDispositions.has(run.disposition)) return false;
+  const runKeys = ["detail", "disposition", "outcome", "position", "reason", "status"];
+  if (Object.keys(run).length !== runKeys.length || runKeys.some((key) => !Object.prototype.hasOwnProperty.call(run, key))) {
+    return false;
+  }
+  if (run.position !== null && (!Number.isInteger(run.position) || run.position < 1)) return false;
+  if (run.outcome !== null && typeof run.outcome !== "string") return false;
+  if (run.reason !== null && typeof run.reason !== "string") return false;
+  if (run.detail !== null && !playlistValidPositionDetail(run.detail)) return false;
+  if (run.detail !== null && (run.outcome !== "published" || run.reason !== "bytes_published")) return false;
+  if (run.status === "completed") {
+    if (run.position === null || typeof run.outcome !== "string" || typeof run.reason !== "string") return false;
+    return PLAYLIST_ADVANCE_RESULT_DISPOSITIONS.get(JSON.stringify([run.outcome, run.reason]))
+      === run.disposition;
+  }
+  if (run.status === "commit_unknown") {
+    return run.position !== null && run.outcome === "commit_unknown" && run.reason === "commit_unknown"
+      && PLAYLIST_ADVANCE_RESULT_DISPOSITIONS.get(JSON.stringify([run.outcome, run.reason]))
+        === run.disposition;
+  }
+  return run.position === null && run.outcome === null && run.reason === null && run.detail === null;
+}
+
+// §3.9.1 固定 code → 固定中文（与网关逐字一致）。未登记的 code 一律回落 internal。
+const PLAYLIST_CODE_MESSAGES = {
+  ok: "",
+  invalid_request: "请求无效",
+  invalid_playlist_id: "歌单 ID 必须是正整数",
+  invalid_fingerprint: "快照指纹无效",
+  invalid_idempotency_key: "幂等键无效",
+  not_found: "任务不存在",
+  forbidden: "仅管理员可执行手动保存",
+  disabled: "手动保存未启用",
+  playlist_disabled: "整歌单保存未启用",
+  not_logged_in: "网易云账号未登录",
+  config_invalid: "手动保存配置无效",
+  playlist_unavailable: "音乐服务不可用",
+  playlist_unsupported: "该歌单不支持可验证快照",
+  playlist_too_large: "歌单成员超过 1000 个",
+  manifest_incomplete: "歌单成员清单不完整",
+  source_changed: "歌单在确认后发生变化，请重新读取",
+  source_artifact_mismatch: "音乐服务版本与固定证据不一致",
+  idempotency_conflict: "幂等键已用于不同清单",
+  capacity_exceeded: "任务账本容量已满",
+  ledger_unavailable: "任务账本不可用",
+  busy: "已有保存任务进行中",
+  completion_unknown: "任务结果写入失败，需人工核对",
+  stale_completion: "迟到的执行结果未覆盖记录",
+  timeout: "保存超时",
+  internal: "内部错误",
+};
+
+// §6.2 位置状态固定中文
+const PLAYLIST_POSITION_LABELS = {
+  queued: "等待",
+  running: "保存中",
+  published: "已发布",
+  published_cleanup_pending: "已发布（暂存待清理）",
+  conflict: "已存在（未覆盖）",
+  cancelled: "已取消",
+  rejected: "未保存",
+  failed: "失败",
+  commit_unknown: "结果未知",
+  unknown: "状态未知",
+};
+
+// §6.2 位置 reason 固定中文（用于推进响应的 run.reason；位置列表用服务端 reason_message）
+const PLAYLIST_REASON_MESSAGES = {
+  bytes_published: "已发布",
+  destination_conflict: "目标已存在同名文件，未覆盖",
+  cancelled_before_publish: "已取消（未执行）",
+  commit_unknown: "执行结果未知，需要人工对账",
+  stage_unavailable: "暂存不可用",
+  staging_failed: "暂存不可用",
+  cancel_check_failed: "取消检查失败（按已取消处理）",
+  disabled: "手动保存未启用",
+  config_invalid: "手动保存配置无效",
+  busy: "已有保存任务进行中",
+  service_unavailable: "音乐服务不可用",
+  no_quality_available: "没有可用的音质",
+  quality_unverified: "音质响应无法核验",
+  quality_identity_mismatch: "无法确认音质响应所属曲目",
+  trial_only: "仅取得试听片段，未保存",
+  download_target_untrusted: "下载目标未通过安全校验",
+  download_failed: "下载失败",
+  integrity_mismatch: "文件校验不一致",
+  invalid_audio: "音频文件无效",
+  tag_failed: "写入标签失败",
+  invalid_target: "输入无效，未执行",
+};
+
+const playlistState = {
+  enabled: false,          // 整歌单开关（GET playlists 成功即开启）
+  loaded: false,
+  disabledCode: "",
+  playlists: [],
+  selectedId: 0,
+  snapshot: null,          // {playlist_id, source_fingerprint, track_count, ...}
+  jobId: "",
+  job: null,
+  positions: [],
+  running: false,          // 推进循环在跑（串行守卫）
+  batchRunning: false,     // 勾选批量单曲下载在跑
+  stopRequested: false,
+  terminal: false,
+  message: "",
+  storageAvailable: true,
+  previewTracks: [],
+  previewTotal: 0,
+  previewTruncated: false,
+  allSelected: false,
+};
+
+function playlistSleep(ms) {
+  // 测试替换点：测试用可控计时桩替换本函数（不真 sleep）
+  return new Promise((resolve) => { setTimeout(resolve, ms); });
+}
+
+function playlistBackoffDelay(attempt) {
+  const index = Number.isInteger(attempt) && attempt > 0 ? attempt : 0;
+  const delay = PLAYLIST_BACKOFF_BASE_MS * Math.pow(2, index);
+  return Math.min(PLAYLIST_BACKOFF_MAX_MS, delay);
+}
+
+function playlistJobMessage(body, fallback) {
+  const code = body && typeof body.code === "string" ? body.code : "";
+  if (Object.prototype.hasOwnProperty.call(PLAYLIST_CODE_MESSAGES, code)) {
+    return PLAYLIST_CODE_MESSAGES[code];
+  }
+  // §6.3：未知码 → internal 文案，绝不回显服务端 message/异常文本
+  return fallback || PLAYLIST_CODE_MESSAGES.internal;
+}
+
+function playlistReasonMessage(reason) {
+  if (typeof reason !== "string" || !reason) return "";
+  if (Object.prototype.hasOwnProperty.call(PLAYLIST_REASON_MESSAGES, reason)) {
+    return PLAYLIST_REASON_MESSAGES[reason];
+  }
+  return "未保存（原因未登记）";  // §6.2 固定兜底
+}
+
+function playlistJobStateText(job) {
+  const state = job && typeof job.state === "string" ? job.state : "unknown";
+  const total = Number.isInteger(job && job.positions_total) && job.positions_total > 0 ? job.positions_total : 0;
+  switch (state) {
+    case "queued": return total > 0 ? "等待开始（共 " + total + " 首）" : "等待开始";
+    case "running": return "正在保存…";
+    case "cancelling": return "正在取消…（当前这首会跑完）";
+    case "cancelled": return "已取消";
+    case "partial": return "部分完成（有失败项）";
+    case "completed_with_issues": return "已完成但有失败项";
+    case "completed_bytes_reported": return "已完成（仅表示字节已发布，不表示可播放/已入库）";
+    case "reconciliation_required": return "需要对账：存在结果未知的位置";
+    case "paused": return "已暂停：前一位置要求停止，需人工处理";
+    default: return "状态未知";
+  }
+}
+
+function playlistProgressText(job) {
+  const counts = job && job.counts && typeof job.counts === "object" ? job.counts : {};
+  const count = (key) => (Number.isInteger(counts[key]) && counts[key] > 0 ? counts[key] : 0);
+  const published = count("published") + count("published_cleanup_pending");
+  const conflict = count("conflict");
+  const failed = count("failed") + count("rejected");
+  // ``commit_unknown`` 是"结果未知"，不是失败：单独计数，避免与冻结语义混淆。
+  const unknown = count("commit_unknown");
+  const queued = count("queued");
+  const running = count("running");
+  const cancelled = count("cancelled");
+  let total = Number.isInteger(job && job.positions_total) && job.positions_total > 0 ? job.positions_total : 0;
+  if (!total) total = published + conflict + failed + queued + running + cancelled;
+  const processed = Math.max(0, total - queued - running);
+  let text = "已处理 " + processed + "/" + total
+    + "：已发布 " + published + " · 已存在 " + conflict
+    + " · 失败 " + failed + " · 未执行 " + queued;
+  if (running > 0) text += " · 保存中 " + running;
+  if (unknown > 0) text += " · 结果未知 " + unknown;
+  if (cancelled > 0) text += " · 已取消 " + cancelled;
+  return text;
+}
+
+function playlistRenderPositions(positions) {
+  const rows = Array.isArray(positions) ? positions : [];
+  if (!rows.length) return "";
+  const seen = new Map();
+  rows.forEach((row) => {
+    const sourceId = row && typeof row.source_id === "string" ? row.source_id : "";
+    if (sourceId) seen.set(sourceId, (seen.get(sourceId) || 0) + 1);
+  });
+  return rows.map((row, index) => {
+    const raw = row && typeof row === "object" ? row : {};
+    const position = Number.isInteger(raw.position) && raw.position > 0 ? raw.position : index + 1;
+    const state = typeof raw.state === "string" ? raw.state : "unknown";
+    const stateText = PLAYLIST_POSITION_LABELS[state] || "状态未知";
+    const reason = typeof raw.reason_message === "string" ? raw.reason_message : "";
+    const sourceId = typeof raw.source_id === "string" ? raw.source_id : "";
+    const duplicate = sourceId && (seen.get(sourceId) || 0) > 1;
+    // §6.3：所有来自服务端的字符串统一 escapeHtml
+    const metaParts = [reason, sourceId, duplicate ? "重复位置" : ""]
+      .filter((part) => typeof part === "string" && part)
+      .map((part) => escapeHtml(part));
+    if (playlistValidPositionDetail(raw.detail)) {
+      const detail = raw.detail;
+      const safeDetailText = (value) => playlistHasUnsafeDetailText(value)
+        || playlistHasAbsolutePathText(value) ? "" : value;
+      metaParts.push("曲名 " + escapeHtml(safeDetailText(detail.title) || "未知"));
+      metaParts.push("歌手 " + escapeHtml(safeDetailText(detail.artist) || "未知"));
+      metaParts.push("专辑 " + escapeHtml(safeDetailText(detail.album) || "未知"));
+      metaParts.push("音质 " + escapeHtml(
+        detail.quality_actual_status === "reported" ? detail.quality_actual : "未知",
+      ));
+      metaParts.push("格式 " + escapeHtml({ flac: "FLAC", mp3: "MP3", unknown: "未知" }[detail.format]));
+      const coverLabel = {
+        preserved: "已保留", embedded: "已写入", unavailable: "未获取",
+        unsupported: "格式不支持", error: "写入失败", not_published: "未发布",
+        not_attempted: "未尝试", unknown: "未知",
+      }[detail.cover_status] || "未知";
+      const embeddedLabel = detail.cover_embedded === true ? "已内嵌"
+        : detail.cover_embedded === false ? "未内嵌" : "内嵌状态未知";
+      metaParts.push("封面 " + escapeHtml(coverLabel + "，" + embeddedLabel));
+      const lyricLabel = {
+        published: "已保存", unavailable: "未获取", error: "保存失败",
+        conflict: "同名冲突", not_attempted: "未尝试", unknown: "未知",
+      }[detail.lyric_status] || "未知";
+      metaParts.push("歌词 " + escapeHtml(lyricLabel));
+      if (Object.prototype.hasOwnProperty.call(detail, "published_sha256")) {
+        metaParts.push("已提交字节 " + escapeHtml(String(detail.published_size)) + " B · SHA-256 "
+          + escapeHtml(detail.published_sha256));
+      } else {
+        metaParts.push("已提交字节指纹未知");
+      }
+    }
+    return '<div class="lx-item"><div class="lx-item-main">'
+      + '<div class="lx-item-header"><span class="lx-item-name">'
+      + escapeHtml("#" + position + " " + stateText) + "</span></div>"
+      + '<div class="lx-item-url">' + metaParts.join(" · ") + "</div>"
+      + "</div></div>";
+  }).join("");
+}
+
+function playlistParseInputId(rawValue) {
+  if (typeof rawValue !== "string") return "";
+  const trimmed = rawValue.trim();
+  if (!trimmed) return "";
+  let digits = "";
+  if (/^[1-9][0-9]{0,18}$/.test(trimmed)) {
+    digits = trimmed;
+  } else {
+    const idParam = trimmed.match(/[?&#/]id=([1-9][0-9]{0,18})(?:[&#/]|$)/i);
+    const pathParam = trimmed.match(/\/playlist\/([1-9][0-9]{0,18})(?:[?#/]|$)/i);
+    digits = (idParam && idParam[1]) || (pathParam && pathParam[1]) || "";
+  }
+  if (!digits) return "";
+  try {
+    const big = BigInt(digits);
+    if (big < 1n || big > 9223372036854775807n) return "";
+  } catch (_) {
+    return "";
+  }
+  return digits;
+}
+
+function playlistResolvedIdText() {
+  const customInput = $("#playlist-custom-input");
+  const customRaw = customInput && typeof customInput.value === "string" ? customInput.value.trim() : "";
+  if (customRaw) {
+    return playlistParseInputId(customRaw);
+  }
+  return Number.isInteger(playlistState.selectedId) && playlistState.selectedId > 0
+    ? String(playlistState.selectedId)
+    : "";
+}
+
+function playlistUpdateButtons() {
+  const enabled = playlistState.enabled === true;
+  const busy = playlistState.running === true || playlistState.batchRunning === true;
+  const job = playlistState.job;
+  const state = job && typeof job.state === "string" ? job.state : "";
+  const blockedForStart = state === "reconciliation_required" || state === "cancelling"
+    || state === "paused" || state === "running";
+  const resolvedId = playlistResolvedIdText();
+  const select = $("#playlist-select");
+  if (select) select.disabled = !enabled || busy;
+  const customInput = $("#playlist-custom-input");
+  if (customInput) customInput.disabled = !enabled || busy;
+  const loadTracksBtn = $("#playlist-load-tracks-btn");
+  if (loadTracksBtn) loadTracksBtn.disabled = !enabled || busy || !resolvedId;
+  const refreshBtn = $("#playlist-refresh-btn");
+  if (refreshBtn) refreshBtn.disabled = !enabled || busy;
+  const snapshotBtn = $("#playlist-snapshot-btn");
+  if (snapshotBtn) {
+    snapshotBtn.disabled = !enabled || busy || !resolvedId;
+  }
+  const startBtn = $("#playlist-start-btn");
+  if (startBtn) {
+    const canStart = enabled && !busy && !blockedForStart
+      && !!playlistState.snapshot && playlistState.snapshot.enumeration_complete === true;
+    startBtn.disabled = !canStart;
+  }
+  const stopBtn = $("#playlist-stop-btn");
+  if (stopBtn) stopBtn.disabled = playlistState.running !== true;
+  const cancelBtn = $("#playlist-cancel-btn");
+  if (cancelBtn) {
+    // §3.8：reconciliation_required 保留取消；cancelling 不再可取消
+    const canCancel = enabled && !!job
+      && (state === "queued" || state === "running"
+          || state === "reconciliation_required" || state === "paused");
+    cancelBtn.disabled = !canCancel;
+  }
+  const hasTracks = Array.isArray(playlistState.previewTracks) && playlistState.previewTracks.length > 0;
+  const selAllBtn = $("#playlist-tracks-select-all-btn");
+  if (selAllBtn) selAllBtn.disabled = !enabled || busy || !hasTracks;
+  const selPlayBtn = $("#playlist-tracks-select-playable-btn");
+  if (selPlayBtn) selPlayBtn.disabled = !enabled || busy || !hasTracks;
+  const batchSaveBtn = $("#playlist-tracks-save-btn");
+  if (batchSaveBtn) batchSaveBtn.disabled = !enabled || busy || !hasTracks;
+  // 推进中禁用整歌单开关，避免任务运行期改配置
+  renderPlaylistToggle();
+}
+
+function playlistSetSnapshotStatus(text) {
+  const el = $("#playlist-snapshot-status");
+  if (el) el.textContent = typeof text === "string" ? text : "";
+}
+
+function playlistRenderJob() {
+  const panel = $("#playlist-job-panel");
+  if (!panel) return;
+  const job = playlistState.job;
+  if (!job) {
+    panel.hidden = true;
+    // 隐藏面板的同时清空旧渲染，避免刷新失败后 DOM 里残留过期进度。
+    const staleList = $("#playlist-positions");
+    if (staleList) staleList.innerHTML = "";
+    playlistUpdateButtons();
+    return;
+  }
+  panel.hidden = false;
+  const stateEl = $("#playlist-job-state");
+  if (stateEl) stateEl.textContent = "任务状态：" + playlistJobStateText(job);
+  const progressEl = $("#playlist-progress");
+  if (progressEl) progressEl.textContent = playlistProgressText(job);
+  const messageEl = $("#playlist-run-message");
+  if (messageEl) messageEl.textContent = playlistState.message || "";
+  const banner = $("#playlist-reconcile-banner");
+  if (banner) {
+    const reconcile = job.state === "reconciliation_required"
+      || (playlistState.positions || []).some((row) => row && row.state === "commit_unknown");
+    banner.textContent = PLAYLIST_RECONCILE_TEXT;
+    banner.hidden = !reconcile;
+  }
+  const list = $("#playlist-positions");
+  if (list) list.innerHTML = playlistRenderPositions(playlistState.positions);
+  playlistUpdateButtons();
+}
+
+function playlistRenderOptions() {
+  const select = $("#playlist-select");
+  const rows = Array.isArray(playlistState.playlists)
+    ? playlistState.playlists.slice(0, PLAYLIST_MAX_OPTIONS)
+    : [];
+  const options = [];
+  rows.forEach((row) => {
+    const playlistId = row && row.playlist_id;
+    if (!Number.isInteger(playlistId) || playlistId <= 0) return;
+    const name = row && typeof row.name === "string" && row.name ? row.name : "未命名歌单";
+    const trackCount = row && Number.isInteger(row.track_count) && row.track_count >= 0
+      ? row.track_count : 0;
+    options.push('<option value="' + playlistId + '">'
+      + escapeHtml(name) + "（" + trackCount + " 首）</option>");
+  });
+  if (select) {
+    select.innerHTML = options.length ? options.join("") : '<option value="">没有可选歌单</option>';
+  }
+  const ids = rows.filter((row) => Number.isInteger(row && row.playlist_id) && row.playlist_id > 0)
+    .map((row) => row.playlist_id);
+  if (ids.indexOf(playlistState.selectedId) < 0) {
+    playlistState.selectedId = ids.length ? ids[0] : 0;
+    playlistState.snapshot = null;
+    playlistSetSnapshotStatus("");
+  }
+  if (select && playlistState.selectedId > 0) select.value = String(playlistState.selectedId);
+}
+
+/* localStorage 读取/写入全部 try/catch：隐私模式/配额/无存储时降级为会话内状态（§6.5.4） */
+function playlistStorage() {
+  try {
+    const store = typeof globalThis !== "undefined" ? globalThis.localStorage : undefined;
+    if (!store || typeof store.getItem !== "function" || typeof store.setItem !== "function") return null;
+    return store;
+  } catch (_) {
+    return null;
+  }
+}
+
+function playlistReadStoredJob() {
+  try {
+    const store = playlistStorage();
+    if (!store) { playlistState.storageAvailable = false; return null; }
+    playlistState.storageAvailable = true;
+    const raw = store.getItem(PLAYLIST_JOB_STORAGE_KEY);
+    if (typeof raw !== "string" || !raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const jobId = typeof parsed.job_id === "string" ? parsed.job_id : "";
+    const playlistId = parsed.playlist_id;
+    if (!PLAYLIST_JOB_ID_RE.test(jobId)) return null;
+    if (!Number.isInteger(playlistId) || playlistId <= 0) return null;
+    return {
+      job_id: jobId,
+      playlist_id: playlistId,
+      source_fingerprint: typeof parsed.source_fingerprint === "string" ? parsed.source_fingerprint : "",
+      manifest_sha256: typeof parsed.manifest_sha256 === "string" ? parsed.manifest_sha256 : "",
+    };
+  } catch (_) {
+    playlistState.storageAvailable = false;
+    return null;
+  }
+}
+
+function playlistStoreJob() {
+  const jobId = playlistState.jobId;
+  const snapshot = playlistState.snapshot;
+  if (!jobId || !PLAYLIST_JOB_ID_RE.test(jobId)) return false;
+  try {
+    const store = playlistStorage();
+    if (!store) { playlistState.storageAvailable = false; return false; }
+    store.setItem(PLAYLIST_JOB_STORAGE_KEY, JSON.stringify({
+      playlist_id: snapshot && Number.isInteger(snapshot.playlist_id) ? snapshot.playlist_id : 0,
+      job_id: jobId,
+      source_fingerprint: snapshot && typeof snapshot.source_fingerprint === "string"
+        ? snapshot.source_fingerprint : "",
+      manifest_sha256: playlistState.job && typeof playlistState.job.manifest_sha256 === "string"
+        ? playlistState.job.manifest_sha256 : "",
+    }));
+    playlistState.storageAvailable = true;
+    return true;
+  } catch (_) {
+    playlistState.storageAvailable = false;
+    return false;
+  }
+}
+
+function playlistClearStoredJob() {
+  try {
+    const store = playlistStorage();
+    if (store && typeof store.removeItem === "function") store.removeItem(PLAYLIST_JOB_STORAGE_KEY);
+  } catch (_) { /* 存储不可用：忽略，会话内状态仍然有效 */ }
+}
+
+function playlistDisabledText(code, response) {
+  if (code === "playlist_disabled") {
+    if (configSchema && configSchema.FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED) {
+      // 新后端已把开关暴露到管理页：给用户可执行的下一步，而不是开发者口吻的 .env 指引
+      return "整歌单保存未开启，可在本页上方的开关开启（保存后立即生效，无需重启代理）。";
+    }
+    // 旧后端没有页内开关，只能改 .env，保留可执行指引
+    return "整歌单保存未开启：当前管理页不支持页内开关，请在 .env 设置 FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED=true 后重启代理。";
+  }
+  if (code === "disabled") {
+    return "手动保存未启用：请先开启单曲手动保存。";
+  }
+  if (code === "not_logged_in") {
+    return "网易云账号未登录：请先在「账号」里扫码登录后再使用整歌单保存。";
+  }
+  if (code === "forbidden") return "仅管理员可执行手动保存：请通过飞牛桌面打开管理台。";
+  const status = response && Number.isInteger(response.status) ? response.status : 0;
+  if (status === 501 || status === 503) {
+    return "扩展服务正在启动，请稍后刷新页面。";
+  }
+  return "无法读取整歌单保存状态（HTTP " + status + "）："
+    + playlistJobMessage(response && response.body, "服务不可用") + "。";
+}
+
+/* ------------------------------------------------------ 整歌单保存开关 */
+/* 后端 SCHEMA 暴露 FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED 后，在「手动保存歌单」
+ * 卡片顶部注入开关（index.html 未预置该元素）。宿主网关每次请求都重读 .env，
+ * 因此保存后立即生效，无需重启代理。旧后端没有该键时不注入，保持只读提示。 */
+let playlistToggleSaving = false;
+
+function playlistToggleSupported() {
+  return Boolean(configSchema && configSchema.FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED);
+}
+
+function ensurePlaylistToggle() {
+  let toggle = $("#manual-save-playlist-toggle");
+  if (toggle && toggle._fnmusicInjected) return toggle;
+  if (!playlistToggleSupported()) return toggle;
+  const statusEl = $("#playlist-status");
+  const host = statusEl && statusEl.parentNode;
+  if (!host || typeof document.createElement !== "function"
+      || typeof host.insertBefore !== "function") {
+    return toggle;  // 测试桩/旧页面：无法注入时只操作已存在元素
+  }
+  const row = document.createElement("label");
+  row.className = "switch-row";
+  row.id = "manual-save-playlist-row";
+  const label = document.createElement("span");
+  label.textContent = "整歌单保存";
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.id = "manual-save-playlist-toggle";
+  row.appendChild(label);
+  row.appendChild(input);
+  host.insertBefore(row, statusEl);
+  input.addEventListener("change", () => { void savePlaylistToggle(input.checked); });
+  input._fnmusicInjected = true;
+  return input;
+}
+
+function renderPlaylistToggle() {
+  const supported = playlistToggleSupported();
+  const row = $("#manual-save-playlist-row");
+  // .switch-row 自带 display:flex，会压过 [hidden]，用内联 display 控制显隐
+  if (row) row.style.display = supported ? "" : "none";
+  if (!supported) return false;
+  const toggle = ensurePlaylistToggle();
+  const enabled = String(configValues.FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED || "false")
+    .trim().toLowerCase() === "true";
+  if (toggle) {
+    toggle.checked = enabled;
+    toggle.disabled = playlistToggleSaving || playlistState.running === true;
+  }
+  return true;
+}
+
+async function savePlaylistToggle(enabled) {
+  if (playlistToggleSaving || !playlistToggleSupported()) return false;
+  playlistToggleSaving = true;
+  const toggle = $("#manual-save-playlist-toggle");
+  if (toggle) toggle.disabled = true;
+  try {
+    const result = await api("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ values: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: enabled } }),
+    });
+    configValues = Object.assign({}, configValues, {
+      FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: enabled ? "true" : "false",
+    });
+    const changed = Array.isArray(result && result.changed) && result.changed.length > 0;
+    toast(changed ? (enabled ? "整歌单保存已开启，已即时生效" : "整歌单保存已关闭")
+      : "整歌单保存开关状态未变化", changed ? "ok" : "");
+    // 立即刷新歌单卡片状态，让开关状态即时反映到该卡片（刷新失败不影响保存结果）
+    try { await loadPlaylistSaveStatus(); } catch (_) { /* 卡片独立降级 */ }
+    return true;
+  } catch (exc) {
+    if (toggle) toggle.checked = !enabled;
+    toast("保存整歌单保存开关失败：" + (exc && exc.message ? exc.message : "网络错误"), "fail");
+    return false;
+  } finally {
+    playlistToggleSaving = false;
+    renderPlaylistToggle();
+  }
+}
+
+async function loadPlaylistSaveStatus() {
+  const statusEl = $("#playlist-status");
+  const wasEnabled = playlistState.enabled;
+  playlistState.loaded = true;
+  // 开关状态先与配置同步（旧后端无该键时保持隐藏）
+  renderPlaylistToggle();
+  // 单曲开关关闭时不得发起任何 playlist 请求（§6.3 禁用守卫 6）
+  if (!saveState.enabled) {
+    playlistState.enabled = false;
+    playlistState.playlists = [];
+    playlistState.disabledCode = "disabled";
+    if (wasEnabled) { playlistState.job = null; playlistState.positions = []; playlistState.jobId = ""; }
+    if (statusEl) statusEl.textContent = "整歌单保存不可用：单曲手动保存未启用。";
+    playlistClearPreview();
+    playlistRenderOptions();
+    playlistRenderJob();
+    playlistUpdateButtons();
+    renderPlaylistToggle();
+    return false;
+  }
+  playlistState.enabled = false;
+  playlistState.disabledCode = "";
+  if (statusEl) statusEl.textContent = "正在读取整歌单保存状态…";
+  playlistUpdateButtons();
+  let response;
+  try {
+    response = await manualSaveApi(PLAYLIST_API + "/playlists");
+  } catch (_) {
+    if (statusEl) statusEl.textContent = "读取整歌单保存状态失败：网络错误，请稍后重试。";
+    // 失败时清掉可能残留的旧任务面板，避免显示过期进度（按钮由 updateButtons 禁用）。
+    playlistState.jobId = "";
+    playlistState.job = null;
+    playlistState.positions = [];
+    playlistState.message = "";
+    playlistState.terminal = false;
+    playlistClearPreview();
+    playlistRenderJob();
+    playlistUpdateButtons();
+    return false;
+  }
+  const body = (response && response.body) || {};
+  const data = (body && body.data) || {};
+  if (response && response.ok === true && body.ok === true && Array.isArray(data.playlists)) {
+    playlistState.enabled = true;
+    playlistState.disabledCode = "";
+    playlistState.playlists = data.playlists.slice(0, PLAYLIST_MAX_OPTIONS);
+    if (statusEl) {
+      statusEl.textContent = "整歌单保存已启用；共 " + playlistState.playlists.length
+        + " 张歌单（最多显示 100 张）。";
+    }
+    playlistRenderOptions();
+    playlistUpdateButtons();
+    renderPlaylistToggle();
+    await playlistResumeFromStorage();  // §6.5 路径 1：localStorage 恢复
+    return true;
+  }
+  playlistState.playlists = [];
+  playlistState.disabledCode = body && typeof body.code === "string" ? body.code : "";
+  if (statusEl) statusEl.textContent = playlistDisabledText(playlistState.disabledCode, response);
+  playlistRenderOptions();
+  playlistRenderJob();
+  playlistUpdateButtons();
+  renderPlaylistToggle();
+  return false;
+}
+
+function playlistClearPreview() {
+  playlistState.previewTracks = [];
+  playlistState.previewTotal = 0;
+  playlistState.previewTruncated = false;
+  playlistState.allSelected = false;
+  const panel = $("#playlist-tracks-panel");
+  if (panel) panel.hidden = true;
+  const summary = $("#playlist-tracks-summary");
+  if (summary) summary.textContent = "";
+  const batchStatus = $("#playlist-tracks-batch-status");
+  if (batchStatus) batchStatus.textContent = "";
+  const listEl = $("#playlist-tracks-list");
+  if (listEl) listEl.innerHTML = "";
+}
+
+function playlistSelectPlaylist(value) {
+  const playlistId = Number(value);
+  playlistState.selectedId = Number.isInteger(playlistId) && playlistId > 0 ? playlistId : 0;
+  playlistState.snapshot = null;
+  playlistSetSnapshotStatus("");
+  playlistClearPreview();
+  playlistUpdateButtons();
+}
+
+async function playlistReadSnapshot() {
+  if (!playlistState.enabled) return false;
+  const resolvedIdText = playlistResolvedIdText();
+  const customInput = $("#playlist-custom-input");
+  const hasRawCustom = customInput && typeof customInput.value === "string" && customInput.value.trim();
+  if (hasRawCustom && !resolvedIdText) {
+    playlistSetSnapshotStatus("无法识别歌单链接或 ID，请输入网易云歌单链接或正整数 ID。");
+    return false;
+  }
+  const playlistId = resolvedIdText ? Number(resolvedIdText) : 0;
+  if (!resolvedIdText || !Number.isInteger(playlistId) || playlistId <= 0) {
+    playlistSetSnapshotStatus("请先选择歌单或输入歌单链接/ID。");
+    return false;
+  }
+  playlistState.selectedId = playlistId;
+  playlistState.snapshot = null;
+  playlistSetSnapshotStatus("正在读取歌单清单…");
+  playlistUpdateButtons();
+  let response;
+  try {
+    response = await manualSaveApi(PLAYLIST_API + "/snapshot?playlist_id=" + encodeURIComponent(resolvedIdText));
+  } catch (_) {
+    playlistSetSnapshotStatus("读取清单失败：网络错误，请稍后重试；不能创建保存任务。");
+    playlistUpdateButtons();
+    return false;
+  }
+  const body = (response && response.body) || {};
+  const data = (body && body.data) || {};
+  const complete = response && response.ok === true && body.ok === true
+    && data.enumeration_complete === true
+    && typeof data.source_fingerprint === "string"
+    && PLAYLIST_FINGERPRINT_RE.test(data.source_fingerprint);
+  if (complete) {
+    const trackCount = Number.isInteger(data.track_count) && data.track_count >= 0 ? data.track_count : 0;
+    const positionCount = Number.isInteger(data.position_count) && data.position_count >= 0
+      ? data.position_count : 0;
+    const duplicate = Number.isInteger(data.duplicate_position_count) && data.duplicate_position_count > 0
+      ? data.duplicate_position_count : 0;
+    playlistState.snapshot = {
+      playlist_id: playlistId,
+      source_fingerprint: data.source_fingerprint,
+      track_count: trackCount,
+      position_count: positionCount,
+      duplicate_position_count: duplicate,
+      enumeration_complete: true,
+    };
+    playlistSetSnapshotStatus("共 " + trackCount + " 首（含 " + duplicate + " 个重复位置），可以开始保存。");
+    playlistUpdateButtons();
+    return true;
+  }
+  if (body && body.code === "playlist_too_large") {
+    playlistSetSnapshotStatus(playlistJobMessage(body, "歌单成员超过 1000 个") + "（可点击「展开曲目」分批勾选保存）；不能创建保存任务。");
+    playlistUpdateButtons();
+    return false;
+  }
+  // 不完整/失败：固定文案 + 不进入可创建状态（snapshot 保持 null → 开始按钮 disabled）
+  const sourceCode = data && typeof data.source_error_code === "string" && data.source_error_code
+    ? "（" + escapeHtml(data.source_error_code) + "）" : "";
+  const prefix = data && data.enumeration_complete === false
+    ? "歌单成员清单不完整" + sourceCode
+    : "读取清单失败：" + playlistJobMessage(body, "服务不可用");
+  playlistSetSnapshotStatus(prefix + "；不能创建保存任务。");
+  playlistUpdateButtons();
+  return false;
+}
+
+function playlistRenderTracksPanel(tracks, total, truncated) {
+  const panel = $("#playlist-tracks-panel");
+  const summaryEl = $("#playlist-tracks-summary");
+  const listEl = $("#playlist-tracks-list");
+  const batchStatusEl = $("#playlist-tracks-batch-status");
+  if (batchStatusEl) batchStatusEl.textContent = "";
+  if (panel) panel.hidden = false;
+  const vipCount = tracks.filter((t) => t && t.playable_status === "vip_required").length;
+  const unavailableCount = tracks.filter(
+    (t) => t && ["paid_album", "copyright", "trial", "unavailable"].includes(t.playable_status)
+  ).length;
+  const summaryParts = ["已展开 " + tracks.length + " 首"];
+  if (total > tracks.length || truncated) {
+    summaryParts.push("原歌单共 " + total + " 首，当前预览与单批上限为 1000 首");
+  }
+  if (vipCount > 0) summaryParts.push("其中 " + vipCount + " 首需黑胶VIP");
+  if (unavailableCount > 0) summaryParts.push(unavailableCount + " 首受限/仅试听");
+  if (summaryEl) summaryEl.textContent = summaryParts.join(" · ");
+  if (!listEl) return;
+  if (!tracks.length) {
+    listEl.innerHTML = '<span class="muted pad">歌单暂无曲目</span>';
+    return;
+  }
+  listEl.innerHTML = tracks.map((track, idx) => {
+    const sid = Number(track && track.song_id) || 0;
+    const title = escapeHtml((track && track.title) || "未知曲目");
+    const qLabel = formatSaveTrackQualityBadge(track);
+    const qHtml = qLabel ? `<span class="badge save-q-badge">${escapeHtml(qLabel)}</span>` : "";
+    const pBadge = formatSaveTrackPlayableBadge(track);
+    const pHtml = pBadge
+      ? `<span class="badge save-p-badge ${escapeHtml(pBadge.cls)}">${escapeHtml(pBadge.text)}</span>`
+      : "";
+    const meta = [track && track.artist, track && track.album, formatSaveDuration(track && track.duration)]
+      .filter((part) => typeof part === "string" && part)
+      .map((part) => escapeHtml(part))
+      .join(" · ");
+    const playableAttr = (!track || !track.playable_status || track.playable_status === "ok") ? "1" : "0";
+    return `
+      <div class="lx-item playlist-track-item" data-song-id="${sid}">
+        <input class="playlist-track-check" type="checkbox" data-song-id="${sid}" data-playable="${playableAttr}" aria-label="选择曲目">
+        <div class="lx-item-main">
+          <div class="lx-item-header"><span class="badge dim">#${idx + 1}</span><span class="lx-item-name">${title}</span>${qHtml}${pHtml}</div>
+          <div class="lx-item-url">${meta || "未知歌手"}</div>
+        </div>
+        <div class="lx-item-btns">
+          <select class="select small playlist-track-quality" aria-label="曲目下载音质">
+            ${renderSaveTrackQualityOptions(track)}
+          </select>
+          <span class="muted playlist-track-state"></span>
+        </div>
+      </div>`;
+  }).join("");
+}
+
+async function playlistLoadTracks() {
+  if (!playlistState.enabled) return false;
+  const resolvedIdText = playlistResolvedIdText();
+  if (!resolvedIdText) {
+    playlistSetSnapshotStatus("请输入有效的网易云歌单链接或正整数 ID。");
+    return false;
+  }
+  playlistSetSnapshotStatus("正在展开歌单曲目…");
+  playlistUpdateButtons();
+  let response;
+  try {
+    response = await manualSaveApi(PLAYLIST_API + "/tracks?playlist_id=" + encodeURIComponent(resolvedIdText));
+  } catch (_) {
+    playlistSetSnapshotStatus("展开曲目失败：网络错误，请稍后重试。");
+    playlistUpdateButtons();
+    return false;
+  }
+  const body = (response && response.body) || {};
+  const data = (body && body.data) || {};
+  if (!(response && response.ok === true && body.ok === true && Array.isArray(data.tracks))) {
+    playlistSetSnapshotStatus("展开曲目失败：" + playlistJobMessage(body, "服务不可用") + "。");
+    playlistUpdateButtons();
+    return false;
+  }
+  playlistState.previewTracks = data.tracks;
+  playlistState.previewTotal = Number.isInteger(data.total) ? data.total : data.tracks.length;
+  playlistState.previewTruncated = data.truncated === true;
+  playlistState.allSelected = false;
+  playlistRenderTracksPanel(playlistState.previewTracks, playlistState.previewTotal, playlistState.previewTruncated);
+  playlistSetSnapshotStatus("已展开歌单曲目，可勾选曲目单独下载，或点击「读取清单」执行整单任务。");
+  playlistUpdateButtons();
+  return true;
+}
+
+function playlistApplyTrackSelection(mode) {
+  const listEl = $("#playlist-tracks-list");
+  if (!listEl) return;
+  const boxes = Array.from(listEl.querySelectorAll(".playlist-track-check"));
+  if (!boxes.length) return;
+  if (mode === "playable") {
+    boxes.forEach((box) => { box.checked = box.dataset.playable === "1"; });
+    playlistState.allSelected = boxes.every((box) => box.checked);
+  } else {
+    const next = !playlistState.allSelected;
+    boxes.forEach((box) => { box.checked = next; });
+    playlistState.allSelected = next;
+  }
+}
+
+async function playlistSaveSelectedTracks() {
+  if (!playlistState.enabled || !saveState.enabled || playlistState.batchRunning) return false;
+  const listEl = $("#playlist-tracks-list");
+  const batchStatusEl = $("#playlist-tracks-batch-status");
+  if (!listEl) return false;
+  const checked = Array.from(listEl.querySelectorAll(".playlist-track-check"))
+    .filter((box) => box.checked && Number(box.dataset.songId) > 0);
+  if (!checked.length) {
+    if (batchStatusEl) batchStatusEl.textContent = "请先勾选至少一首曲目";
+    return false;
+  }
+  playlistState.batchRunning = true;
+  playlistUpdateButtons();
+  let okCount = 0;
+  let conflictCount = 0;
+  let failCount = 0;
+  try {
+    for (let i = 0; i < checked.length; i += 1) {
+      const box = checked[i];
+      const sid = Number(box.dataset.songId);
+      const row = box.closest(".playlist-track-item");
+      const stateEl = row ? row.querySelector(".playlist-track-state") : null;
+      const qualityEl = row ? row.querySelector(".playlist-track-quality") : null;
+      const chosenQuality = qualityEl && typeof qualityEl.value === "string"
+        && ["sky", "jymaster", "hires", "lossless", "exhigh"].includes(qualityEl.value)
+        ? qualityEl.value
+        : "";
+      if (batchStatusEl) batchStatusEl.textContent = `正在保存 ${i + 1}/${checked.length}…`;
+      if (stateEl) stateEl.textContent = "保存中…";
+      try {
+        const postBody = chosenQuality ? { song_id: sid, quality: chosenQuality } : { song_id: sid };
+        const { body } = await manualSaveApiWithRetry("/api/manual-save/track", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(postBody),
+        });
+        if (body && body.ok === true && body.code === "ok") {
+          okCount += 1;
+          const d = body.data || {};
+          const actual = d.quality_actual_status === "reported" && d.quality_actual ? d.quality_actual : "已保存";
+          const kbps = Number.isInteger(d.br) && d.br > 0 ? " · " + Math.round(d.br / 1000) + "k" : "";
+          if (stateEl) stateEl.textContent = actual + kbps;
+        } else if (body && body.code === "conflict") {
+          conflictCount += 1;
+          if (stateEl) stateEl.textContent = "已存在";
+        } else {
+          failCount += 1;
+          if (stateEl) stateEl.textContent = manualSaveMessage(body, "失败");
+        }
+      } catch (_) {
+        failCount += 1;
+        if (stateEl) stateEl.textContent = "网络错误";
+      }
+    }
+    if (batchStatusEl) {
+      batchStatusEl.textContent = `完成：成功 ${okCount}，已存在 ${conflictCount}，失败 ${failCount}`;
+    }
+    return failCount === 0;
+  } finally {
+    playlistState.batchRunning = false;
+    playlistUpdateButtons();
+  }
+}
+
+async function playlistRefreshJob(jobId) {
+  const rawId = typeof jobId === "string" ? jobId : playlistState.jobId;
+  const id = PLAYLIST_JOB_ID_RE.test(rawId) ? rawId : "";
+  if (!id) return false;
+  let response;
+  try {
+    response = await manualSaveApi(PLAYLIST_API + "/job?job_id=" + id);
+  } catch (_) {
+    return false;
+  }
+  const body = (response && response.body) || {};
+  const data = (body && body.data) || {};
+  if (response && response.ok === true && body.ok === true && data.job && typeof data.job === "object"
+      && playlistValidPositionRows(data.positions)) {
+    const jobId_ = typeof data.job.job_id === "string" && PLAYLIST_JOB_ID_RE.test(data.job.job_id)
+      ? data.job.job_id : id;
+    playlistState.jobId = jobId_;
+    playlistState.job = data.job;
+    playlistState.positions = Array.isArray(data.positions) ? data.positions : [];
+    playlistState.terminal = PLAYLIST_TERMINAL_STATES.has(data.job.state);
+    playlistRenderJob();
+    return true;
+  }
+  if (body && body.code === "not_found") {
+    playlistClearStoredJob();
+    playlistState.jobId = "";
+    playlistState.job = null;
+    playlistState.positions = [];
+    playlistState.terminal = false;
+    playlistState.message = "";
+    playlistSetSnapshotStatus("任务不存在：请重新读取歌单清单后创建。");
+    playlistRenderJob();
+  }
+  return false;
+}
+
+function playlistRunMessage(run) {
+  const status = run && typeof run.status === "string" ? run.status : "";
+  const position = run && Number.isInteger(run.position) && run.position > 0 ? run.position : 0;
+  const where = position > 0 ? "位置 " + position + "：" : "";
+  const reasonText = playlistReasonMessage(run && run.reason);
+  if (status === "no_work") return "暂无待执行位置（可能另一窗口正在推进）。";
+  if (status === "paused") return "任务已暂停：此前位置要求停止，未继续处理后续歌曲。";
+  if (status === "commit_unknown" || status === "completion_unknown") {
+    return where + "执行结果未知，需要人工对账。";
+  }
+  if (status === "stale_completion") return where + "迟到的执行结果未覆盖记录。";
+  if (status === "completed") return where + (reasonText || "已处理");
+  return where + "保存结果：" + (reasonText || "已处理");
+}
+
+async function playlistCreateAndStart() {
+  if (!playlistState.enabled) return false;
+  const snapshot = playlistState.snapshot;
+  if (!snapshot || snapshot.enumeration_complete !== true
+      || !PLAYLIST_FINGERPRINT_RE.test(snapshot.source_fingerprint || "")) {
+    playlistSetSnapshotStatus("请先成功读取歌单清单，再开始保存。");
+    return false;
+  }
+  const previousJobId = playlistState.jobId;
+  let response;
+  try {
+    response = await manualSaveApi(PLAYLIST_API + "/jobs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        playlist_id: snapshot.playlist_id,
+        source_fingerprint: snapshot.source_fingerprint,
+      }),
+    });
+  } catch (_) {
+    playlistSetSnapshotStatus("创建任务失败：网络错误，请稍后重试。");
+    return false;
+  }
+  const body = (response && response.body) || {};
+  const data = (body && body.data) || {};
+  if (!(response && response.ok === true && body.ok === true
+        && data.job && typeof data.job === "object")) {
+    playlistSetSnapshotStatus("创建任务失败：" + playlistJobMessage(body, "服务不可用") + "。");
+    return false;
+  }
+  const job = data.job;
+  const jobId = typeof job.job_id === "string" && PLAYLIST_JOB_ID_RE.test(job.job_id) ? job.job_id : "";
+  if (!jobId) {
+    playlistSetSnapshotStatus("创建任务失败：内部错误。");
+    return false;
+  }
+  // §3.4 派生幂等键：同歌单 + 同指纹的重复创建命中同一个 job
+  const reused = playlistState.jobId === jobId || previousJobId === jobId;
+  playlistState.jobId = jobId;
+  playlistState.job = job;
+  playlistState.positions = [];
+  playlistState.terminal = PLAYLIST_TERMINAL_STATES.has(job.state);
+  playlistState.message = "";
+  playlistStoreJob();
+  await playlistRefreshJob(jobId);
+  playlistSetSnapshotStatus(reused
+    ? "已存在同一任务（同一歌单 + 同一快照指纹），继续上次进度。"
+    : "已创建保存任务，开始逐首推进。");
+  playlistRenderJob();
+  if (!PLAYLIST_TERMINAL_STATES.has(playlistState.job.state)) {
+    void playlistAdvanceLoop(jobId);
+  }
+  return true;
+}
+
+async function playlistAdvanceLoop(jobId) {
+  const rawId = typeof jobId === "string" ? jobId : playlistState.jobId;
+  const id = PLAYLIST_JOB_ID_RE.test(rawId) ? rawId : "";
+  if (!id) return null;
+  if (playlistState.running) return null;  // 串行守卫：绝不发起第二个并行 advance
+  playlistState.running = true;
+  playlistState.stopRequested = false;
+  playlistState.jobId = id;
+  let transient = 0;
+  let noWork = 0;
+  try {
+    while (!playlistState.stopRequested) {
+      const job = playlistState.job;
+      if (!job || typeof job.state !== "string") break;
+      if (PLAYLIST_TERMINAL_STATES.has(job.state)) break;
+      if (job.state === "cancelling") break;  // §6.1：cancelling 不允许推进（no_work）
+      playlistUpdateButtons();
+      let response;
+      try {
+        response = await manualSaveApi(PLAYLIST_API + "/advance", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ job_id: id }),
+        });
+      } catch (_) {
+        // The request may have reached the server and completed even though
+        // its response was lost. A GET can display current state but cannot
+        // prove the old worker stopped; never issue another advance here.
+        playlistState.message = "推进请求连接中断：正在只读核对任务，暂不重试。";
+        playlistRenderJob();
+        const reconciled = await playlistRefreshJob(id);
+        playlistState.message = reconciled
+          ? "上次推进请求未收到结果。已读取当前状态，请人工核对位置与保存结果后再处理。"
+          : "上次推进请求未收到结果，且任务状态暂时无法读取；已停止，请手动刷新核对。";
+        playlistRenderJob();
+        break;
+      }
+      const body = playlistIsRecord(response && response.body) ? response.body : {};
+      const code = typeof body.code === "string" ? body.code : "";
+      // A 504 is ambiguous even if its body carries another error code (for
+      // example, a proxy-generated "busy"). Observe once, then stop.
+      if (code === "timeout" || (response && response.status === 504)) {
+        playlistState.message = "保存超时：正在核对任务状态…";
+        playlistRenderJob();
+        const refreshed = await playlistRefreshJob(id);
+        if (!refreshed || !playlistState.job) {
+          playlistState.message = "保存超时且未能读取任务状态，已停止推进，请稍后刷新。";
+          break;
+        }
+        playlistState.message = PLAYLIST_TERMINAL_STATES.has(playlistState.job.state)
+          ? "上次请求超时：任务已结束或暂停，状态已读取。"
+          : "上次请求超时：已读取当前状态，但无法确认旧请求结束；已停止，请人工核对后再操作。";
+        playlistRenderJob();
+        break;
+      }
+      // Retry only the exact fixed 409 busy envelope (including its empty
+      // data object). Any extra/malformed fields may describe a committed run;
+      // fail closed and observe with GET instead of issuing another POST.
+      if (playlistIsFixedBusyResponse(response)) {
+        transient += 1;
+        if (transient >= PLAYLIST_MAX_TRANSIENT) {
+          playlistState.message = "另一窗口长时间占用保存任务，已停止本页推进，请稍后刷新。";
+          break;
+        }
+        playlistState.message = "另一窗口正在保存，本页稍后自动继续…";
+        playlistRenderJob();
+        await playlistSleep(playlistBackoffDelay(transient - 1));
+        await playlistRefreshJob(id);
+        continue;
+      }
+      if (!playlistValidAdvanceResponse(response, id)) {
+        // Malformed or unrecognized responses may follow a committed call.
+        // GET is observational only; never issue another POST in this loop.
+        await playlistRefreshJob(id);
+        playlistState.message = "推进失败：" + playlistJobMessage(body, "内部错误") + "（已停止本页推进）";
+        playlistRenderJob();
+        break;
+      }
+      {
+        const data = response.body.data;
+        transient = 0;
+        const run = data.run;
+        const runStatus = typeof run.status === "string" ? run.status : "";
+        playlistState.job = data.job;
+        playlistState.message = playlistRunMessage(run);
+        if (runStatus !== "no_work") noWork = 0;
+        // 逐首刷新位置列表（一次 GET job），保证进度与失败逐首可见
+        const refreshed = await playlistRefreshJob(id);
+        if (!refreshed) playlistRenderJob();
+        const jobState = playlistState.job && typeof playlistState.job.state === "string"
+          ? playlistState.job.state : "";
+        if (PLAYLIST_TERMINAL_STATES.has(jobState)) {
+          if (jobState !== "paused") playlistClearStoredJob();
+          break;
+        }
+        if (runStatus === "paused" || run.disposition === "abort") break;
+        // §3.6：freeze → 停止并转对账；abort → 停止并提示
+        if (run.disposition === "freeze" || runStatus === "commit_unknown"
+            || runStatus === "completion_unknown" || runStatus === "stale_completion") {
+          break;
+        }
+        if (run.disposition === "abort") break;
+        if (runStatus === "no_work") {
+          noWork += 1;
+          if (noWork >= PLAYLIST_MAX_NO_WORK) {
+            playlistState.message = "另一窗口正在推进或状态异常，已停止本页推进。";
+            playlistRenderJob();
+            break;
+          }
+          playlistState.message = "暂无待执行位置（另一窗口可能正在推进），稍后自动重试…";
+          playlistRenderJob();
+          await playlistSleep(PLAYLIST_BACKOFF_BASE_MS);
+          const again = await playlistRefreshJob(id);
+          if (!again) { playlistState.message = "任务读取失败，已停止本页推进。"; break; }
+          continue;
+        }
+        continue;  // completed + continue：立即进入下一首（不留空转延迟，§7.2）
+      }
+    }
+  } finally {
+    playlistState.running = false;
+    playlistState.terminal = !!(playlistState.job
+      && PLAYLIST_TERMINAL_STATES.has(playlistState.job.state));
+    playlistRenderJob();
+  }
+  return playlistState.message;
+}
+
+async function playlistCancelJob() {
+  if (!playlistState.enabled) return false;
+  const jobId = playlistState.jobId;
+  if (!jobId) {
+    playlistState.message = "当前没有可取消的任务。";
+    playlistRenderJob();
+    return false;
+  }
+  playlistState.message = "正在取消…";
+  playlistRenderJob();
+  let response;
+  try {
+    response = await manualSaveApi(PLAYLIST_API + "/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: jobId }),
+    });
+  } catch (_) {
+    playlistState.message = "取消失败：网络错误，请稍后重试。";
+    playlistRenderJob();
+    return false;
+  }
+  const body = (response && response.body) || {};
+  const data = (body && body.data) || {};
+  if (response && response.ok === true && body.ok === true
+      && data.job && typeof data.job === "object") {
+    playlistState.stopRequested = true;  // 取消后本页不再发起 advance
+    playlistState.job = data.job;
+    playlistState.terminal = PLAYLIST_TERMINAL_STATES.has(data.job.state);
+    if (data.job.state === "cancelled") {
+      playlistClearStoredJob();
+      playlistState.message = "已取消：未开始的位置不会执行，已发布文件保留。";
+    } else if (data.job.state === "cancelling") {
+      playlistState.message = "正在取消：当前这首会跑完，之后不再开始新的位置。";
+    } else {
+      playlistState.message = "已请求取消：已发布文件保留。";
+    }
+    playlistRenderJob();
+    return true;
+  }
+  playlistState.message = "取消失败：" + playlistJobMessage(body, "服务不可用") + "。";
+  playlistRenderJob();
+  return false;
+}
+
+function playlistStopLoop() {
+  if (!playlistState.running) {
+    playlistState.message = "当前没有正在推进的任务。";
+    playlistRenderJob();
+    return false;
+  }
+  playlistState.stopRequested = true;
+  playlistState.message = "已停止推进：任务仍记录在账本中，可点「开始保存」或刷新页面后继续。";
+  playlistRenderJob();
+  return true;
+}
+
+async function playlistResumeFromStorage() {
+  // §6.3 守卫 6：单曲开关关闭时不得发起任何 playlist 请求
+  if (!saveState.enabled || !playlistState.enabled) return { resumed: false, reason: "disabled" };
+  if (playlistState.running) return { resumed: false, reason: "running" };
+  const stored = playlistReadStoredJob();
+  if (!stored) return { resumed: false, reason: "empty" };
+  if (stored.playlist_id > 0) {
+    playlistState.selectedId = stored.playlist_id;
+    const select = $("#playlist-select");
+    if (select) select.value = String(stored.playlist_id);
+  }
+  const found = await playlistRefreshJob(stored.job_id);
+  if (!found) {
+    playlistClearStoredJob();
+    return { resumed: false, reason: "unavailable" };
+  }
+  if (PLAYLIST_TERMINAL_STATES.has(playlistState.job.state)) {
+    if (playlistState.job.state === "paused") {
+      // Keep the job id so a page refresh can still show why the ledger is
+      // paused. This stage intentionally has no resume/reconciliation API.
+      playlistState.message = "已恢复暂停任务；后续位置未执行，当前版本不支持自动恢复，请人工处理。";
+    } else {
+      playlistClearStoredJob();
+      playlistState.message = "已恢复上次任务：任务已结束，可重新读取清单后新建任务。";
+    }
+    playlistRenderJob();
+    return { resumed: false, reason: "terminal", jobId: playlistState.jobId };
+  }
+  playlistState.message = "已恢复上次未完成的任务进度，继续推进。";
+  playlistRenderJob();
+  // A stored job may have an advance whose response was lost. GET is only an
+  // observation: it cannot prove that the old worker stopped, so page load
+  // must never issue another POST automatically. The user can inspect the
+  // refreshed position list and explicitly choose whether to continue.
+  playlistState.message = "已恢复任务状态；页面不会自动继续。请先核对位置结果，再手动操作。";
+  playlistRenderJob();
+  return { resumed: false, reason: "manual_confirmation", jobId: playlistState.jobId };
+}
+
+// 只读快照：诊断/测试用，不改变任何状态
+function playlistUiState() {
+  return {
+    enabled: playlistState.enabled,
+    loaded: playlistState.loaded,
+    disabledCode: playlistState.disabledCode,
+    playlistCount: playlistState.playlists.length,
+    selectedId: playlistState.selectedId,
+    snapshot: playlistState.snapshot ? Object.assign({}, playlistState.snapshot) : null,
+    jobId: playlistState.jobId,
+    jobState: playlistState.job && typeof playlistState.job.state === "string" ? playlistState.job.state : "",
+    positionCount: playlistState.positions.length,
+    running: playlistState.running,
+    stopRequested: playlistState.stopRequested,
+    terminal: playlistState.terminal,
+    message: playlistState.message,
+    storageAvailable: playlistState.storageAvailable,
+  };
+}
+
+const playlistRefreshButton = $("#playlist-refresh-btn");
+if (playlistRefreshButton) {
+  playlistRefreshButton.addEventListener("click", () => { void loadPlaylistSaveStatus(); });
+}
+const playlistSelectEl = $("#playlist-select");
+if (playlistSelectEl) {
+  playlistSelectEl.addEventListener("change", () => {
+    const customInput = $("#playlist-custom-input");
+    if (customInput) customInput.value = "";
+    playlistSelectPlaylist(playlistSelectEl.value);
+  });
+}
+const playlistCustomInput = $("#playlist-custom-input");
+if (playlistCustomInput) {
+  playlistCustomInput.addEventListener("input", () => {
+    playlistState.snapshot = null;
+    playlistClearPreview();
+    playlistUpdateButtons();
+  });
+}
+const playlistLoadTracksButton = $("#playlist-load-tracks-btn");
+if (playlistLoadTracksButton) {
+  playlistLoadTracksButton.addEventListener("click", () => { void playlistLoadTracks(); });
+}
+const playlistTracksSelectAllBtn = $("#playlist-tracks-select-all-btn");
+if (playlistTracksSelectAllBtn) {
+  playlistTracksSelectAllBtn.addEventListener("click", () => { playlistApplyTrackSelection("toggle_all"); });
+}
+const playlistTracksSelectPlayableBtn = $("#playlist-tracks-select-playable-btn");
+if (playlistTracksSelectPlayableBtn) {
+  playlistTracksSelectPlayableBtn.addEventListener("click", () => { playlistApplyTrackSelection("playable"); });
+}
+const playlistTracksSaveBtn = $("#playlist-tracks-save-btn");
+if (playlistTracksSaveBtn) {
+  playlistTracksSaveBtn.addEventListener("click", () => { void playlistSaveSelectedTracks(); });
+}
+const playlistSnapshotButton = $("#playlist-snapshot-btn");
+if (playlistSnapshotButton) {
+  playlistSnapshotButton.addEventListener("click", () => { void playlistReadSnapshot(); });
+}
+const playlistStartButton = $("#playlist-start-btn");
+if (playlistStartButton) {
+  playlistStartButton.addEventListener("click", () => { void playlistCreateAndStart(); });
+}
+const playlistStopButton = $("#playlist-stop-btn");
+if (playlistStopButton) {
+  playlistStopButton.addEventListener("click", () => { playlistStopLoop(); });
+}
+const playlistCancelButton = $("#playlist-cancel-btn");
+if (playlistCancelButton) {
+  playlistCancelButton.addEventListener("click", () => { void playlistCancelJob(); });
+}
+playlistUpdateButtons();
+
 
 /* -------------------------------------------------------------- 启动 */
 (async function boot() {

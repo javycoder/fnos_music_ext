@@ -74,7 +74,7 @@ LLM_CANDIDATE_COUNT = _env_int("FNMUSIC_RECOMMEND_CANDIDATES", 36, 10, 60)
 # issue #55：歌单曲目数可配（每日推荐/热门推荐两链同口径）
 PLAYLIST_SIZE = _env_int("FNMUSIC_RECOMMEND_SIZE", 20, 5, 100)
 RECOMMEND_COUNT = PLAYLIST_SIZE  # 兼容旧引用
-LLM_TIMEOUT_S = _env_float("FNMUSIC_LLM_TIMEOUT_S", 20.0, 5.0, 60.0)
+LLM_TIMEOUT_S = _env_float("FNMUSIC_LLM_TIMEOUT_S", 20.0, 5.0, 180.0)
 BUILD_BUDGET_S = _env_float("FNMUSIC_RECOMMEND_BUDGET_S", 40.0, 10.0, 180.0)
 # local-random 层候选池读取量：排除集（最近播放/收藏）在 SQL 后过滤，
 # 池子放大几倍避免排除后不足 20 首；本地曲库本身很小时按库存返回
@@ -129,7 +129,7 @@ def llm_candidate_count() -> int:
 
 
 def llm_timeout_s() -> float:
-    return _env_float("FNMUSIC_LLM_TIMEOUT_S", LLM_TIMEOUT_S, 5.0, 60.0)
+    return _env_float("FNMUSIC_LLM_TIMEOUT_S", LLM_TIMEOUT_S, 5.0, 180.0)
 
 
 def llm_protocol() -> str:
@@ -170,6 +170,41 @@ def llm_extra_body() -> dict:
     if _EXTRA_BODY_WARNED != raw:
         _EXTRA_BODY_WARNED = raw
         logger.warning("FNMUSIC_LLM_EXTRA_BODY 不是非空 JSON 对象，已忽略: %.120s", raw)
+    return {}
+
+
+_EXTRA_HEADERS_WARNED = ""
+
+
+def llm_extra_headers() -> dict:
+    """附加请求头（JSON 对象，逐键合并进请求头）。
+
+    给必须带自定义头的服务商一个通用出口：OpenCode Go 要求
+    x-opencode-session 才能路由，前置 Cloudflare 的网关还会按客户端签名
+    拦截默认 UA。键必须是字符串，值允许标量；非法 JSON 或非对象告警一次
+    并忽略，不阻断推荐。
+    """
+    global _EXTRA_HEADERS_WARNED
+    raw = (os.environ.get("FNMUSIC_LLM_EXTRA_HEADERS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        out: dict[str, str] = {}
+        for key, value in data.items():
+            if not isinstance(key, str) or not key.strip() or value is None:
+                continue
+            if not isinstance(value, (str, int, float, bool)):
+                continue
+            out[key.strip()] = str(value)
+        if out:
+            return out
+    if _EXTRA_HEADERS_WARNED != raw:
+        _EXTRA_HEADERS_WARNED = raw
+        logger.warning("FNMUSIC_LLM_EXTRA_HEADERS 不是非空 JSON 对象，已忽略: %.120s", raw)
     return {}
 
 
@@ -1285,6 +1320,7 @@ async def _llm_complete(
         "Authorization": f"Bearer {key}",
         "Content-Type": "application/json",
     }
+    headers.update(llm_extra_headers())
     timeout_s = llm_timeout_s()
     try:
         resp = await http_client.post(url, json=payload, headers=headers, timeout=timeout_s)
