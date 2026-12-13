@@ -4347,11 +4347,11 @@ function pollSelfUpdate(jobId) {
         const msg = job.message || "";
         if (msg.includes("下载失败") || msg.includes("GitHub 下载最新版本") || msg.includes("所有下载源均失败")) {
           $("#update-error-text").textContent = "下载失败，请到 GitHub 下载最新版本。";
-          $("#update-error-link").href = "https://github.com/javycoder/fnos_music_ext/releases";
+          $("#update-error-link").href = "https://github.com/woowss/fnos_music_ext/releases";
           $("#update-error-link").hidden = false;
         } else {
           $("#update-error-text").textContent = `升级失败: ${msg || "未知错误"}`;
-          $("#update-error-link").href = "https://github.com/javycoder/fnos_music_ext/releases";
+          $("#update-error-link").href = "https://github.com/woowss/fnos_music_ext/releases";
           $("#update-error-link").hidden = false;
         }
         $("#update-install-btn").disabled = false;
@@ -6174,11 +6174,18 @@ async function savePlaylistToggle(enabled) {
   const toggle = $("#manual-save-playlist-toggle");
   if (toggle) toggle.disabled = true;
   try {
-    const result = await api("/api/config", {
+    let result = await api("/api/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: enabled } }),
+      body: JSON.stringify({
+        values: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: enabled },
+        base_revision: currentConfigRevision || null,
+      }),
     });
+    if (result && result.job_id && ["pending", "running"].includes(result.status)) {
+      result = await pollConfigJob(result.job_id);
+    }
+    if (result && result.new_revision) currentConfigRevision = result.new_revision;
     configValues = Object.assign({}, configValues, {
       FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: enabled ? "true" : "false",
     });

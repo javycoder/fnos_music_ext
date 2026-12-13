@@ -3768,3 +3768,19 @@ def test_manual_save_preferences_schema_roundtrip_and_ui_bindings(env_file):
     assert "FNMUSIC_MANUAL_SAVE_QUALITY" in js
     assert "FNMUSIC_MANUAL_SAVE_COVER_ENABLED" in js
     assert "FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED" in js
+
+
+def test_write_env_unlocked_syncs_manifest_readonly_when_enabled_unchanged(env_file):
+    """FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED 未变但 FNMUSIC_PLAYLIST_MANIFEST_READONLY 缺失或不同步时仍需写入同步。"""
+    env_file.write_text(BASE_ENV + "\nFNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED=true\n", encoding="utf-8")
+    changed = webui._write_env_unlocked({"FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED": "true"})
+    assert changed == []
+    assert webui.read_env().get("FNMUSIC_PLAYLIST_MANIFEST_READONLY") == "true"
+
+    env_file.write_text(
+        BASE_ENV + "\nFNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED=false\nFNMUSIC_PLAYLIST_MANIFEST_READONLY=true\n",
+        encoding="utf-8",
+    )
+    changed2 = webui._write_env_unlocked({"FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED": "false"})
+    assert changed2 == []
+    assert webui.read_env().get("FNMUSIC_PLAYLIST_MANIFEST_READONLY") == "false"

@@ -2002,3 +2002,20 @@ def test_precheck_orphan_lrc_sidecar_does_not_block_audio_save(tmp_path, monkeyp
     assert result["data"]["status"] == "published"
     assert "歌手A_歌手B - 测试歌曲.flac" in store.published_names
 
+
+def test_search_item_duration_prefers_duration_ms():
+    assert route._search_item_duration({"duration_ms": 5000, "dt": 6000, "duration": 7}) == 5000
+    assert route._search_item_duration({"dt": 185000, "duration": 185}) == 185000
+
+
+def test_resolve_media_bin_monkeypatch_and_mediasrv_fallback(monkeypatch):
+    # Explicit monkeypatch to FFMPEG_BIN / FFPROBE_BIN must be preserved.
+    monkeypatch.setattr(route, "FFMPEG_BIN", "/custom/ffmpeg")
+    assert route._resolve_media_bin(route.FFMPEG_BIN, route._DEFAULT_FFMPEG_BIN, "ffmpeg") == "/custom/ffmpeg"
+
+    # When default /usr/bin/ffmpeg is absent, fall back to /usr/trim/lib/mediasrv/ffmpeg.
+    monkeypatch.setattr(route, "FFMPEG_BIN", route._DEFAULT_FFMPEG_BIN)
+    monkeypatch.setattr(route.os.path, "isfile", lambda p: p == "/usr/trim/lib/mediasrv/ffmpeg")
+    monkeypatch.setattr(route.os, "access", lambda p, mode: p == "/usr/trim/lib/mediasrv/ffmpeg")
+    assert route._resolve_media_bin(route.FFMPEG_BIN, route._DEFAULT_FFMPEG_BIN, "ffmpeg") == "/usr/trim/lib/mediasrv/ffmpeg"
+

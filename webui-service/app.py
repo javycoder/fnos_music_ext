@@ -390,7 +390,13 @@ def _write_env_unlocked(updates: dict[str, str]) -> list[str]:
     for key, value in updates.items():
         if existing_map.get(key) != value:
             changed.append(key)
-    if not changed:
+    sync_manifest_readonly = (
+        "FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED" in updates
+        and "FNMUSIC_PLAYLIST_MANIFEST_READONLY" not in updates
+        and existing_map.get("FNMUSIC_PLAYLIST_MANIFEST_READONLY")
+        != updates["FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"]
+    )
+    if not changed and not sync_manifest_readonly:
         return []
     if ENV_PATH.exists():
         # with_suffix 会把 ".env" 当后缀替换，产出 ".env.env.webui.bak" 畸形名；拼名字才是 /repo/.env.webui.bak

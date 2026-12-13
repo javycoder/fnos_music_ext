@@ -206,13 +206,15 @@ def load_nas_library_records(
     *,
     music_db_path: str | Path | None = None,
     target_dir: str | Path | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[list[NasMatchRecord], int]:
     """Load read-only official music.db records + recently written target_dir audio files."""
     records: list[NasMatchRecord] = []
     seen_paths: set[str] = set()
     seen_stems: set[str] = set()
 
-    db_file = Path(str(music_db_path or os.environ.get("FNMUSIC_MUSIC_DB") or DEFAULT_MUSIC_DB))
+    env = os.environ if environ is None else environ
+    db_file = Path(str(music_db_path or env.get("FNMUSIC_MUSIC_DB") or DEFAULT_MUSIC_DB))
     if db_file.is_file():
         query = """
             SELECT t.guid, t.title, al.name AS album,
@@ -429,8 +431,13 @@ class CloudSyncService:
         save_lock: threading.Lock | None = None,
         log_fn: Callable[[str], None] | None = None,
         now_ms_fn: Callable[[], int] = _now_ms,
+        environ: Mapping[str, str] | None = None,
     ) -> None:
-        self._state_path = resolve_default_state_path() if state_path is None else Path(state_path)
+        self._state_path = (
+            resolve_default_state_path(environ=environ)
+            if state_path is None
+            else Path(state_path)
+        )
         self._fetch_playlist_tracks = fetch_playlist_tracks
         self._save_track_fn = save_track_fn
         self._load_library_fn = load_library_fn
@@ -440,6 +447,7 @@ class CloudSyncService:
 
         self._state_lock = threading.RLock()
         self._sync_run_lock = threading.Lock()
+        self._backfill_starting = False
         self._pending_sync_all = False
         self._pending_playlist_ids: list[int] = []
         self._wake_event = threading.Event()
@@ -911,126 +919,133 @@ class CloudSyncService:
                 if k_id > 0 and v_clean and v_clean != "auto":
                     q_overrides[k_id] = v_clean
         with self._state_lock:
-            if self._state["backfill"].get("running") is True:
+            if self._state["backfill"].get("running") is True or self._backfill_starting:
                 return {"started": False, "code": "busy", "message": "NAS 后台已有补全任务正在执行", "state": self.get_state()}
+            self._backfill_starting = True
 
-        scan = self.scan_backfill(pid)
-        wanted = set(int(x) for x in song_ids) if song_ids else None
-        targets = [
-            entry["item"]
-            for entry in scan["items"]
-            if entry["status"] == "missing"
-            and (wanted is None or int(entry["item"]["song_id"]) in wanted)
-        ]
+        try:
+            scan = self.scan_backfill(pid)
+            wanted = set(int(x) for x in song_ids) if song_ids else None
+            targets = [
+                entry["item"]
+                for entry in scan["items"]
+                if entry["status"] == "missing"
+                and (wanted is None or int(entry["item"]["song_id"]) in wanted)
+            ]
 
-        now = self._now_ms()
-        with self._state_lock:
-            bf = self._state["backfill"]
-            bf.update({
-                "running": bool(targets),
-                "stop_requested": False,
-                "playlist_id": pid,
-                "playlist_name": str(playlist_name or f"歌单 {pid}").strip()[:120],
-                "quality": q_clean,
-                "total": len(targets),
-                "done": 0,
-                "published": 0,
-                "conflict": 0,
-                "failed": 0,
-                "current_song_id": None,
-                "current_song_title": "",
-                "progress_text": (
-                    f"已提交 NAS 云端后台补全共 {len(targets)} 首缺失曲目（关闭电脑也会继续执行）"
-                    if targets
-                    else "当前歌单没有需要补全的缺失曲目"
-                ),
-                "started_at": now,
-                "finished_at": None if targets else now,
-                "items_status": {},
-            })
-            self._persist_locked()
+            now = self._now_ms()
+            with self._state_lock:
+                if self._state["backfill"].get("running") is True:
+                    return {"started": False, "code": "busy", "message": "NAS 后台已有补全任务正在执行", "state": self.get_state()}
+                bf = self._state["backfill"]
+                bf.update({
+                    "running": bool(targets),
+                    "stop_requested": False,
+                    "playlist_id": pid,
+                    "playlist_name": str(playlist_name or f"歌单 {pid}").strip()[:120],
+                    "quality": q_clean,
+                    "total": len(targets),
+                    "done": 0,
+                    "published": 0,
+                    "conflict": 0,
+                    "failed": 0,
+                    "current_song_id": None,
+                    "current_song_title": "",
+                    "progress_text": (
+                        f"已提交 NAS 云端后台补全共 {len(targets)} 首缺失曲目（关闭电脑也会继续执行）"
+                        if targets
+                        else "当前歌单没有需要补全的缺失曲目"
+                    ),
+                    "started_at": now,
+                    "finished_at": None if targets else now,
+                    "items_status": {},
+                })
+                self._persist_locked()
 
-        if not targets:
-            return {"started": False, "code": "nothing_missing", "message": "当前歌单没有需要补全的缺失曲目", "state": self.get_state()}
+                if not targets:
+                    return {"started": False, "code": "nothing_missing", "message": "当前歌单没有需要补全的缺失曲目", "state": self.get_state()}
 
-        self._append_log(f"开始云端歌单补全（歌单 #{pid}，缺失 {len(targets)} 首，策略={q_clean}）")
-
-        def worker() -> None:
-            default_override = None if q_clean == "auto" else q_clean
-            try:
-                for idx, item in enumerate(targets, 1):
-                    if self._stop_event.is_set():
-                        break
-                    with self._state_lock:
-                        if self._state["backfill"].get("stop_requested") is True:
-                            bf = self._state["backfill"]
-                            bf["progress_text"] = (
-                                f"已手动停止补全：入库 {bf['published']} · 跳过 {bf['conflict']} · 失败 {bf['failed']}"
-                            )
-                            break
-                        sid = int(item["song_id"])
-                        title = str(item.get("title") or sid)
-                        artist = str(item.get("artist") or "")
-                        track_q = q_overrides.get(sid, default_override)
-                        bf = self._state["backfill"]
-                        bf["current_song_id"] = sid
-                        bf["current_song_title"] = f"{artist} - {title}" if artist else title
-                        bf["progress_text"] = f"NAS 正在补全 {idx}/{len(targets)}：{bf['current_song_title']}"
-                        bf["items_status"][str(sid)] = {"state": "saving", "text": "NAS 抓取封装中…"}
-                        self._persist_locked()
-
+                def worker() -> None:
+                    default_override = None if q_clean == "auto" else q_clean
                     try:
-                        res = self._run_save_locked(sid, track_q)
-                    except Exception as exc:  # noqa: BLE001 — isolated per track
+                        for idx, item in enumerate(targets, 1):
+                            if self._stop_event.is_set():
+                                break
+                            with self._state_lock:
+                                if self._state["backfill"].get("stop_requested") is True:
+                                    bf = self._state["backfill"]
+                                    bf["progress_text"] = (
+                                        f"已手动停止补全：入库 {bf['published']} · 跳过 {bf['conflict']} · 失败 {bf['failed']}"
+                                    )
+                                    break
+                                sid = int(item["song_id"])
+                                title = str(item.get("title") or sid)
+                                artist = str(item.get("artist") or "")
+                                track_q = q_overrides.get(sid, default_override)
+                                bf = self._state["backfill"]
+                                bf["current_song_id"] = sid
+                                bf["current_song_title"] = f"{artist} - {title}" if artist else title
+                                bf["progress_text"] = f"NAS 正在补全 {idx}/{len(targets)}：{bf['current_song_title']}"
+                                bf["items_status"][str(sid)] = {"state": "saving", "text": "NAS 抓取封装中…"}
+                                self._persist_locked()
+
+                            try:
+                                res = self._run_save_locked(sid, track_q)
+                            except Exception as exc:  # noqa: BLE001 — isolated per track
+                                with self._state_lock:
+                                    bf = self._state["backfill"]
+                                    bf["done"] += 1
+                                    bf["failed"] += 1
+                                    bf["items_status"][str(sid)] = {"state": "error", "text": type(exc).__name__}
+                                    self._persist_locked()
+                                self._append_log(f"补全异常「{artist} - {title}」：{type(exc).__name__}")
+                                continue
+
+                            with self._state_lock:
+                                bf = self._state["backfill"]
+                                bf["done"] += 1
+                                if res.get("ok") is True:
+                                    bf["published"] += 1
+                                    spec = _format_save_summary(res.get("data") or {})
+                                    bf["items_status"][str(sid)] = {"state": "saved", "text": spec}
+                                    log_msg = f"补全成功：{artist} - {title}（{spec}）"
+                                elif res.get("code") == "conflict":
+                                    bf["conflict"] += 1
+                                    bf["items_status"][str(sid)] = {"state": "conflict", "text": "NAS 已存在同名文件"}
+                                    log_msg = f"补全跳过（已存在）：{artist} - {title}"
+                                else:
+                                    bf["failed"] += 1
+                                    msg = str(res.get("message") or res.get("code") or "保存失败")
+                                    bf["items_status"][str(sid)] = {"state": "error", "text": msg}
+                                    log_msg = f"补全失败「{artist} - {title}」：{msg}"
+                                self._persist_locked()
+                            self._append_log(log_msg)
+                    finally:
+                        fin = self._now_ms()
                         with self._state_lock:
                             bf = self._state["backfill"]
-                            bf["done"] += 1
-                            bf["failed"] += 1
-                            bf["items_status"][str(sid)] = {"state": "error", "text": type(exc).__name__}
+                            was_stopped = bf.get("stop_requested") is True
+                            bf["running"] = False
+                            bf["current_song_id"] = None
+                            bf["current_song_title"] = ""
+                            bf["finished_at"] = fin
+                            if not was_stopped:
+                                bf["progress_text"] = (
+                                    f"NAS 云端补全完成：入库 {bf['published']} 首 · 已存在跳过 {bf['conflict']} 首 · 失败 {bf['failed']} 首"
+                                )
+                            final_msg = str(bf.get("progress_text") or "")
                             self._persist_locked()
-                        self._append_log(f"补全异常「{artist} - {title}」：{type(exc).__name__}")
-                        continue
+                        if final_msg:
+                            self._append_log(final_msg)
 
-                    with self._state_lock:
-                        bf = self._state["backfill"]
-                        bf["done"] += 1
-                        if res.get("ok") is True:
-                            bf["published"] += 1
-                            spec = _format_save_summary(res.get("data") or {})
-                            bf["items_status"][str(sid)] = {"state": "saved", "text": spec}
-                            log_msg = f"补全成功：{artist} - {title}（{spec}）"
-                        elif res.get("code") == "conflict":
-                            bf["conflict"] += 1
-                            bf["items_status"][str(sid)] = {"state": "conflict", "text": "NAS 已存在同名文件"}
-                            log_msg = f"补全跳过（已存在）：{artist} - {title}"
-                        else:
-                            bf["failed"] += 1
-                            msg = str(res.get("message") or res.get("code") or "保存失败")
-                            bf["items_status"][str(sid)] = {"state": "error", "text": msg}
-                            log_msg = f"补全失败「{artist} - {title}」：{msg}"
-                        self._persist_locked()
-                    self._append_log(log_msg)
-            finally:
-                fin = self._now_ms()
-                with self._state_lock:
-                    bf = self._state["backfill"]
-                    was_stopped = bf.get("stop_requested") is True
-                    bf["running"] = False
-                    bf["current_song_id"] = None
-                    bf["current_song_title"] = ""
-                    bf["finished_at"] = fin
-                    if not was_stopped:
-                        bf["progress_text"] = (
-                            f"NAS 云端补全完成：入库 {bf['published']} 首 · 已存在跳过 {bf['conflict']} 首 · 失败 {bf['failed']} 首"
-                        )
-                    final_msg = str(bf.get("progress_text") or "")
-                    self._persist_locked()
-                if final_msg:
-                    self._append_log(final_msg)
+                thread = threading.Thread(target=worker, name="fnmusic-cloud-backfill", daemon=True)
+                self._backfill_thread = thread
+                thread.start()
+        finally:
+            with self._state_lock:
+                self._backfill_starting = False
 
-        thread = threading.Thread(target=worker, name="fnmusic-cloud-backfill", daemon=True)
-        self._backfill_thread = thread
-        thread.start()
+        self._append_log(f"开始云端歌单补全（歌单 #{pid}，缺失 {len(targets)} 首，策略={q_clean}）")
         return {"started": True, "code": "ok", "message": "", "state": self.get_state()}
 
     def stop_backfill(self) -> dict:
@@ -1060,8 +1075,12 @@ class CloudSyncService:
                             for r in self._state["subscriptions"].values()
                             if r.get("last_status") == "idle"
                         ]
-                        if self._pending_sync_all or self._pending_playlist_ids:
+                        if self._pending_sync_all:
                             should_run = True
+                            run_target = None
+                        elif self._pending_playlist_ids:
+                            should_run = True
+                            run_target = self._pending_playlist_ids[0]
                         elif next_at is None or now >= next_at:
                             should_run = True
                         elif idle_ids:

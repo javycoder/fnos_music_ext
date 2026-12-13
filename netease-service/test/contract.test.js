@@ -919,3 +919,116 @@ test('GET /api/v1/user/playlists/:id/member-snapshot enforces switch, auth, cons
   assert.strictEqual(driftRes.body.error_code, 'TRACK_SEQUENCE_CHANGED');
   assert.strictEqual(driftRes.body.enumeration_complete, false);
 });
+
+test('GET /api/v1/user/playlists/:id/member-snapshot hot-reloads envFile and handles guest/versions/1000 cap', async () => {
+  const os = require('os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'netease-snapshot-env-'));
+  const envPath = path.join(tmpDir, '.env');
+  try {
+    fs.writeFileSync(envPath, 'FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED=false\n', 'utf-8');
+    let sdkAccount = { code: 200, account: { id: 999, anonimousUser: true }, profile: null };
+    let playlistResp = {
+      code: 200,
+      playlist: {
+        id: 555,
+        trackCount: 1000,
+        updateTime: 1700000000000,
+        trackUpdateTime: 0,
+        trackNumberUpdateTime: null,
+        trackIds: Array.from({ length: 1000 }, (_, i) => ({ id: i + 1 })),
+      },
+    };
+    const svc = createService({
+      envFile: envPath,
+      sdk: {
+        user_account: async () => ({ body: sdkAccount }),
+        playlist_detail: async () => ({ body: playlistResp }),
+      },
+    });
+
+    const offRes = await makeRequest(svc.app, 'GET', '/api/v1/user/playlists/555/member-snapshot');
+    assert.strictEqual(offRes.status, 503);
+    assert.strictEqual(offRes.body.error, 'manifest_disabled');
+
+    fs.writeFileSync(envPath, 'FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED=true\nFNMUSIC_PLAYLIST_MANIFEST_READONLY=true\n', 'utf-8');
+    const guestRes = await makeRequest(svc.app, 'GET', '/api/v1/user/playlists/555/member-snapshot');
+    assert.strictEqual(guestRes.status, 200);
+    assert.strictEqual(guestRes.body.status, 'not_logged_in');
+
+    sdkAccount = { code: 200, account: { id: 888 }, profile: { userId: 888 } };
+    const maxOkRes = await makeRequest(svc.app, 'GET', '/api/v1/user/playlists/555/member-snapshot');
+    assert.strictEqual(maxOkRes.status, 200);
+    assert.strictEqual(maxOkRes.body.status, 'complete');
+    assert.strictEqual(maxOkRes.body.position_count, 1000);
+    assert.deepStrictEqual(maxOkRes.body.source_versions, [['updateTime', 1700000000000]]);
+
+    playlistResp = {
+      code: 200,
+      playlist: {
+        id: 555,
+        trackCount: 1001,
+        updateTime: 1700000000000,
+        trackIds: Array.from({ length: 1001 }, (_, i) => ({ id: i + 1 })),
+      },
+    };
+    const overLimitRes = await makeRequest(svc.app, 'GET', '/api/v1/user/playlists/555/member-snapshot');
+    assert.strictEqual(overLimitRes.status, 200);
+    assert.strictEqual(overLimitRes.body.status, 'unsupported');
+    assert.strictEqual(overLimitRes.body.error_code, 'POSITION_LIMIT_EXCEEDED');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GET /api/v1/song/:id/url normalizes denied or null-url items to 404 while preserving 502 on bad status', async () => {
+  const responses = {
+    jymaster: { body: { code: 200, data: [{ id: 101, code: -110, url: null }] } },
+    hires: { body: { code: 200, data: [{ id: 101, code: 403, url: '' }] } },
+    lossless: { body: { code: 200, data: [{ id: 101, code: 200, url: null }] } },
+    exhigh: { body: { code: 200, data: [{ id: 101, code: 200, url: 'https://cdn.test/101.mp3', br: 320000 }] } },
+    standard: { body: { code: 200, data: [{ id: 101, code: 500, url: null }] } },
+  };
+  const svc = createService({
+    sdk: {
+      song_url_v1: async ({ level }) => responses[level],
+    },
+  });
+
+  for (const lvl of ['jymaster', 'hires', 'lossless']) {
+    const res = await makeRequest(svc.app, 'GET', `/api/v1/song/101/url?quality=${lvl}&purpose=download&fresh=1`);
+    assert.strictEqual(res.status, 200);
+    assert.strictEqual(res.body.data.code, 404);
+    assert.strictEqual(res.body.data.url, null);
+  }
+  const exRes = await makeRequest(svc.app, 'GET', '/api/v1/song/101/url?quality=exhigh&purpose=download&fresh=1');
+  assert.strictEqual(exRes.status, 200);
+  assert.strictEqual(exRes.body.data.code, 200);
+  assert.strictEqual(exRes.body.data.url, 'https://cdn.test/101.mp3');
+
+  const badRes = await makeRequest(svc.app, 'GET', '/api/v1/song/101/url?quality=standard&fresh=1');
+  assert.strictEqual(badRes.status, 502);
+});
+
+test('songs/detail, user/playlists tracks check VIP entitlement and public-playlists reports not_logged_in', async () => {
+  const svc = createService({
+    sdk: {
+      login_status: async () => ({ body: { data: { profile: null } } }),
+      song_detail: async () => ({
+        body: {
+          songs: [{ id: 10, name: 'VIP Song', ar: [{ name: 'A' }], al: { name: 'Al' }, dt: 180000, fee: 1 }],
+          privileges: [{ id: 10, maxbr: 999000, plLevel: 'exhigh', fee: 1 }],
+        },
+      }),
+      playlist_detail: async () => ({ body: { code: 401, playlist: null } }),
+    },
+  });
+  const detailRes = await makeRequest(svc.app, 'GET', '/api/v1/songs/detail?ids=10');
+  assert.strictEqual(detailRes.status, 200);
+  assert.strictEqual(detailRes.body.data[0].playable_status, 'vip_required');
+
+  const pubRes = await makeRequest(svc.app, 'GET', '/api/v1/public-playlists/999/tracks');
+  assert.strictEqual(pubRes.status, 200);
+  assert.strictEqual(pubRes.body.ok, false);
+  assert.strictEqual(pubRes.body.error, 'not_logged_in');
+  assert.strictEqual(pubRes.body.logged_in, false);
+});

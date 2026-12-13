@@ -2271,3 +2271,65 @@ def test_playlist_tracks_sanitizes_64bit_playlist_and_flags_truncation(tmp_path)
     assert bad_body["code"] == "invalid_playlist_id"
 
 
+def test_cloud_post_checks_auth_before_reading_body(tmp_path):
+    class _Svc:
+        def start_backfill(self, *_args, **_kwargs):
+            raise AssertionError("must not reach handler dispatch when unauthenticated")
+
+    raw = _raw(
+        "POST",
+        gw.MANUAL_SAVE_CLOUD_BACKFILL_START_PATHS[0],
+        admin=False,
+        body=b"{broken",
+        content_length=99999,
+    )
+    client = FakeClient(raw)
+    handler = gw._make_cloud_handler("cloud_backfill_start", service=_Svc())
+    handler(client, raw, engine=FakeEngine())
+    status, body = _response(client)
+    assert status == 403
+    assert body["code"] == "forbidden"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"playlist_id": 123, "quality": "bogus_tier"},
+        {"playlist_id": 123, "quality": "auto", "quality_map": {"1": "invalid_tier"}},
+    ],
+)
+def test_cloud_backfill_start_rejects_invalid_quality_with_400(payload):
+    class _Svc:
+        def start_backfill(self, *_args, **_kwargs):
+            raise AssertionError("invalid quality must fail before calling start_backfill")
+
+    body_bytes = json.dumps(payload).encode("utf-8")
+    raw = _raw(
+        "POST",
+        gw.MANUAL_SAVE_CLOUD_BACKFILL_START_PATHS[0],
+        body=body_bytes,
+    )
+    client = FakeClient(raw)
+    handler = gw._make_cloud_handler("cloud_backfill_start", service=_Svc())
+    handler(client, raw, engine=FakeEngine())
+    status, resp = _response(client)
+    assert status == 400
+    assert resp["code"] == "invalid_request"
+
+
+def test_force_connection_close_requires_upgrade_and_connection_upgrade():
+    only_upgrade = (
+        b"GET /app/fnmusic-ext/ HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"Upgrade: websocket\r\n\r\n"
+    )
+    assert b"Connection: close\r\n\r\n" in gw._force_connection_close(only_upgrade)
+
+    only_conn = (
+        b"GET /app/fnmusic-ext/ HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"Connection: Upgrade\r\n\r\n"
+    )
+    assert b"Connection: close\r\n\r\n" in gw._force_connection_close(only_conn)
+
+

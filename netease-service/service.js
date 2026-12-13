@@ -216,6 +216,9 @@ function createService(options = {}) {
   const dataDir = options.dataDir || process.env.SOURCES_DATA_DIR || path.join(process.cwd(), 'sources-data');
   const defaultSessionFile = path.join(dataDir, 'netease', 'session.json');
   const sessionFile = options.sessionFile || process.env.NETEASE_SESSION_FILE || defaultSessionFile;
+  const envFile = options.envFile !== undefined
+    ? options.envFile
+    : (process.env.FNMUSIC_ENV_FILE || '/repo/.env');
 
   let generation = 0;
   let session = null;
@@ -608,20 +611,27 @@ function createService(options = {}) {
           ? rows[0]
           : { id: sid, code: 404, url: null };
 
-        if (item.code && item.code !== 200 && item.code !== 404) {
-          const err = new Error('invalid playback status');
-          err.status = 502;
-          throw err;
-        }
         if (item.url && !String(item.url).startsWith('http://') && !String(item.url).startsWith('https://')) {
           const err = new Error('invalid playback URL');
           err.status = 502;
           throw err;
         }
 
-        const expi = Number(item.expi) || 0;
+        const itemCode = Number(item.code);
+        const deniedNoUrl = !item.url && (itemCode === -110 || itemCode === -105 || itemCode === 403 || itemCode === 404);
+        if (item.code && item.code !== 200 && item.code !== 404 && !deniedNoUrl) {
+          const err = new Error('invalid playback status');
+          err.status = 502;
+          throw err;
+        }
+
+        const normalizedItem = (!item.url && (!item.code || item.code === 200 || deniedNoUrl))
+          ? { ...item, code: 404, url: null }
+          : item;
+
+        const expi = Number(normalizedItem.expi) || 0;
         let ttlS = 300;
-        if (item.url) {
+        if (normalizedItem.url) {
           ttlS = expi > 0 ? Math.min(Math.max(expi - 60, 1), 600) : 300;
         } else {
           ttlS = 60;
@@ -632,10 +642,10 @@ function createService(options = {}) {
           const oldestKey = playbackCache.keys().next().value;
           playbackCache.delete(oldestKey);
         }
-        playbackCache.set(cacheKey, { item, expireMonotonicMs });
+        playbackCache.set(cacheKey, { item: normalizedItem, expireMonotonicMs });
 
         return {
-          ...item,
+          ...normalizedItem,
           reuse_for_s: ttlS,
           expiry_source: 'policy',
         };
@@ -855,7 +865,8 @@ function createService(options = {}) {
         return res.status(422).json({ detail: 'ids count must be 1..100' });
       }
 
-      const details = await batchSongDetails(ids);
+      const vipEntitled = await checkVipEntitled();
+      const details = await batchSongDetails(ids, vipEntitled);
       return res.json({ ok: true, data: details });
     } catch (err) {
       next(err);
@@ -1109,7 +1120,8 @@ function createService(options = {}) {
       }
       const trackIds = playlist.trackIds.map(t => (typeof t === 'object' ? t.id : t)).map(nonnegativeIntOrZero).filter(x => x > 0);
       const slicedIds = trackIds.slice(offset, offset + limit);
-      const detailed = await resolveTracksFromPlaylistDetail(resp, slicedIds);
+      const vipEntitled = await checkVipEntitled();
+      const detailed = await resolveTracksFromPlaylistDetail(resp, slicedIds, vipEntitled);
       const marked = await markNeedsVip(detailed);
       return res.json({
         ok: true,
@@ -1124,7 +1136,7 @@ function createService(options = {}) {
   });
 
   // 11b. Read-only playlist member snapshot for manual-save job verification
-  const SNAPSHOT_MAX_POSITIONS = 100000;
+  const SNAPSHOT_MAX_POSITIONS = 1000;
   const SNAPSHOT_VERSION_FIELDS = ['updateTime', 'trackUpdateTime', 'trackNumberUpdateTime'];
   const SNAPSHOT_ARTIFACT = Object.freeze({
     provider: 'netease',
@@ -1135,14 +1147,49 @@ function createService(options = {}) {
     dist_info_present: true,
   });
 
+  function readEnvFileFlags(filePath) {
+    const out = {};
+    if (!filePath || typeof filePath !== 'string') return out;
+    try {
+      if (!fs.existsSync(filePath)) return out;
+      const content = fs.readFileSync(filePath, 'utf-8');
+      for (const rawLine of content.split(/\r?\n/)) {
+        let line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (line.startsWith('export ')) line = line.slice(7).trim();
+        const eq = line.indexOf('=');
+        if (eq <= 0) continue;
+        const key = line.slice(0, eq).trim();
+        let val = line.slice(eq + 1).trim();
+        if (
+          val.length >= 2
+          && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+        ) {
+          val = val.slice(1, -1);
+        }
+        out[key] = val;
+      }
+    } catch {}
+    return out;
+  }
+
+  function pickNonEmptyFlag(source, keys) {
+    for (const k of keys) {
+      const val = source[k];
+      if (val !== undefined && String(val).trim() !== '') {
+        return String(val);
+      }
+    }
+    return '';
+  }
+
   function isSnapshotProducerEnabled() {
     if (typeof options.snapshotEnabled === 'boolean') {
       return options.snapshotEnabled;
     }
-    const raw = process.env.FNMUSIC_PLAYLIST_MANIFEST_READONLY;
-    const candidate = (raw !== undefined && String(raw).trim() !== '')
-      ? String(raw)
-      : String(process.env.FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED || '');
+    const keys = ['FNMUSIC_PLAYLIST_MANIFEST_READONLY', 'FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED'];
+    const fileFlags = readEnvFileFlags(envFile);
+    const candidate = pickNonEmptyFlag(fileFlags, keys) || pickNonEmptyFlag(process.env, keys);
     return new Set(['1', 'true', 'yes', 'on']).has(candidate.trim().toLowerCase());
   }
 
@@ -1202,6 +1249,13 @@ function createService(options = {}) {
   function isSnapshotAccountLoggedOut(accountBody) {
     if (!accountBody || typeof accountBody !== 'object') return true;
     if (accountBody.code === 301) return true;
+    if (
+      accountBody.account
+      && accountBody.account.anonimousUser === true
+      && !(accountBody.profile && isPositiveSafeInt(accountBody.profile.userId))
+    ) {
+      return true;
+    }
     if (accountBody.account || accountBody.profile) return false;
     return 'code' in accountBody;
   }
@@ -1235,17 +1289,16 @@ function createService(options = {}) {
     if (trackCount > SNAPSHOT_MAX_POSITIONS || trackIds.length > SNAPSHOT_MAX_POSITIONS) {
       return { failure: { status: 'unsupported', errorCode: 'POSITION_LIMIT_EXCEEDED' } };
     }
-    if (trackCount === SNAPSHOT_MAX_POSITIONS || trackIds.length === SNAPSHOT_MAX_POSITIONS) {
-      return { failure: { status: 'unsupported', errorCode: 'SOURCE_LIMIT_REACHED' } };
-    }
     const versions = [];
     for (const field of SNAPSHOT_VERSION_FIELDS) {
-      if (!(field in playlist)) continue;
+      if (!(field in playlist) || playlist[field] === null || playlist[field] === undefined) continue;
       const val = playlist[field];
-      if (!isPositiveSafeInt(val)) {
+      if (!isNonNegativeSafeInt(val)) {
         return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
       }
-      versions.push([field, val]);
+      if (val > 0) {
+        versions.push([field, val]);
+      }
     }
     if (versions.length === 0) {
       return { failure: { status: 'unsupported', errorCode: 'UNSUPPORTED_SOURCE' } };
@@ -1704,6 +1757,11 @@ function createService(options = {}) {
       const pResp = await callSdkWithRetry(() => sdk.playlist_detail({ id: playlistId, cookie, timeout: timeoutMs }));
       const pl = pResp && pResp.body && pResp.body.playlist ? pResp.body.playlist : null;
       if (!pl || !Array.isArray(pl.trackIds)) {
+        const respCode = pResp && pResp.body ? pResp.body.code : undefined;
+        const login = await checkLoginStatus(respCode === 301 || respCode === 401);
+        if (!login.loggedIn) {
+          return res.json({ ok: false, error: 'not_logged_in', logged_in: false });
+        }
         return res.status(502).json({ detail: `playlist ${playlistId} tracks unavailable` });
       }
       const trackIds = pl.trackIds.map(t => (typeof t === 'object' ? t.id : t)).map(nonnegativeIntOrZero).filter(x => x > 0);

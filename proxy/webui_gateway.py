@@ -318,6 +318,7 @@ MANUAL_SAVE_PLAYLIST_SOURCE_ERROR_CODES = frozenset({
     "POSITION_LIMIT_EXCEEDED",
     "SOURCE_LIMIT_REACHED",
     "TRACK_COUNT_MISMATCH",
+    "TRACK_COUNT_CHANGED",
     "INVALID_TRACK_ID",
     "SOURCE_SCHEMA_CHANGED",
     "ACCOUNT_CHANGED",
@@ -511,7 +512,8 @@ def _force_connection_close(head_raw: bytes) -> bytes:
     if not lines:
         return head_raw
     kept: list[bytes] = [lines[0]]
-    has_upgrade = False
+    has_upgrade_hdr = False
+    has_conn_upgrade = False
     for line in lines[1:]:
         name, colon, value = line.partition(b":")
         if not colon:
@@ -519,18 +521,18 @@ def _force_connection_close(head_raw: bytes) -> bytes:
             continue
         lname = name.strip().lower()
         if lname == b"upgrade":
-            has_upgrade = True
+            has_upgrade_hdr = True
             kept.append(line)
             continue
         if lname == b"connection":
             tokens = {tok.strip().lower() for tok in value.split(b",") if tok.strip()}
             if b"upgrade" in tokens:
-                has_upgrade = True
+                has_conn_upgrade = True
             continue
         if lname == b"proxy-connection":
             continue
         kept.append(line)
-    if has_upgrade:
+    if has_upgrade_hdr and has_conn_upgrade:
         return head_raw
     kept.append(b"Connection: close")
     return b"\r\n".join(kept) + sep + rest
@@ -1784,6 +1786,8 @@ def _manual_save_playlist_environ() -> dict:
     for key in keys:
         if key not in environ and key in os.environ:
             environ[key] = os.environ[key]
+    if manual_save_playlist_jobs.JOBS_DB_ENV not in environ:
+        environ[manual_save_playlist_jobs.JOBS_DB_ENV] = "/var/lib/fnmusic-ext/manual-save-jobs.db"
     return environ
 
 
@@ -2974,6 +2978,22 @@ MANUAL_SAVE_CLOUD_BACKFILL_STOP_PATHS = (
 
 _CLOUD_SYNC_SERVICE_LOCK = threading.Lock()
 _CLOUD_SYNC_SERVICE: "manual_save_cloud_sync.CloudSyncService | None" = None
+_SHUTDOWN_EVENT = threading.Event()
+
+
+def _merged_cloud_environ() -> dict[str, str]:
+    merged = dict(os.environ)
+    try:
+        env_vals = manual_save_route.read_env_file()
+    except Exception:  # noqa: BLE001 — fallback to process environ + playlist default
+        env_vals = {}
+    if isinstance(env_vals, Mapping):
+        for k, v in env_vals.items():
+            if isinstance(k, str) and isinstance(v, str):
+                merged[k] = v
+    if manual_save_playlist_jobs.JOBS_DB_ENV not in merged:
+        merged[manual_save_playlist_jobs.JOBS_DB_ENV] = "/var/lib/fnmusic-ext/manual-save-jobs.db"
+    return merged
 
 
 def _default_cloud_fetch_playlist_tracks(playlist_id: int) -> "tuple[list[dict], bool]":
@@ -2992,7 +3012,10 @@ def _default_cloud_save_track(song_id: int, quality: "str | None") -> dict:
 
 def _default_cloud_load_library() -> "tuple[list[manual_save_cloud_sync.NasMatchRecord], int]":
     cfg = manual_save_route.load_config()
-    return manual_save_cloud_sync.load_nas_library_records(target_dir=cfg.target_dir or None)
+    return manual_save_cloud_sync.load_nas_library_records(
+        target_dir=cfg.target_dir or None,
+        environ=_merged_cloud_environ(),
+    )
 
 
 def _get_cloud_sync_service() -> "manual_save_cloud_sync.CloudSyncService":
@@ -3005,6 +3028,7 @@ def _get_cloud_sync_service() -> "manual_save_cloud_sync.CloudSyncService":
                 load_library_fn=_default_cloud_load_library,
                 save_lock=MANUAL_SAVE_PLAYLIST_LOCK,
                 log_fn=gateway_log,
+                environ=_merged_cloud_environ(),
             )
         return _CLOUD_SYNC_SERVICE
 
@@ -3020,13 +3044,20 @@ def _read_cloud_json_request(client: socket.socket, headers: dict, rest: bytes) 
         return None
     buf = bytearray(rest)
     if len(buf) < total:
-        client.settimeout(MANUAL_SAVE_BODY_TIMEOUT)
+        deadline = time.monotonic() + MANUAL_SAVE_BODY_TIMEOUT
         while len(buf) < total:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _send_manual_save_playlist(client, 400, _manual_save_playlist_error("invalid_request"))
+                return None
             try:
+                client.settimeout(remaining)
                 chunk = client.recv(total - len(buf))
             except (OSError, TimeoutError):
+                _send_manual_save_playlist(client, 400, _manual_save_playlist_error("invalid_request"))
                 return None
             if not chunk:
+                _send_manual_save_playlist(client, 400, _manual_save_playlist_error("invalid_request"))
                 return None
             buf.extend(chunk)
     if total == 0:
@@ -3049,12 +3080,12 @@ def _cloud_dispatch_sync_state(svc: "manual_save_cloud_sync.CloudSyncService", _
 def _cloud_dispatch_sync_config(svc: "manual_save_cloud_sync.CloudSyncService", _target: str, req: dict) -> dict:
     enabled = req.get("enabled") if "enabled" in req else None
     if enabled is not None and type(enabled) is not bool:
-        raise manual_save_playlist_jobs.ServiceError("invalid_request")
+        return _manual_save_playlist_error("invalid_request")
     interval_raw = req.get("interval_min") if "interval_min" in req else None
     interval_min = None
     if interval_raw is not None:
         if type(interval_raw) is not int or isinstance(interval_raw, bool):
-            raise manual_save_playlist_jobs.ServiceError("invalid_request")
+            return _manual_save_playlist_error("invalid_request")
         interval_min = interval_raw
     return _manual_save_playlist_result(svc.set_config(enabled=enabled, interval_min=interval_min))
 
@@ -3071,10 +3102,10 @@ def _cloud_dispatch_sync_subscribe(svc: "manual_save_cloud_sync.CloudSyncService
         raise manual_save_playlist_jobs.ServiceError("invalid_playlist_id")
     name = req.get("name")
     if name is not None and type(name) is not str:
-        raise manual_save_playlist_jobs.ServiceError("invalid_request")
+        return _manual_save_playlist_error("invalid_request")
     baseline = req.get("baseline_only", True)
     if type(baseline) is not bool:
-        raise manual_save_playlist_jobs.ServiceError("invalid_request")
+        return _manual_save_playlist_error("invalid_request")
     return _manual_save_playlist_result(svc.subscribe(pid, name=name or "", baseline_only=baseline))
 
 
@@ -3115,18 +3146,26 @@ def _cloud_dispatch_backfill_start(svc: "manual_save_cloud_sync.CloudSyncService
         raise manual_save_playlist_jobs.ServiceError("invalid_playlist_id")
     name = req.get("playlist_name")
     if name is not None and type(name) is not str:
-        raise manual_save_playlist_jobs.ServiceError("invalid_request")
+        return _manual_save_playlist_error("invalid_request")
+    allowed_qualities = frozenset({"auto", *manual_save_route.QUALITY_ORDER})
     quality = req.get("quality", "auto")
     if type(quality) is not str:
-        raise manual_save_playlist_jobs.ServiceError("invalid_request")
+        return _manual_save_playlist_error("invalid_request")
+    quality_norm = quality.strip().casefold()
+    if quality_norm not in allowed_qualities:
+        return _manual_save_playlist_error("invalid_request")
     quality_map = req.get("quality_map")
-    if quality_map is not None and not isinstance(quality_map, Mapping):
-        raise manual_save_playlist_jobs.ServiceError("invalid_request")
+    if quality_map is not None:
+        if not isinstance(quality_map, Mapping):
+            return _manual_save_playlist_error("invalid_request")
+        for qv in quality_map.values():
+            if type(qv) is not str or qv.strip().casefold() not in allowed_qualities:
+                return _manual_save_playlist_error("invalid_request")
     song_ids_raw = req.get("song_ids")
     song_ids = None
     if song_ids_raw is not None:
         if not isinstance(song_ids_raw, list) or len(song_ids_raw) > 2000:
-            raise manual_save_playlist_jobs.ServiceError("invalid_request")
+            return _manual_save_playlist_error("invalid_request")
         song_ids = [
             int(s) for s in song_ids_raw
             if type(s) is int and not isinstance(s, bool) and s > 0
@@ -3134,7 +3173,7 @@ def _cloud_dispatch_backfill_start(svc: "manual_save_cloud_sync.CloudSyncService
     outcome = svc.start_backfill(
         pid,
         playlist_name=name or "",
-        quality=quality,
+        quality=quality_norm,
         quality_map=quality_map,
         song_ids=song_ids,
     )
@@ -3170,6 +3209,12 @@ def _make_cloud_handler(kind: str, *, service=None):
                 if parsed is None:
                     return
                 headers, target = parsed
+                if _manual_save_playlist_actor_scope(head_raw, headers) is None:
+                    _send_manual_save_playlist(client, 403, _manual_save_playlist_error("forbidden"))
+                    return
+                active_engine = manual_save_route if engine is None else engine
+                if not _manual_save_playlist_total_switch(client, active_engine):
+                    return
                 req = {}
             else:
                 parsed = _manual_save_playlist_post_head(client, head_raw, targets=targets)
@@ -3177,16 +3222,16 @@ def _make_cloud_handler(kind: str, *, service=None):
                     return
                 headers, rest = parsed
                 target = ""
+                if _manual_save_playlist_actor_scope(head_raw, headers) is None:
+                    _send_manual_save_playlist(client, 403, _manual_save_playlist_error("forbidden"))
+                    return
+                active_engine = manual_save_route if engine is None else engine
+                if not _manual_save_playlist_total_switch(client, active_engine):
+                    return
                 req = _read_cloud_json_request(client, headers, rest)
                 if req is None:
                     return
 
-            if _manual_save_playlist_actor_scope(head_raw, headers) is None:
-                _send_manual_save_playlist(client, 403, _manual_save_playlist_error("forbidden"))
-                return
-            active_engine = manual_save_route if engine is None else engine
-            if not _manual_save_playlist_total_switch(client, active_engine):
-                return
             svc = _get_cloud_sync_service() if service is None else service
             _manual_save_playlist_run(client, lambda: fn(svc, target, req), timeout)
         except OSError:
@@ -3387,6 +3432,7 @@ def _handle_manual_save_bridge(client: socket.socket, bridge_token: str) -> None
         client.close()
         return
     head_raw, headers = head
+    client.settimeout(30.0)
     supplied = headers.get("x-fnmusic-bridge-token", "")
     if not supplied or not hmac.compare_digest(supplied, bridge_token):
         try:
@@ -3422,8 +3468,18 @@ def _handle_manual_save_bridge(client: socket.socket, bridge_token: str) -> None
 
 
 def _start_manual_save_bridge(runtime_dir: Path, stop_event: "threading.Event | None" = None):
-    cfg = _read_bridge_config(runtime_dir / "bridge.json")
+    meta_path = runtime_dir / "bridge.json"
+    cfg = _read_bridge_config(meta_path)
+    if cfg is None and runtime_dir.is_dir():
+        for _ in range(10):
+            if stop_event is not None and stop_event.is_set():
+                break
+            time.sleep(0.1)
+            cfg = _read_bridge_config(meta_path)
+            if cfg is not None:
+                break
     if cfg is None:
+        gateway_log(f"manual-save-bridge-skip reason=missing_or_invalid_meta path={meta_path}")
         return None
     bridge_token, bridge_uid = cfg
     bridge_sock = runtime_dir / "manual-save-bridge.sock"
@@ -3431,13 +3487,24 @@ def _start_manual_save_bridge(runtime_dir: Path, stop_event: "threading.Event | 
         bridge_sock.unlink()
     except FileNotFoundError:
         pass
+    server = None
     try:
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(bridge_sock))
         os.chown(bridge_sock, bridge_uid, -1)
         os.chmod(bridge_sock, 0o600)
         server.listen(32)
-    except OSError:
+    except OSError as exc:
+        gateway_log(f"manual-save-bridge-error op=bind sock={bridge_sock} err={type(exc).__name__}")
+        if server is not None:
+            try:
+                server.close()
+            except OSError:
+                pass
+        try:
+            bridge_sock.unlink()
+        except OSError:
+            pass
         return None
     allow = frozenset({0, bridge_uid})
 
@@ -3494,11 +3561,14 @@ def serve(sock_path: Path, upstream: tuple[str, int] = UPSTREAM,
             "gateway-start "
             f"sock={sock_path} mode={oct(socket_mode)} "
             f"allow_uids={','.join(str(uid) for uid in sorted(allow_uids))}")
+        effective_stop = _stop_event if _stop_event is not None else _SHUTDOWN_EVENT
         if policy is None:
-            bridge_server = _start_manual_save_bridge(Path("/run/fnmusic-ext"), _stop_event)
+            bridge_server = _start_manual_save_bridge(Path("/run/fnmusic-ext"), effective_stop)
             cloud_service = _get_cloud_sync_service()
-            cloud_service.start_scheduler(stop_event=_stop_event)
+            cloud_service.start_scheduler(stop_event=effective_stop)
             gateway_log("cloud-sync-scheduler-start")
+            if callable(getattr(server, "settimeout", None)):
+                server.settimeout(0.5)
         if observer is not None:
             try:
                 observer.start()
@@ -3507,10 +3577,12 @@ def serve(sock_path: Path, upstream: tuple[str, int] = UPSTREAM,
                 pass
         accepts = 0
         while True:
-            if _stop_event is not None and _stop_event.is_set():
+            if effective_stop.is_set():
                 break
             try:
                 client, _addr = server.accept()
+            except (socket.timeout, TimeoutError):
+                continue
             except OSError:
                 # Socket closed during shutdown: leave the loop cleanly.
                 break
@@ -3731,8 +3803,11 @@ def handle_maintenance(client: socket.socket, head_raw: bytes, method: str, targ
             raise OSError("Invalid maintenance response")
         client.sendall(_json_response(response.status, payload))
     except (ValueError, UnicodeError) as exc:
-        client.sendall(_json_response(400 if remote is None else 503,
-                                     {"ok": False, "error": str(exc) if remote is None else "维护服务不可用"}))
+        try:
+            client.sendall(_json_response(400 if remote is None else 503,
+                                         {"ok": False, "error": str(exc) if remote is None else "维护服务不可用"}))
+        except OSError:
+            pass
     except (OSError, http.client.HTTPException):
         try:
             client.sendall(_json_response(503, {"ok": False, "error": "维护服务不可用"}))
@@ -3765,6 +3840,15 @@ def handle_self_update(client: socket.socket, head_raw: bytes, method: str, targ
         if not _admin_claim_from_raw_head(head_raw):
             client.sendall(_json_response(403, {"ok": False, "error": "仅管理员可执行更新"}))
             return
+
+        if "transfer-encoding" in headers:
+            raise ValueError("不支持 Transfer-Encoding")
+        length = headers.get("content-length", "0")
+        if not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > SELF_UPDATE_MAX_BODY:
+            raise ValueError("Content-Length 无效")
+        _, _, remainder = head_raw.partition(b"\r\n\r\n")
+        if method == "GET" and (int(length) != 0 or remainder):
+            raise ValueError("查询不允许请求体")
 
         prefix = "/app/fnmusic-ext"
         clean_target = target
@@ -3846,7 +3930,10 @@ def handle_self_update(client: socket.socket, head_raw: bytes, method: str, targ
 
         client.sendall(_json_response(404, {"ok": False, "error": "未知自更新接口"}))
     except (ValueError, UnicodeError) as exc:
-        client.sendall(_json_response(400, {"ok": False, "error": str(exc)}))
+        try:
+            client.sendall(_json_response(400, {"ok": False, "error": str(exc)}))
+        except OSError:
+            pass
     except Exception as exc:
         try:
             client.sendall(_json_response(500, {"ok": False, "error": f"自更新网关处理失败: {exc}"}))
@@ -3874,6 +3961,7 @@ def _handle(client: socket.socket, upstream: tuple[str, int],
         client.close()
         return
     head_raw, headers = head
+    client.settimeout(30.0)
     log_path = _log_path_only(head_raw)
     if observer is not None:
         try:
@@ -3961,12 +4049,23 @@ def _stop_previous() -> None:
         pid = int(PID_FILE.read_text().strip())
     except ValueError:
         return
-    if pid == os.getpid():
+    if pid <= 0 or pid == os.getpid():
         return
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
-        pass
+        return
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return
+            return
+        time.sleep(0.05)
 
 
 def _daemonize() -> None:
@@ -4108,6 +4207,13 @@ def main(argv: list[str] | None = None) -> int:
         _daemonize()
         PID_FILE.parent.mkdir(parents=True, exist_ok=True)
         PID_FILE.write_text(str(os.getpid()))
+        _SHUTDOWN_EVENT.clear()
+
+        def _request_shutdown(_signum, _frame) -> None:
+            _SHUTDOWN_EVENT.set()
+
+        signal.signal(signal.SIGTERM, _request_shutdown)
+        signal.signal(signal.SIGINT, _request_shutdown)
     except Exception:
         if observer is not None:
             observer.stop()

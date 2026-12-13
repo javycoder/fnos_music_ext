@@ -97,6 +97,17 @@ COVER_ENABLED_KEY = "FNMUSIC_MANUAL_SAVE_COVER_ENABLED"
 LYRIC_ENABLED_KEY = "FNMUSIC_MANUAL_SAVE_LYRIC_ENABLED"
 FFMPEG_BIN = "/usr/bin/ffmpeg"
 FFPROBE_BIN = "/usr/bin/ffprobe"
+_DEFAULT_FFMPEG_BIN = FFMPEG_BIN
+_DEFAULT_FFPROBE_BIN = FFPROBE_BIN
+
+
+def _resolve_media_bin(configured: str, default_path: str, name: str) -> str:
+    if configured != default_path:
+        return configured
+    for candidate in (default_path, f"/usr/trim/lib/mediasrv/{name}", shutil.which(name) or ""):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return configured
 CURL_BIN = "/usr/bin/curl"
 CURL_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"
 CURL_REFERER = "https://music.163.com/"
@@ -549,9 +560,10 @@ def _search_item_album(item: Mapping) -> str:
 
 
 def _search_item_duration(item: Mapping) -> int:
-    duration_ms = item.get("dt")
-    if type(duration_ms) is int and not isinstance(duration_ms, bool) and duration_ms > 0:
-        return duration_ms
+    for key in ("duration_ms", "dt"):
+        duration_ms = item.get(key)
+        if type(duration_ms) is int and not isinstance(duration_ms, bool) and duration_ms > 0:
+            return duration_ms
     raw = item.get("duration")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         value = float(raw)
@@ -1422,7 +1434,7 @@ def _default_verify_cover(path: Path) -> None:
     except (OSError, ValueError):
         raise ValueError("cover_decode_failed") from None
     command = [
-        FFMPEG_BIN, "-v", "error", "-threads", "1", "-filter_threads", "1",
+        _resolve_media_bin(FFMPEG_BIN, _DEFAULT_FFMPEG_BIN, "ffmpeg"), "-v", "error", "-threads", "1", "-filter_threads", "1",
         "-max_alloc", str(MAX_COVER_DECODE_ALLOC), "-xerror",
         "-i", os.fspath(path), "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-",
     ]
@@ -1692,7 +1704,7 @@ def _select_quality(
     base = musicbox_url.rstrip("/")
     trial_seen = False
     for index, quality in enumerate(quality_order):
-        url = f"{base}/api/v1/song/{song_id}/url?quality={quality}"
+        url = f"{base}/api/v1/song/{song_id}/url?purpose=download&fresh=1&quality={quality}"
         try:
             payload = http_json(url)
         except (OSError, TimeoutError):
@@ -2541,7 +2553,7 @@ def _default_download(
 
 def _default_ffprobe(path: Path) -> object:
     command = [
-        FFPROBE_BIN,
+        _resolve_media_bin(FFPROBE_BIN, _DEFAULT_FFPROBE_BIN, "ffprobe"),
         "-v", "error",
         "-print_format", "json",
         "-show_format",
@@ -2568,7 +2580,7 @@ def _default_ffprobe(path: Path) -> object:
 
 def _default_decode_check(path: Path) -> None:
     command = [
-        FFMPEG_BIN, "-v", "error", "-xerror", "-i", os.fspath(path),
+        _resolve_media_bin(FFMPEG_BIN, _DEFAULT_FFMPEG_BIN, "ffmpeg"), "-v", "error", "-xerror", "-i", os.fspath(path),
         "-map", "0:a", "-f", "null", "-",
     ]
     try:
@@ -2662,7 +2674,7 @@ def _validate_tagged_metadata(probe_result: Mapping[str, object], metadata: Mapp
 
 def _default_verify_tagged_cover(path: Path, stream_index: int) -> None:
     command = [
-        FFMPEG_BIN, "-v", "error", "-threads", "1", "-filter_threads", "1",
+        _resolve_media_bin(FFMPEG_BIN, _DEFAULT_FFMPEG_BIN, "ffmpeg"), "-v", "error", "-threads", "1", "-filter_threads", "1",
         "-max_alloc", str(MAX_COVER_DECODE_ALLOC), "-xerror",
         "-i", os.fspath(path), "-map", f"0:{stream_index}",
         "-frames:v", "1", "-f", "null", "-",
@@ -2683,7 +2695,7 @@ def _default_verify_tagged_cover(path: Path, stream_index: int) -> None:
 
 def _default_tag(source: Path, tagged: Path, metadata: Mapping[str, str]) -> None:
     command = [
-        FFMPEG_BIN,
+        _resolve_media_bin(FFMPEG_BIN, _DEFAULT_FFMPEG_BIN, "ffmpeg"),
         "-y",
         "-v", "error",
         "-i", os.fspath(source),

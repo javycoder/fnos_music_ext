@@ -17519,7 +17519,7 @@ _MANUAL_SAVE_BRIDGE_ROUTES: dict[str, tuple[str, float]] = {
     "playlist/playlists": ("GET", 125.0),
     "playlist/tracks": ("GET", 125.0),
     "playlist/snapshot": ("GET", 125.0),
-    "playlist/jobs": ("POST", 35.0),
+    "playlist/jobs": ("POST", 125.0),
     "playlist/job": ("GET", 35.0),
     "playlist/advance": ("POST", 1210.0),
     "playlist/cancel": ("POST", 35.0),

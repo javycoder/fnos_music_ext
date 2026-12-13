@@ -191,9 +191,11 @@ sys.exit(0 if needed else 1)' "$ENV_FILE" "$(dirname "$0")/.."
 }
 
 if [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" != "true" ] \
-   && [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \
-   && { public_netease_selected \
-        || { [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ] && netease_cookie_present; }; }; then
+   && { [ "$(env_flag FNMUSIC_MANUAL_SAVE_ENABLED)" = "true" ] \
+        || [ "$(env_flag FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED)" = "true" ] \
+        || { [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \
+             && { public_netease_selected \
+                  || { [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ] && netease_cookie_present; }; }; }; }; then
     start_prog netease
 fi
 

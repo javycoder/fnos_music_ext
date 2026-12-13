@@ -5781,6 +5781,53 @@ plTest("B1-3：支持粘贴任意公开歌单链接/ID、展开曲目详情及�
   assert.ok(els.get("#playlist-tracks-batch-status").textContent.includes("成功 1"));
 });
 
+test("savePlaylistToggle forwards base_revision, polls async jobs, and updates currentConfigRevision", async () => {
+  globalThis.CONFIG_JOB_POLL_INTERVAL = 0;
+  try {
+    enqueue("/app/fnmusic-ext/api/config", {
+      values: { FNMUSIC_MANUAL_SAVE_ENABLED: "true", FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: "false" },
+      schema: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: { kind: "bool" } },
+      revision: "rev-initial",
+    });
+    await global.loadConfig();
+
+    enqueue("/app/fnmusic-ext/api/config", {
+      ok: true,
+      job_id: "cfg-job-1",
+      status: "pending",
+    });
+    enqueue("/app/fnmusic-ext/api/config/jobs/cfg-job-1", {
+      ok: true,
+      job: {
+        job_id: "cfg-job-1",
+        status: "success",
+        result: { ok: true, changed: ["FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED"], new_revision: "rev-after-toggle" },
+      },
+    });
+    const saved = await global.savePlaylistToggle(true);
+    assert.strictEqual(saved, true);
+    const putCall = fetchCalls.filter((c) => c.path.endsWith("/api/config") && c.method === "PUT").pop();
+    assert.deepStrictEqual(JSON.parse(putCall.body), {
+      values: { FNMUSIC_MANUAL_SAVE_PLAYLIST_ENABLED: true },
+      base_revision: "rev-initial",
+    });
+
+    enqueue("/app/fnmusic-ext/api/config", {
+      ok: true,
+      changed: [],
+      new_revision: "rev-after-second",
+      actions: [],
+      warnings: [],
+    });
+    enqueue("/app/fnmusic-ext/api/status", { ok: true, programs: {} });
+    await global.saveConfig();
+    const secondPut = fetchCalls.filter((c) => c.path.endsWith("/api/config") && c.method === "PUT").pop();
+    assert.strictEqual(JSON.parse(secondPut.body).base_revision, "rev-after-toggle");
+  } finally {
+    delete globalThis.CONFIG_JOB_POLL_INTERVAL;
+  }
+});
+
 
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {

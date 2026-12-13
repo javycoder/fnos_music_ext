@@ -110,6 +110,7 @@ rsync -a --delete \
     --exclude='CONTRIBUTING.md' --exclude='AGENTS.md' \
     --exclude='test_*.py' --exclude='test_*.js' --exclude='conftest.py' --exclude='smoke_test.sh' --exclude='run_tests.py' \
     --exclude='.venv*/' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='node_modules/' \
+    --exclude='.webui_jobs.db' --exclude='.webui_jobs.db-*' \
     --exclude='*.pyc' --exclude='*.log' --exclude='*.logzip' \
     --exclude='fnmusic-logs-*-????????.zip' --exclude='logs/' --exclude='/logs' \
     --exclude='*.part' --exclude='.DS_Store' \

@@ -756,17 +756,27 @@ def _proc_euid(pid, fallback_path):
 def _write_bridge_metadata(path, token, uid, pid):
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
     payload = json.dumps({'token': token, 'uid': uid, 'pid': pid}).encode('utf-8')
-    fd = os.open(path, flags, 0o600)
+    tmp = f'{path}.{os.getpid()}.tmp'
+    fd = os.open(tmp, flags, 0o600)
     try:
-        os.chmod(path, 0o600)
-        view = memoryview(payload)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError('short write for bridge metadata')
-            view = view[written:]
-    finally:
-        os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('short write for bridge metadata')
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def supervise(state, base, *, maintenance_startup=False):

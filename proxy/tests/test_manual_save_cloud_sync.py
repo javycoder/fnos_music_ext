@@ -334,3 +334,81 @@ def test_gateway_cloud_handlers_enforce_auth_and_dispatch(tmp_path: Path, monkey
     code_start, body_start = call_handler("cloud_backfill_start", req_start)
     assert code_start == 200
     assert body_start["ok"] is True
+
+
+def test_start_backfill_toctou_blocks_concurrent_scan_and_worker(tmp_path):
+    entered_scan = threading.Event()
+    release_scan = threading.Event()
+    save_calls = []
+
+    def slow_fetch(_pid):
+        entered_scan.set()
+        release_scan.wait(timeout=2.0)
+        return ([{"song_id": 101, "title": "Song 101", "artist": "Art"}], False)
+
+    svc = cloud.CloudSyncService(
+        state_path=tmp_path / "toctou.json",
+        fetch_playlist_tracks=slow_fetch,
+        save_track_fn=lambda sid, q: (save_calls.append(sid), {"ok": True, "code": "ok", "data": {"format": "flac"}})[1],
+        load_library_fn=lambda: ([], 0),
+    )
+
+    first_result = {}
+
+    def run_first():
+        first_result["res"] = svc.start_backfill(123, quality="lossless")
+
+    t1 = threading.Thread(target=run_first)
+    t1.start()
+    assert entered_scan.wait(timeout=2.0)
+
+    second = svc.start_backfill(123, quality="lossless")
+    assert second["started"] is False
+    assert second["code"] == "busy"
+
+    release_scan.set()
+    t1.join(timeout=2.0)
+    assert first_result["res"]["started"] is True
+    if svc._backfill_thread is not None:
+        svc._backfill_thread.join(timeout=2.0)
+    svc.stop()
+    assert save_calls == [101]
+
+
+def test_start_scheduler_runs_targeted_pending_playlist_only(tmp_path):
+    fetched = []
+    done = threading.Event()
+
+    def fetch(pid):
+        fetched.append(pid)
+        if pid == 1001:
+            done.set()
+        return ([], False)
+
+    svc = cloud.CloudSyncService(
+        state_path=tmp_path / "targeted.json",
+        fetch_playlist_tracks=fetch,
+        save_track_fn=lambda sid, q: {"ok": True, "code": "ok", "data": {}},
+        load_library_fn=lambda: ([], 0),
+    )
+    svc.subscribe(1001, name="Target", baseline_only=True)
+    svc.subscribe(2002, name="Other", baseline_only=True)
+    svc.set_config(enabled=True, interval_min=1440)
+    with svc._state_lock:
+        svc._state["next_run_at"] = svc._now_ms() + 86_400_000
+        svc._state["subscriptions"]["1001"]["last_status"] = "up-to-date"
+        svc._state["subscriptions"]["2002"]["last_status"] = "up-to-date"
+    fetched.clear()
+    done.clear()
+    with svc._state_lock:
+        svc._enqueue_sync(1001)
+
+    stop_evt = threading.Event()
+    try:
+        svc.start_scheduler(stop_event=stop_evt)
+        assert done.wait(timeout=2.0)
+        time.sleep(0.1)
+    finally:
+        stop_evt.set()
+        svc.stop()
+    assert fetched == [1001]
