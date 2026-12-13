@@ -74,6 +74,19 @@ def test_container_explicit_copy_contains_complete_worker_runtime(tmp_path):
     # The shared file logger must also be available in the image.
     assert any("proxy/fnlog.py" in line and line.startswith("COPY ")
                for line in dockerfile.splitlines())
+    # Every proxy/*.py copied into /srv/proxy/ must exist and be un-ignored in .dockerignore.
+    proxy_copies: list[str] = []
+    for line in dockerfile.replace("\\\n", " ").splitlines():
+        tokens = shlex.split(line, comments=True)
+        if not tokens or tokens[0].upper() != "COPY":
+            continue
+        args = [arg for arg in tokens[1:] if not arg.startswith("--")]
+        if args[-1] == "/srv/proxy/":
+            proxy_copies.extend(args[:-1])
+    assert proxy_copies, "Dockerfile must copy shared proxy modules into /srv/proxy/"
+    for source in proxy_copies:
+        assert (ROOT / source).is_file(), source
+        assert f"!{source}" in ignore, f"Missing !{source} in .dockerignore"
 
 
 @pytest.mark.parametrize("config", ["supervisord.conf", "supervisord-native.conf.in"])

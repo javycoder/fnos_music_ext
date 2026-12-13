@@ -15,6 +15,7 @@ proxy/*
 !proxy/direct_play.py
 !proxy/env_merge.py
 !proxy/fnlog.py
+!proxy/gateway_identity.py
 !proxy/netease_legacy.py
 !proxy/publicplaylists.py
 !proxy/version.py
