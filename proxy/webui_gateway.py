@@ -861,7 +861,25 @@ def handle_log_export(client: socket.socket, headers: dict[str, str], head_raw: 
     """POST /api/logs/export：选中的 NAS 目录内由当前用户身份落盘。"""
     connection = None
     try:
-        claims = _identity_claims_from_raw_head(head_raw)
+        pairs = _header_pairs_from_raw_head(head_raw)
+        claims = None
+        invalid_uid_claim = False
+        if pairs is not None:
+            try:
+                claims = gateway_identity.parse_untrusted_identity(pairs)
+            except gateway_identity.HeaderClaimsError as exc:
+                if exc.reason_code == "INVALID_USER_ID_CLAIM":
+                    try:
+                        admin_only = gateway_identity.parse_untrusted_identity(
+                            [(n, v) for n, v in pairs if n.lower() != b"x-trim-userid"]
+                        )
+                        if admin_only.admin_claim is True:
+                            invalid_uid_claim = True
+                    except gateway_identity.HeaderClaimsError:
+                        pass
+        if invalid_uid_claim:
+            client.sendall(_json_response(403, {"ok": False, "error": "缺少有效的飞牛用户身份"}))
+            return
         if claims is None or claims.admin_claim is not True:
             client.sendall(_json_response(403, {"ok": False, "error": "仅管理员可保存日志"}))
             return
