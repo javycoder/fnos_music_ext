@@ -1105,7 +1105,7 @@ test("洛雪源自动改为未激活：用户取消再激活明确选择重试�
 });
 
 test("洛雪源自动改为未激活：旧单源没有列表或仅有空列表，保留兼容项和显示名", async () => {
-  for (const present of [false, true]) {
+  for (const [present, renamed] of [[false, false], [true, false], [true, true]]) {
     reset();
     const pointer = "file:///data/lxmusic/uploads/%E6%85%A2%E6%BA%90.js";
     const marker = { id: "慢源.js", name: "公益源", url: "file:///data/lxserver/慢源.js", code: "resolve_timeout", at: Date.now() / 1000 };
@@ -1113,6 +1113,12 @@ test("洛雪源自动改为未激活：旧单源没有列表或仅有空列表�
     const presence = { FNMUSIC_LX_ENABLED: true, LX_SOURCE_URL: true, ...(present ? { LX_SOURCE_LIST: true } : {}) };
     enqueue("/app/fnmusic-ext/api/config", lxMirroredConfig(before, "rev-1", { presence }));
     await global.loadConfig();
+    if (renamed) {
+      global.deactivateLxSource(0);
+      els.get("#lx-url").value = pointer;
+      els.get("#lx-name").value = marker.id; // 显式选择默认文件名，也不能被运行时名称覆盖
+      await els.get("#lx-add").dispatch("click");
+    }
     els.get("#lx-url").value = "file:///draft.js";
     const item = { name: marker.name, url: pointer, id: marker.id, active: false };
     enqueue("/app/fnmusic-ext/api/status", lxAutoDisabledStatus(marker));
@@ -1120,7 +1126,7 @@ test("洛雪源自动改为未激活：旧单源没有列表或仅有空列表�
       LX_SOURCE_LIST: JSON.stringify([item]), LX_SOURCE_URL: "" }, "rev-2"));
     await global.loadStatus();
     assert.strictEqual(vm.runInThisContext("currentConfigRevision"), "rev-2");
-    assert.deepStrictEqual(vm.runInThisContext("lxSourceList"), [item]);
+    assert.deepStrictEqual(vm.runInThisContext("lxSourceList"), [renamed ? { ...item, name: marker.id } : item]);
     assert.strictEqual(els.get("#lx-url").value, "file:///draft.js");
   }
 });

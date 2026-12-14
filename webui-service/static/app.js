@@ -50,6 +50,7 @@ let qrTimer = null;
 let lxVerifiedUrl = null; // 已通过测试的 lx URL（保存时免二次校验提示用）
 let lxSourceList = [];    // 本地待保存配置；运行状态轮询不可覆盖 active
 let lxActivationEdits = new WeakSet(); // 即使用户先取消再激活，也要保留明确的激活意图
+let lxSourceNameEdits = new WeakSet();
 let lxSourceOrder = [];   // 洛雪稳定源 ID 顺序；停用时保留历史位置
 let lxRuntimeSnapshot = null; // /api/status 的只读运行快照
 // CPU 异常按稳定源 ID 缓存：刷新失败时保留已知红标，只把当前读数降为未知。
@@ -959,6 +960,7 @@ function applyConfigToForm() {
   $("#lx-probe-timeout").value = v.LX_PROBE_TIMEOUT || "3.0";
   lxSourceListDirty = false;
   lxActivationEdits = new WeakSet();
+  lxSourceNameEdits = new WeakSet();
   try {
     const rawList = v.LX_SOURCE_LIST;
     lxSourceList = rawList ? JSON.parse(rawList) : [];
@@ -3433,23 +3435,19 @@ async function lxAdoptAutoDisabledConfig() {
       || (cfg.presence.LX_SOURCE_LIST !== configPresence.LX_SOURCE_LIST
           && !(patch.legacyItem && cfg.presence.LX_SOURCE_LIST && !configPresence.LX_SOURCE_LIST))) return;
 
-  let adopted = false;
   for (const local of lxSourceList) {
-    if (!local || local.active !== true || !patch.disabled.has(local.url.trim()) || lxActivationEdits.has(local)) continue;
-    local.active = false;
+    if (!local || typeof local.url !== "string" || !patch.disabled.has(local.url.trim())) continue;
+    if (local.active === true && !lxActivationEdits.has(local)) local.active = false;
     if (patch.legacyItem) {
       if (!local.id && patch.legacyItem.id) local.id = patch.legacyItem.id;
-      if (patch.legacyItem.name && local.name === lxDefaultName(local.url)) local.name = patch.legacyItem.name;
+      if (patch.legacyItem.name && !lxSourceNameEdits.has(local)) local.name = patch.legacyItem.name;
     }
-    adopted = true;
   }
   configValues = next;
   configPresence = cfg.presence;
   currentConfigRevision = cfg.revision;
-  if (adopted) {
-    renderLxSourceList();
-    renderLxSourceOrder();
-  }
+  renderLxSourceList();
+  renderLxSourceOrder();
 }
 
 function lxCpuAlertFromSource(source) {
@@ -4053,10 +4051,14 @@ $("#lx-add").addEventListener("click", () => {
 
   const existingIdx = lxSourceList.findIndex((item) => item.url === url);
   if (existingIdx >= 0) {
-    lxSourceList[existingIdx].name = name;
+    const item = lxSourceList[existingIdx];
+    item.name = name;
+    lxSourceNameEdits.add(item);
     toast(`已更新列表中该源的名称为「${name}」`, "ok");
   } else {
-    lxSourceList.push({ name, url, active: false });
+    const item = { name, url, active: false };
+    lxSourceList.push(item);
+    lxSourceNameEdits.add(item);
     toast(`已添加「${name}」至洛雪源列表，点其「激活」并保存后生效`, "ok");
   }
   lxSourceListDirty = true;
