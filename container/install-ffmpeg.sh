@@ -15,8 +15,8 @@
 #      GitHub 代理站，官方直连兜底；海外构建保持官方直连优先；
 #   3. 镜像站候选带速度下限，低于下限持续一段时间即放弃；官方直连不设下限，
 #      弱网下慢但能成，不至于退化成发行版包回退；
-#   4. 各候选共用一份 .part 断点续传。换源续传可能拼出坏文件，所以结果一律按
-#      container/ffmpeg.version 的 sha256 校验，不信任何源。
+#   4. 各候选共用一份 .part 断点续传。结果一律按锁定 sha256 校验；换源拼接校验
+#      失败时，给当前源一次从头下载的机会。
 #
 # 日志约定：失败文案只用 "ERROR:" 前缀，不得写出带方括号的 ERROR 标记——应用
 # 中心会从安装日志里抓这种行放进失败弹窗（#109），成功路径上的提示不能被误收。
@@ -225,7 +225,7 @@ obtain_file() {
     # obtain_file <文件名> <锁定 sha256> <落位路径>
     # 返回 0 = 已落位；3 = 各源全部失败（.part 已清理）
     local name="$1" sha="$2" out="$3"
-    local base url part rc attempt size have
+    local base url part rc attempt resuming size have
     if [ -n "${CACHE_DIR}" ] && [ -f "${CACHE_DIR}/${name}" ] \
         && [ "$(sha256_of "${CACHE_DIR}/${name}")" = "${sha}" ]; then
         cp -f "${CACHE_DIR}/${name}" "${out}"
@@ -252,6 +252,8 @@ obtain_file() {
                 log_info "${name} 已收齐并通过 sha256 校验。"
                 return 0
             fi
+            resuming=0
+            [ ! -s "${part}" ] || resuming=1
             log_info "尝试从 ${url} 下载 ${name}..."
             rc=0
             fetch "${url}" "${part}" || rc=$?
@@ -262,8 +264,12 @@ obtain_file() {
                     log_info "${name} 下载完成并通过 sha256 校验。"
                     return 0
                 fi
-                log_warn "${url} 返回的内容与锁定 sha256 不符，丢弃后换下一个源。"
                 rm -f "${part}"
+                if [ "${resuming}" -eq 1 ] && [ "${attempt}" -eq 1 ]; then
+                    log_warn "${url} 续传后的内容与锁定 sha256 不符，从头重新下载..."
+                    continue
+                fi
+                log_warn "${url} 返回的内容与锁定 sha256 不符，丢弃后换下一个源。"
                 break
             fi
             if [ "${rc}" -eq 33 ]; then

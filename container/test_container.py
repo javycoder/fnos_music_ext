@@ -4,6 +4,7 @@
 """
 import ast
 import configparser
+import hashlib
 import os
 import re
 import subprocess
@@ -455,8 +456,100 @@ def test_dockerfile_build_cache_mounts():
     # Node：发行包落进缓存目录后再解压，缓存包先用新取的 SHASUMS256 校验
     node_step = text.split("RUN --mount=type=cache,id=fnmusic-node")[1].split("\nRUN ")[0]
     assert 'node_cache="/var/cache/fnmusic/node";' in node_step
-    assert "if node_fetch_shasums && node_verified; then" in node_step
+    assert 'if [ -s "${node_cache}/${node_file}" ] && node_fetch_shasums' in node_step
+    assert node_step.index('node_verified "${node_file}.part"') < node_step.index('mv -f "${node_cache}/${node_file}.part"')
     assert node_step.rindex("sha256sum -c -") < node_step.index("tar -xJf")
+
+
+_NODE_DOWNLOAD_STUBS = """
+dpkg() { printf '%s\\n' "${TEST_ARCH}"; }
+curl() {
+    url= out= next_is_out=0
+    for arg do
+        if [ "${next_is_out}" -eq 1 ]; then out="${arg}"; next_is_out=0; continue; fi
+        case "${arg}" in https://*) url="${arg}" ;; -o) next_is_out=1 ;; esac
+    done
+    case "${url}" in
+        "${NODE_DIST_MIRROR}/${NODE_VERSION}/"*) origin=official ;;
+        "https://npmmirror.com/mirrors/node/${NODE_VERSION}/"*) origin=mirror ;;
+        *) return 99 ;;
+    esac
+    asset="${url##*/}"
+    printf '%s/%s\\n' "${origin}" "${asset}" >> "${TEST_LOG}"
+    cp "${TEST_FIXTURES}/${origin}/${asset}" "${out}"
+}
+"""
+
+
+def _run_node_download(tmp_path, arch, *, official, mirror, cached=None):
+    """执行真实 Node RUN 的获取/校验段，curl 全部桩化，不解压、不读写系统目录。"""
+    dockerfile = (CONTAINER_DIR / "Dockerfile").read_text(encoding="utf-8")
+    step = dockerfile.split("RUN --mount=type=cache,id=fnmusic-node", 1)[1].split("\n", 1)[1]
+    step = step.split('\n    find "${node_cache}"', 1)[0].removesuffix(" \\")
+    step = step.replace('node_cache="/var/cache/fnmusic/node"', 'node_cache="${TEST_CACHE}"')
+    step = step.replace('node_shasums="/tmp/SHASUMS256.txt"', 'node_shasums="${TEST_SHASUMS}"')
+    assert '/var/cache/fnmusic/node' not in step and '/tmp/SHASUMS256.txt' not in step
+    assert "tar -xJf" not in step
+
+    version = re.search(r"^ARG NODE_VERSION=(\S+)$", dockerfile, re.M)[1]
+    node_arch = {"amd64": "x64", "arm64": "arm64"}[arch]
+    name = f"node-{version}-linux-{node_arch}.tar.xz"
+    other_name = f"node-{version}-linux-s390x.tar.xz"
+    good = b"expected Node archive bytes"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    if cached is not None:
+        (cache / name).write_bytes(cached)
+    fixtures = tmp_path / "fixtures"
+    for origin, kind in [("official", official), ("mirror", mirror)]:
+        folder = fixtures / origin
+        folder.mkdir(parents=True)
+        (folder / name).write_bytes(b"corrupt bytes" if kind == "corrupt" else good)
+        manifest_name = other_name if kind == "missing_entry" else name
+        checksum = hashlib.sha256(good).hexdigest()
+        (folder / "SHASUMS256.txt").write_bytes(f"{checksum}  {manifest_name}\n".encode("ascii"))
+    log = tmp_path / "curl.log"
+    log.touch()
+    result = subprocess.run(
+        ["sh", "-c", _NODE_DOWNLOAD_STUBS + step], capture_output=True, text=True, encoding="utf-8",
+        env={"PATH": os.environ["PATH"], "NODE_VERSION": version,
+             "NODE_DIST_MIRROR": "https://node.example.test/dist", "TEST_ARCH": arch,
+             "TEST_CACHE": cache.as_posix(), "TEST_FIXTURES": fixtures.as_posix(),
+             "TEST_LOG": log.as_posix(), "TEST_SHASUMS": (tmp_path / "shasums").as_posix()},
+        timeout=15,
+    )
+    calls = log.read_text(encoding="utf-8").splitlines()
+    return result, calls, cache, name, good
+
+
+@pytest.mark.parametrize("arch", ["amd64", "arm64"])
+@pytest.mark.parametrize("bad_first", ["corrupt", "missing_entry"])
+def test_dockerfile_node_rejects_invalid_mirror_before_caching(tmp_path, arch, bad_first):
+    result, calls, cache, name, good = _run_node_download(tmp_path, arch, official=bad_first, mirror="ok")
+    assert result.returncode == 0, result.stderr
+    # 冷缓存只随实际下载请求相同镜像的校验文件，不先做一轮 SHASUMS256 探测。
+    assert calls == [f"official/{name}", "official/SHASUMS256.txt",
+                     f"mirror/{name}", "mirror/SHASUMS256.txt"]
+    assert "未通过 SHASUMS256 校验" in result.stderr
+    assert list(cache.iterdir()) == [cache / name]
+    assert (cache / name).read_bytes() == good
+
+
+def test_dockerfile_node_all_mirrors_invalid_leaves_no_archive(tmp_path):
+    result, calls, cache, name, _ = _run_node_download(tmp_path, "amd64", official="corrupt", mirror="corrupt")
+    assert result.returncode == 1
+    assert calls == [f"official/{name}", "official/SHASUMS256.txt",
+                     f"mirror/{name}", "mirror/SHASUMS256.txt"]
+    assert not list(cache.iterdir())
+
+
+def test_dockerfile_node_cache_hit_only_fetches_shasums(tmp_path):
+    result, calls, cache, name, good = _run_node_download(
+        tmp_path, "amd64", official="ok", mirror="corrupt", cached=b"expected Node archive bytes",
+    )
+    assert result.returncode == 0, result.stderr
+    assert calls == ["official/SHASUMS256.txt"]
+    assert (cache / name).read_bytes() == good
 
 
 def test_dockerfile_assembly():

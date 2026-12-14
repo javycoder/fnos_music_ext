@@ -133,8 +133,8 @@ RUN set -eu; \
 # Node 发行包同时校验官方 SHASUMS256；镜像仅改变下载源，不改变被校验的文件名。
 # 必须排在 pip 层之后（原因见上）：官方 Node 最后安装，并断言 /usr/local/bin/node
 # 是官方 ELF 二进制而不是 pip 启动器、完整版本号等于锁定值。
-# 发行包放进构建缓存目录（见上方 cache mount 说明）：再次构建时先用新取的
-# SHASUMS256 校验缓存包，通过就不再下载；下载带速度下限，慢源很快让位给下一个镜像。
+# 有缓存包才先获取 SHASUMS256 校验；下载时逐源用同一镜像的 SHASUMS256 校验
+# .part，通过才写入缓存。下载带速度下限，慢源很快让位给下一个镜像。
 RUN --mount=type=cache,id=fnmusic-node,target=/var/cache/fnmusic/node,sharing=locked \
     set -eu; \
     case "$(dpkg --print-architecture)" in \
@@ -153,32 +153,36 @@ RUN --mount=type=cache,id=fnmusic-node,target=/var/cache/fnmusic/node,sharing=lo
         return 1; \
     }; \
     node_verified() { \
-        [ -s "${node_cache}/${node_file}" ] && [ -s "${node_shasums}" ] \
-        && (cd "${node_cache}" && grep "  ${node_file}\$" "${node_shasums}" | sha256sum -c - >/dev/null 2>&1); \
+        [ -s "${node_cache}/$1" ] && [ -s "${node_shasums}" ] \
+        && (cd "${node_cache}" && awk -v file="${node_file}" -v target="$1" \
+                'substr($0, 65) == "  " file {print substr($0, 1, 64) "  " target}' "${node_shasums}" \
+            | sha256sum -c - >/dev/null 2>&1); \
     }; \
     node_ok=0; \
-    if node_fetch_shasums && node_verified; then \
+    if [ -s "${node_cache}/${node_file}" ] && node_fetch_shasums && node_verified "${node_file}"; then \
         echo "[INFO] 构建缓存里的 ${node_file} 通过 SHASUMS256 校验，跳过下载。"; \
         node_ok=1; \
     else \
-        rm -f "${node_cache}/${node_file}"; \
+        rm -f "${node_cache}/${node_file}" "${node_cache}/${node_file}.part"; \
         for mirror in ${node_mirrors}; do \
             echo "[INFO] 尝试从 ${mirror%/}/${NODE_VERSION} 下载 ${node_file}..."; \
             if curl -fsSL --connect-timeout 15 --max-time 300 --speed-limit 102400 --speed-time 20 \
                     "${mirror%/}/${NODE_VERSION}/${node_file}" -o "${node_cache}/${node_file}.part" \
-                && curl -fsSL --connect-timeout 15 --max-time 60 "${mirror%/}/${NODE_VERSION}/SHASUMS256.txt" -o "${node_shasums}" \
-                && mv -f "${node_cache}/${node_file}.part" "${node_cache}/${node_file}"; then \
-                node_ok=1; \
-                break; \
+                && curl -fsSL --connect-timeout 15 --max-time 60 "${mirror%/}/${NODE_VERSION}/SHASUMS256.txt" -o "${node_shasums}"; then \
+                if node_verified "${node_file}.part"; then \
+                    mv -f "${node_cache}/${node_file}.part" "${node_cache}/${node_file}"; \
+                    node_ok=1; \
+                    break; \
+                fi; \
+                echo "[WARN] ${mirror%/}/${NODE_VERSION} 的 ${node_file} 未通过 SHASUMS256 校验，尝试下一个镜像。" >&2; \
             fi; \
             rm -f "${node_cache}/${node_file}.part"; \
         done; \
     fi; \
-    if [ "${node_ok}" -ne 1 ] || [ ! -s "${node_cache}/${node_file}" ] || [ ! -s "${node_shasums}" ]; then \
-        echo "ERROR: Node 发行包或 SHASUMS256 下载失败（${NODE_DIST_MIRROR} 与 npmmirror 均未成功）" >&2; \
+    if [ "${node_ok}" -ne 1 ]; then \
+        echo "ERROR: Node 发行包下载或 SHASUMS256 校验失败（${NODE_DIST_MIRROR} 与 npmmirror 均未成功）" >&2; \
         exit 1; \
     fi; \
-    (cd "${node_cache}" && grep "  ${node_file}\$" "${node_shasums}" | sha256sum -c -); \
     find "${node_cache}" -mindepth 1 -maxdepth 1 ! -name "${node_file}" -exec rm -rf {} +; \
     tar -xJf "${node_cache}/${node_file}" -C /usr/local --strip-components=1; \
     [ "$(head -c 4 /usr/local/bin/node | od -An -tx1 | tr -d ' \n')" = "7f454c46" ] \

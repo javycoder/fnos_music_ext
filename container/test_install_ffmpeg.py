@@ -33,6 +33,7 @@ REAL_TOOLS = ("sha256sum", "awk", "gunzip", "head", "grep", "wc", "tr", "cp", "m
 #   ok          正常服务，支持 Range（按偏移追加）
 #   norange     忽略 Range：已有 .part 时像 curl 一样报 33，否则整份下发
 #   stall:N     只发到第 N 字节就以超时退出（curl 28）；N 可写 half
+#   bad-stall   写入与发行包不兼容的前半段后超时
 #   drop:N      发到第 N 字节后连接中断（curl 18）；N 可写 half
 #   flaky       从零开始的那次连接中断（drop:half），之后的续传正常
 #   corrupt     退出码 0 但内容不对
@@ -77,6 +78,9 @@ case "${mode}" in
         [ "${target}" != "half" ] && [ "${target}" != "flaky" ] || target="$(( size / 2 ))"
         send_upto "${target}"
         case "${mode}" in stall:*) exit 28 ;; *) exit 18 ;; esac ;;
+    bad-stall)
+        head -c "$(( size / 2 ))" "${content}" | tr '\000-\377' '\000' > "${out}"
+        exit 28 ;;
     corrupt) printf 'corrupt %s' "$(basename "${url}")" > "${out}" ;;
     http:*) exit 22 ;;
     dns) exit 6 ;;
@@ -197,20 +201,21 @@ class Sandbox:
             "PATH": os.pathsep.join([str(self.bin), os.environ.get("PATH", "")]),
             "APT_MIRROR": "https://mirrors.tencent.com",
             "CURL_STUB_RULES": " ".join(f"{prefix}={mode}" for prefix, mode in (rules or {}).items()),
-            "CURL_STUB_CONTENT_DIR": str(self.content),
-            "CURL_STUB_LOG": str(self.log),
+            "CURL_STUB_CONTENT_DIR": self.content.as_posix(),
+            "CURL_STUB_LOG": self.log.as_posix(),
         })
         script_env.update(env or {})
         self.log.write_text("", encoding="utf-8", newline="\n")
-        command = [BASH, str(self.script), "--version-file", str(self.lock),
-                   "--dest", str(self.dest), "--license-dest", str(self.license),
-                   "--work-dir", str(self.work)]
+        # Git Bash 下用正斜杠，避免 sha256sum 为带反斜杠的文件名在哈希前加转义标记。
+        command = [BASH, self.script.as_posix(), "--version-file", self.lock.as_posix(),
+                   "--dest", self.dest.as_posix(), "--license-dest", self.license.as_posix(),
+                   "--work-dir", self.work.as_posix()]
         if cache:
-            command += ["--cache-dir", str(self.cache)]
+            command += ["--cache-dir", self.cache.as_posix()]
         if arch:
             command += ["--arch", arch]
         command += list(extra_args)
-        result = subprocess.run(command, env=script_env, capture_output=True, text=True, encoding="utf-8")
+        result = subprocess.run(command, env=script_env, capture_output=True, text=True, encoding="utf-8", timeout=30)
         calls = []
         for line in self.log.read_text(encoding="utf-8").splitlines():
             if not line.startswith("call mode="):
@@ -358,14 +363,27 @@ def test_sha256_mismatch_discards_file_and_moves_on(box):
     assert "sha256 不符" in run.err
 
 
-def test_corrupt_resume_result_is_rejected(box):
-    """换源续传可能拼出坏文件：最终 sha256 兜底，宁可失败也不把坏文件装进去。"""
+def test_incompatible_partial_retries_healthy_source_from_zero(box):
+    """后一个源正确支持 Range，但不能和前一个源留下的坏前缀拼用。"""
+    run = box.run(rules={NPM: "bad-stall", GHFAST: "ok"})
+    assert run.rc == 0, run.err
+    assert run.hosts() == ["registry.npmmirror.com", "ghfast.top", "ghfast.top"]
+    assert run.offsets() == [0, GZ_HALF, 0]
+    assert box.dest.read_bytes() == FAKE_X64
+    assert (box.cache / "ffmpeg-linux-x64.gz").read_bytes() == box.assets["ffmpeg-linux-x64.gz"]
+
+
+def test_corrupt_resume_and_clean_retry_are_rejected(box):
+    """续传结果和从头重试的结果都不对：不再重试该源，也不安装或缓存坏文件。"""
     run = box.run(rules={NPM: "drop:half", GHFAST: "corrupt"})
     assert run.rc == 3
-    # npm 中断两次 → ghfast 续传后内容不对 → 丢弃，后面的源从零开始但都不可用
-    assert run.hosts()[:3] == ["registry.npmmirror.com"] * 2 + ["ghfast.top"]
-    assert run.offsets()[:4] == [0, GZ_HALF, GZ_HALF, 0]
-    assert box.dest.exists() is False
+    assert run.hosts() == ["registry.npmmirror.com"] * 2 + ["ghfast.top"] * 2 + [
+        "gh-proxy.com", "github.moeyy.xyz", "github.com",
+    ]
+    assert run.offsets() == [0, GZ_HALF, GZ_HALF, 0, 0, 0, 0]
+    assert not box.dest.exists()
+    assert not box.cache.exists()
+    assert not box.work.exists()
     assert "sha256 不符" in run.err
 
 
