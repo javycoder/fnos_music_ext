@@ -2,8 +2,8 @@
 from proxy import env_merge
 
 
-def _first(text: str, key: str) -> str:
-    return next(value for name, value in env_merge.parse_env_text(text)[0] if name == key)
+def _effective_value(text: str, key: str) -> str:
+    return dict(env_merge.parse_env_text(text)[0])[key]
 
 
 def test_parse_env_text_follows_file_rules():
@@ -15,7 +15,7 @@ def test_parse_env_text_follows_file_rules():
     assert env_merge.parse_env_text(None) == ([], [])
 
 
-def test_replace_env_value_changes_only_the_first_assignment_of_that_key():
+def test_replace_env_value_changes_only_the_effective_assignment_of_that_key():
     text = ("# 头注释\n"
             "LX_SOURCE_LIST='[{\"active\":true}]'\n"
             "LX_SOURCE_URL='https://s/a.js'\r\n"
@@ -25,14 +25,14 @@ def test_replace_env_value_changes_only_the_first_assignment_of_that_key():
     assert replaced is True
     assert updated == (
         "# 头注释\n"
-        "LX_SOURCE_LIST='[{\"active\":false}]'\n"
+        "LX_SOURCE_LIST='[{\"active\":true}]'\n"
         "LX_SOURCE_URL='https://s/a.js'\r\n"
         "OTHER='1'  # note\n"
-        "LX_SOURCE_LIST='dup'\n")
+        "LX_SOURCE_LIST='[{\"active\":false}]'\n")
     # 新值按文件规则加引号，读回时与写入的一致
-    assert _first(updated, "LX_SOURCE_LIST") == '[{"active":false}]'
+    assert _effective_value(updated, "LX_SOURCE_LIST") == '[{"active":false}]'
     quoted, _ = env_merge.replace_env_value("K=1\n", "K", "it's \"ok\"")
-    assert _first(quoted, "K") == "it's \"ok\""
+    assert _effective_value(quoted, "K") == "it's \"ok\""
 
 
 def test_replace_env_value_leaves_text_untouched_without_that_key():
