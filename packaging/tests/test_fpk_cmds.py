@@ -622,6 +622,122 @@ def test_install_callback_surfaces_buildkit_error_context_without_pollution(sb):
     assert "> [4/7] RUN" not in trim_log
 
 
+_BUILDKIT_RUN_NOISE = (
+    'set -eu; fix_dns() { probe_host="deb.debian.org"; '
+    + "retry_buildkit_dns; " * 24
+    + 'echo "ERROR: buildkit-title-noise-must-not-win"; }'
+)
+
+
+def _run_buildkit_install_callback(sb, log_text: str):
+    sb.make_repo()
+    log = sb.pkgvar / "fnmusic-app.log"
+    log.write_text(log_text, encoding="utf-8")
+    result = sb.run("install_callback", wizard_sources="musicdl",
+                    STUB_INSTALL_RC="7")
+    assert result.returncode == 1
+    trim_log = (sb.tmp / "trim-log.txt").read_text(encoding="utf-8")
+    return log, result, trim_log
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        "#9 [4/10] RUN",
+        "#9 [runtime-base  4/10] RUN",
+        "#9\t[  runtime-base   4/10  ]\tRUN",
+        "#9 [linux/arm64 4/10] RUN",
+        "#9 [fnmusic-sources runtime-base linux/amd64 4/10] RUN",
+        "fnmusic-sources | #9 [runtime-base 4/10] RUN",
+    ],
+    ids=["no-stage", "stage", "spacing", "platform", "service-platform-stage",
+         "service-pipe"],
+)
+def test_install_callback_filters_buildkit_run_title_variants(sb, step):
+    """有/无阶段、不同空格、平台/服务前缀的 RUN 标题不得挤掉真实弹窗错误。"""
+    _, _, trim_log = _run_buildkit_install_callback(
+        sb,
+        f"{step} {_BUILDKIT_RUN_NOISE}\n"
+        "\033[31m[ERROR]\033[0m real-buildkit-failure\n")
+    assert "real-buildkit-failure" in trim_log
+    assert "buildkit-title-noise-must-not-win" not in trim_log
+    assert "fix_dns" not in trim_log
+
+
+def test_install_callback_filters_buildkit_legacy_context_echoes(sb):
+    """旧 Docker/上下文回显同样不得挤掉真实错误。"""
+    noise = "context-noise-" * 40
+    _, _, trim_log = _run_buildkit_install_callback(
+        sb,
+        f'  28 |     # echo "ERROR: {noise}"\n'
+        f' > [4/7] RUN echo "ERROR: {noise}"\n'
+        f'Step 4/10 : RUN echo "ERROR: {noise}"\n'
+        "\033[31m[ERROR]\033[0m real-legacy-build-failure\n")
+    assert "real-legacy-build-failure" in trim_log
+    assert "context-noise" not in trim_log
+
+
+@pytest.mark.parametrize(
+    "real_line",
+    [
+        "ERROR: build #9 [runtime-base  4/10] RUN stays",
+        "[ERROR] build #9 [linux/amd64 4/10] RUN stays",
+        "E: build context Step 4/10 : RUN stays",
+        "ERROR: failed to solve: build #9 [fnmusic-sources runtime-base 4/10] RUN stays",
+        "#9 3.2 ERROR: failed to solve: see [runtime-base 4/10] RUN x",
+    ],
+    ids=["plain-error", "bracket-error", "apt-error", "solve-error",
+         "numbered-solve-error"],
+)
+def test_install_callback_keeps_buildkit_real_marker_variants(sb, real_line):
+    """真实错误中仅提到标题/上下文片段时必须原样保留，不能被锚点过滤误伤。"""
+    _, _, trim_log = _run_buildkit_install_callback(sb, real_line + "\n")
+    assert real_line in trim_log
+
+
+def test_install_callback_buildkit_fallback_keeps_ordinary_tail(sb):
+    """无真实标记回退时同样过滤标题，但保留普通尾行、路径和原始日志。"""
+    title = f"#9 [runtime-base  4/10] RUN {_BUILDKIT_RUN_NOISE}"
+    context_path = "/var/lib/fnmusic-ext/builder-context.log"
+    log, result, trim_log = _run_buildkit_install_callback(
+        sb,
+        f"{title}\n"
+        "ordinary-tail-line\n"
+        f"builder context: {context_path}\n"
+        "last ordinary line\n")
+    assert "buildkit-title-noise-must-not-win" not in trim_log
+    assert "fix_dns" not in trim_log
+    assert "ordinary-tail-line" in trim_log
+    assert context_path in trim_log
+    assert "last ordinary line" in trim_log
+    # 弹窗摘要不改写原始日志，stderr 仍能看到安装器原始尾行。
+    assert title in result.stderr
+    assert title in log.read_text(encoding="utf-8")
+
+
+def test_common_buildkit_summaries_keep_length_limits(sb):
+    """错误摘要/无标记回退继续保留原有 400/300 字符上限。"""
+    long_error = "ERROR: " + "镜像构建真实失败原因" * 40
+    long_ordinary = "普通尾行与日志路径：/var/log/apps/fnmusic-ext-install.log " * 12
+    assert len(long_error) > 400
+    assert len(long_ordinary) > 300
+
+    log = sb.pkgvar / "fnmusic-app.log"
+    log.write_text(long_error + "\n", encoding="utf-8")
+    script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
+              'printf \'%s\' "$(fnmusic_error_brief)"\n')
+    out = sb.bash(script)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == long_error[:400]
+
+    log.write_text(long_ordinary + "\n", encoding="utf-8")
+    script = (f'set -uo pipefail\nSELF_DIR="{sb.cmd}"\n. "{sb.cmd}/_common"\n'
+              'printf \'%s\' "$(fnmusic_log_tail_brief)"\n')
+    out = sb.bash(script)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == long_ordinary[:300]
+
+
 def test_install_callback_copies_output_to_durable_log(sb):
     """安装过程写到回滚删不掉的日志，弹窗给出该路径而不是 TRIM_PKGVAR。"""
     sb.make_repo(stub="""#!/bin/bash

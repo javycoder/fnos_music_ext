@@ -38,22 +38,31 @@ fnmusic_fail() {
     exit 1
 }
 
+fnmusic_filter_build_echo() {
+    # Drop builder progress/context lines that repeat the RUN script. Match
+    # only structural line starts so real errors quoting similar fragments
+    # remain visible.
+    grep -avE \
+        -e '^[[:space:]]*([[:alnum:]_.-]+[[:space:]]*[|][[:space:]]*)?#[[:space:]]*[0-9]+[[:space:]]+\[[^]]*[0-9]+[[:space:]]*/[[:space:]]*[0-9]+[[:space:]]*\][[:space:]]+RUN([[:space:]]|$)' \
+        -e '^[[:space:]]*(>|=>)[[:space:]]+\[[^]]*[0-9]+[[:space:]]*/[[:space:]]*[0-9]+[[:space:]]*\][[:space:]]+RUN([[:space:]]|$)' \
+        -e '^[[:space:]]*[0-9]+[[:space:]]*[|]' \
+        -e '^[[:space:]]*Step[[:space:]]+[0-9]+[[:space:]]*/[[:space:]]*[0-9]+[[:space:]]*:[[:space:]]*RUN([[:space:]]|$)' \
+        || true
+}
+
 fnmusic_error_brief() {
     # Installer/build error lines for the App Center popup. Matched markers:
     # the installer's "[ERROR]" prefix plus plain "ERROR:" lines (Dockerfile
     # guidance, "ERROR: failed to solve") and apt "E:" lines — real build
     # failures never use the bracketed marker, a bracket-only grep hid them.
-    # BuildKit echoes must stay out: step titles ("#12 [ 3/20] RUN ..." repeat
-    # the whole RUN script), failed-step headers (" > [4/7] RUN ...") and the
-    # numbered Dockerfile context printed around a failing line ("  28 | ..." /
-    # "  29 | >>> RUN ..."). Otherwise a comment that merely mentions an error
-    # marker is mistaken for an error line and crowds the real cause out of
-    # the 400-char popup (issue #109).
+    # BuildKit/legacy echoes are dropped by fnmusic_filter_build_echo; they
+    # repeat the whole RUN script and can crowd the real cause out of the
+    # 400-char popup (issue #109).
     local log="${1:-${FNMUSIC_LOG}}"
     [ -f "${log}" ] || return 0
     sed $'s/\x1b\\[[0-9;]*m//g' "${log}" 2>/dev/null \
         | grep -aE '\[ERROR\]|ERROR:|(^|[^A-Za-z])E: ' \
-        | grep -avE '\[ [0-9]+/[0-9]+\] RUN |^[[:space:]]*[0-9]+[[:space:]]*\||^[[:space:]]*> ' \
+        | fnmusic_filter_build_echo \
         | tail -n 5 \
         | tr '\n' ' ' \
         | { python3 -c 'import sys; sys.stdout.write(sys.stdin.read()[:400])' 2>/dev/null || cut -c1-400; }
@@ -65,6 +74,7 @@ fnmusic_log_tail_brief() {
     local log="${1:-${FNMUSIC_LOG}}"
     [ -f "${log}" ] || return 0
     sed $'s/\x1b\\[[0-9;]*m//g' "${log}" 2>/dev/null \
+        | fnmusic_filter_build_echo \
         | tail -n 5 \
         | tr '\n' ' ' \
         | { python3 -c 'import sys; sys.stdout.write(sys.stdin.read()[:300])' 2>/dev/null || cut -c1-300; }
