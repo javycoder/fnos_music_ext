@@ -47,6 +47,22 @@ MAX_RESOLVE_FRAME_BYTES = 64 * 1024
 DEFAULT_INIT_TIMEOUT_S = 15.0
 DEFAULT_STOP_BUDGET_S = 5.0
 DEFAULT_IMPORT_TIMEOUT_S = 20.0
+# 启动恢复的专用期限：正常脚本初始化远低于 1 秒，拖住启动的脚本不该让整个服务
+# 等满手动激活才需要的 15 秒。显式激活单个源仍用 init_timeout_s。
+STARTUP_INIT_TIMEOUT_S = 6.0
+# 启动失败后自动改为未激活的失败码。保守白名单：只列明确的脚本自身问题，
+# 运行环境缺失（node_*、*_missing）、进程崩溃等一律保持激活并显示错误。
+STARTUP_DEACTIVATE_CODES = frozenset({
+    "initialization_failed",
+    "unsafe_vm_required",
+    "script_empty",
+    "script_too_large",
+    "script_not_utf8",
+    "init_response_too_large",
+    "source_file_missing",
+    "source_file_unreadable",
+    "unsafe_source_file",
+})
 SOURCE_ID_RE = re.compile(r"^[^\\/\x00-\x1f]{1,240}\.js$")
 
 
@@ -542,6 +558,7 @@ class SourceRuntimeManager:
         node_bin: str | None = None,
         worker_path: str | Path | None = None,
         init_timeout_s: float = DEFAULT_INIT_TIMEOUT_S,
+        startup_init_timeout_s: float = STARTUP_INIT_TIMEOUT_S,
         stop_budget_s: float = DEFAULT_STOP_BUDGET_S,
         cpu_monitor: SourceCpuMonitor | None = None,
         monitor_interval_s: float | None = None,
@@ -561,6 +578,7 @@ class SourceRuntimeManager:
         self.node_bin = str(node_bin or os.environ.get("FNMUSIC_NODE_BIN") or "node")
         self.worker_path = Path(worker_path or Path(__file__).resolve().parent / "source_worker.cjs")
         self.init_timeout_s = float(init_timeout_s)
+        self.startup_init_timeout_s = float(startup_init_timeout_s)
         self.stop_budget_s = float(stop_budget_s)
         interval = monitor_interval_s
         if interval is None:
@@ -620,13 +638,47 @@ class SourceRuntimeManager:
             for record in enabled:
                 source_id = str(record.get("id") or "")
                 try:
-                    await self._start_record(record, deadline=time.monotonic() + self.init_timeout_s)
+                    await self._start_record(
+                        record,
+                        deadline=time.monotonic() + min(self.init_timeout_s, self.startup_init_timeout_s),
+                    )
                 except (SourceRuntimeError, OSError, ValueError) as exc:
-                    self._last_errors[source_id] = self._error_code(exc)
-                    logger.warning("洛雪源启动恢复失败 source=%s code=%s", source_id, self._error_code(exc))
+                    code = self._error_code(exc)
+                    self._last_errors[source_id] = code
+                    logger.warning("洛雪源启动恢复失败 source=%s code=%s", source_id, code)
+                    if self._startup_deactivates(exc):
+                        await self._deactivate_after_startup_failure(records, record, code)
             self._started = True
             if self._monitor_task is None and linux_monitoring_available():
                 self._monitor_task = asyncio.create_task(self._monitor_loop())
+
+    @staticmethod
+    def _startup_deactivates(exc: BaseException) -> bool:
+        """启动失败是否属于脚本自身问题；拿不准的一律不改激活状态。"""
+        if isinstance(exc, SourceRuntimeError):
+            if isinstance(exc, SourceResolveTimeout):
+                return True
+            return exc.code in STARTUP_DEACTIVATE_CODES
+        # _error_code 把内置 TimeoutError 与脚本文件读写错误也归为脚本问题。
+        return isinstance(exc, (TimeoutError, FileNotFoundError, PermissionError))
+
+    async def _deactivate_after_startup_failure(
+        self, records: list[dict], record: dict, code: str,
+    ) -> None:
+        """把启动失败的脚本改为未激活并记下原因；写不进去时保持原状，下次启动再试。"""
+        sid = str(record.get("id") or "")
+        try:
+            done = await self._disable_record(
+                records,
+                record,
+                time.monotonic() + self.stop_budget_s,
+                auto_disabled={"code": code, "at": time.time()},
+            )
+        except (OSError, ValueError) as exc:
+            logger.warning("洛雪源启动失败，但未能改为未激活 source=%s: %s", sid, type(exc).__name__)
+            return
+        if done:
+            logger.warning("洛雪源启动失败，已自动改为未激活 source=%s code=%s", sid, code)
 
     async def close(self) -> None:
         if self._closed and not self._runtimes:
@@ -769,6 +821,8 @@ class SourceRuntimeManager:
         try:
             record["size"] = len(script.encode("utf-8"))
             record["uploadTime"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            # 脚本已换：针对旧脚本的“启动失败后自动改为未激活”原因不再成立。
+            record.pop("auto_disabled", None)
             self._merge_runtime_metadata(record, probe)
             self._save_records(records)
             if was_enabled:
@@ -845,12 +899,18 @@ class SourceRuntimeManager:
         except (OSError, SourceRuntimeError):
             logger.error("洛雪源替换回滚失败，未能恢复原脚本 source=%s", source_id)
 
-    async def set_enabled(self, source_id: str, enabled: bool, *, deadline: float) -> bool:
+    async def set_enabled(
+        self, source_id: str, enabled: bool, *, deadline: float, automatic: bool = False,
+    ) -> bool:
         async with self._lock:
             records = self._load_records()
             record = self._find_record(records, source_id)
             sid = str(record["id"])
             if enabled:
+                if automatic and record.get("auto_disabled"):
+                    # 启动恢复不重试启动时已改为未激活的脚本；只有显式保存才会重新激活。
+                    logger.info("洛雪源启动时已改为未激活，启动恢复不再激活 source=%s", sid)
+                    return True
                 return await self._enable_record(records, record, deadline)
             return await self._disable_record(records, record, deadline)
 
@@ -977,6 +1037,8 @@ class SourceRuntimeManager:
             self._last_errors[sid] = self._error_code(exc)
             raise
         record["enabled"] = True
+        # 显式激活成功后，启动失败留下的“已自动改为未激活”原因不再成立。
+        record.pop("auto_disabled", None)
         self._merge_runtime_metadata(record, runtime)
         try:
             self._save_records(records)
@@ -989,7 +1051,15 @@ class SourceRuntimeManager:
         self._last_errors.pop(sid, None)
         return True
 
-    async def _disable_record(self, records: list[dict], record: dict, deadline: float) -> bool:
+    async def _disable_record(
+        self,
+        records: list[dict],
+        record: dict,
+        deadline: float,
+        *,
+        auto_disabled: dict | None = None,
+    ) -> bool:
+        """``auto_disabled`` 记录“启动失败后自动改为未激活”的原因，随记录落盘。"""
         sid = str(record["id"])
         runtime = self._runtimes.get(sid)
         previous = dict(record)
@@ -1001,6 +1071,10 @@ class SourceRuntimeManager:
             if not stopped:
                 return False
         record["enabled"] = False
+        if auto_disabled is not None:
+            record["auto_disabled"] = dict(auto_disabled)
+        else:
+            record.pop("auto_disabled", None)
         try:
             self._save_records(records)
         except BaseException:

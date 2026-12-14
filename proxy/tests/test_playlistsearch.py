@@ -181,3 +181,31 @@ def test_corrupt_grant_file_does_not_authorize(tmp_path, monkeypatch):
     assert playlistsearch.restore_discovered(lambda _guid: None) == []
     entry = {"provider": "lx", "source": "kw", "kind": "playlist", "id": "1"}
     assert playlistsearch.discovery_allows("user-a", entry, _conf(lx_enabled=True, lx_sources=["kw"])) is False
+
+
+@pytest.mark.anyio
+async def test_search_show_source_controls_playlist_card_prefix_and_updates_cached_session():
+    fetch_calls = []
+
+    async def fetch(target, keyword, page, timeout):
+        fetch_calls.append((target.provider, target.source, page))
+        return {"items": [_item(target.source, f"{target.source}-歌单")], "raw_count": 1, "has_more": False}
+
+    async def platforms(timeout):
+        return ["kw"], True
+
+    common = dict(user_guid="user-a", keyword="华语", page=1, size=24, official_total=0,
+                  deadline=time.monotonic() + 2, resolve_platforms=platforms, fetch_page=fetch)
+    first = await playlistsearch.load_page(
+        conf=_conf(netease_enabled=True, lx_enabled=True, lx_sources=["kw"], search_show_source=False),
+        **common,
+    )
+    assert [card["name"] for card in first.cards] == ["netease-歌单", "kw-歌单"]
+
+    # 同一缓存会话内打开开关，无需重查上游即可恢复来源前缀
+    second = await playlistsearch.load_page(
+        conf=_conf(netease_enabled=True, lx_enabled=True, lx_sources=["kw"], search_show_source=True),
+        **common,
+    )
+    assert [card["name"] for card in second.cards] == ["[网易] netease-歌单", "[酷我] kw-歌单"]
+    assert len(fetch_calls) == 2

@@ -100,7 +100,6 @@ async def run_case(client, tc, duration: float, sample_rate: int, slow: bool,
         session = await tc.ensure_session(
             guid, str(source), duration, root=str(cache_root),
             bitrate="128k", hls_time=hls_time, max_active=1,
-            max_cache_bytes=64 * 1024 * 1024,
         )
     finally:
         tc._ffmpeg_argv = original_argv

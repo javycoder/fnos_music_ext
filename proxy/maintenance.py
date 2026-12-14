@@ -527,35 +527,18 @@ class _Engine:
                               not _db_has_stem(self.database(), s), sensitive=True)
 
     async def caches(self):
-        rolling = []
         async for path, st in self.walk(self.cache, 2):
             rel = os.path.relpath(path, self.cache)
             parts = rel.split('/')
             name = parts[-1]
             ext = os.path.splitext(name)[1][1:].lower()
-            if len(parts) == 1 and name.startswith('online_') and ext in AUDIO:
-                rolling.append((path, st))
-            elif PART.fullmatch(name) or (len(parts) == 2 and parts[0] == 'covers'
-                                         and re.fullmatch(r'tmp[^/]*\.tmp', name)):
+            if PART.fullmatch(name) or (len(parts) == 2 and parts[0] == 'covers'
+                                        and re.fullmatch(r'tmp[^/]*\.tmp', name)):
                 await self.remove(path, st, 'temporary', lambda t=st: self.old(t), sensitive=True)
             elif len(parts) == 2 and parts[0] == 'covers':
                 age = 7 * DAY if COVER.fullmatch(name) else 14 * DAY if COVER_URL.fullmatch(name) else None
                 if age is not None:
                     await self.remove(path, st, 'covers', lambda t=st, a=age: self.old(t, a))
-        rolling.sort(key=lambda item: item[1].st_mtime_ns, reverse=True)
-        keep = max(0, int(self.runtime.CONF.get('tee_cache_max', 2)))
-        for path, st in rolling[keep:]:
-            stem = os.path.splitext(path)[0]
-            def eligible(p=path, s=stem, t=st):
-                if self.runtime.CONF.get('tee_save_enabled') or not self.old(t):
-                    return False
-                if any(_within(p, r) for r in self.media if r != self.cache):
-                    return False
-                # All refs (including malformed ones) make cache audio uncertain.
-                if _present(s + '.ref') or any(self.ref_stem(r) == s for r in self.refs if _present(r)):
-                    return False
-                return not _db_has_stem(self.database(), s)
-            await self.remove(path, st, 'rolling', eligible, sensitive=True)
 
     def hls_inventory(self, directory):
         files = {}
@@ -610,12 +593,9 @@ class _Engine:
             except (OSError, ValueError) as exc:
                 self.error('hls', directory, exc)
             await asyncio.sleep(0)
-        quota = max(16, int(self.runtime.CONF.get('transcode_cache_max_mb') or 512)) * 1024 * 1024
-        total = sum(sum(st.st_size for st in files.values())
-                    for _, _, files, _, usable in entries if usable)
-        entries.sort(key=lambda e: e[2].get('state.json', e[1]).st_mtime_ns)
         for directory, snapshot, files, unknown, usable in entries:
-            if usable and total <= quota:
+            if usable:
+                # 完整 HLS 由统一试听/转码缓存回收器按容量与存活时间处理。
                 continue
             await asyncio.sleep(0)
             try:
@@ -644,11 +624,6 @@ class _Engine:
                                       lambda: True, sensitive=True, hls=True, cooperate=False)
                     if self.job['removed'] == before:
                         break
-                if self.job['removed'] - removed_before == len(files):
-                    if usable:
-                        total -= sum(st.st_size for st in files.values())
-                    # Empty-directory removal is optional: retaining the empty
-                    # directory avoids an external rename/rmdir TOCTOU window.
             except (OSError, ValueError) as exc:
                 self.error('hls', directory, exc)
 

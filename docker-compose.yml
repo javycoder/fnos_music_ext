@@ -4,7 +4,7 @@
 # 运行期切源在 WebUI（8774）内完成：写 .env + 同容器 supervisorctl stop/start，秒级生效。
 #
 # 基础镜像 / pip / apt 源可由根目录 .env 覆盖（FNMUSIC_BASE_IMAGE / FNMUSIC_PIP_INDEX /
-# FNMUSIC_APT_MIRROR），其中基础镜像由 ensure_base_image.sh 自动探测维护：
+# FNMUSIC_APT_MIRROR / FNMUSIC_FFMPEG_MIRRORS），其中基础镜像由 ensure_base_image.sh 自动探测维护：
 # 国内镜像优先直连（绕开 daemon 加速器），官方源兜底（不修改系统 Docker 配置，仅本应用构建生效）。
 #
 # 数据卷 ./sources-data:/data：网易登录态（XDG 目录）+ 洛雪源脚本缓存与 state.json。
@@ -24,6 +24,8 @@ services:
         BASE_IMAGE: ${FNMUSIC_BASE_IMAGE:-python:3.13-slim}
         PIP_INDEX_URL: ${FNMUSIC_PIP_INDEX:-https://mirrors.tencent.com/pypi/simple/}
         APT_MIRROR: ${FNMUSIC_APT_MIRROR:-https://mirrors.tencent.com}
+        # 静态 ffmpeg 下载源逃生口（空格分隔的发行目录基础 URL），空 = 内置链路
+        FFMPEG_MIRRORS: ${FNMUSIC_FFMPEG_MIRRORS:-}
     image: fnmusic-sources:latest
     container_name: fnmusic-sources
     ports:

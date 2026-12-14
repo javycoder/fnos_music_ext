@@ -819,3 +819,92 @@ def test_vip_tag_stacks_with_source_tag_and_strips_clean():
     assert vo["title"] == "[music box] [VIP] 新歌"
     # 一次调用剥净全部前缀（业务命名直接可用）
     assert strip_source_tag(vo["title"]) == "新歌"
+
+
+def test_search_show_source_toggle_controls_song_search_but_keeps_vip(monkeypatch):
+    """search_show_source=False 时单曲搜索隐藏来源前缀，保留 [VIP] 且热重载即时生效。"""
+    monkeypatch.setitem(CONF, "musicdl_enabled", True)
+    monkeypatch.setitem(CONF, "netease_enabled", True)
+    monkeypatch.setitem(CONF, "lx_enabled", True)
+    monkeypatch.setitem(CONF, "search_show_source", False)
+    _set_lx_source(monkeypatch, "", [{"name": "星海源", "url": "http://s1/one.js", "active": True}])
+    _LX_SCRIPT_MAP_CACHE.update(ts=time.monotonic(), by_platform={"kg": "星海源"})
+
+    def upstream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "code": 0,
+            "msg": "OK",
+            "data": {
+                "list": [{"guid": "local:101", "title": "夜曲", "artist": "周杰伦", "album": "十一月的萧邦", "duration": 226000}],
+                "total": 1,
+            },
+        })
+
+    def netease_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/songs/detail":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        return httpx.Response(200, json={"ok": True, "data": [
+            {"song_id": "201", "song_name": "晴天", "artist": "周杰伦", "album_name": "叶惠美", "duration": 269},
+        ]})
+
+    def musicdl_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "items": [
+            {"id": "migu:600902", "source": "migu", "title": "稻香", "artist": "周杰伦", "album": "魔杰座", "duration_s": 223, "ext": "mp3"},
+        ]})
+
+    def lx_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True, "items": [
+            {"id": "lx:kg:ABC123", "lx_source": "kg", "title": "花海", "artist": "周杰伦", "album": "魔杰座", "duration_s": 264, "ext": "flac"},
+        ]})
+
+    app.state.upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream_handler), base_url="http://unix")
+    app.state.musicbox_client = httpx.AsyncClient(transport=httpx.MockTransport(netease_handler), base_url="http://127.0.0.1:8770")
+    app.state.netease_client = app.state.musicbox_client
+    app.state.musicdl_client = httpx.AsyncClient(transport=httpx.MockTransport(musicdl_handler), base_url="http://127.0.0.1:8768")
+    app.state.lx_client = httpx.AsyncClient(transport=httpx.MockTransport(lx_handler), base_url="http://127.0.0.1:8772")
+
+    with TestClient(app) as client:
+        resp_off = client.get("/music/api/v1/search/track?keyword=周杰伦")
+        assert [it["title"] for it in resp_off.json()["data"]["list"]] == ["夜曲", "晴天", "稻香", "花海"]
+
+        # 命中缓存时开启开关：下一次请求立即显示各来源前缀
+        monkeypatch.setitem(CONF, "search_show_source", True)
+        resp_on = client.get("/music/api/v1/search/track?keyword=周杰伦")
+        assert [it["title"] for it in resp_on.json()["data"]["list"]] == [
+            "夜曲", "[music box] 晴天", "[dl] 稻香", "[星海源-kg] 花海",
+        ]
+
+    # merge_online_tracks 关闭来源显示时仍保留 [VIP] 提示
+    monkeypatch.setitem(CONF, "search_show_source", False)
+    vip_merged = pa.merge_online_tracks(
+        {"code": 0, "data": {"list": [], "total": 0}},
+        [{"id": "netease:301", "source": "netease", "title": "试听歌", "artist": "歌手", "duration_s": 200, "needs_vip": True}],
+        selected=True,
+    )
+    assert vip_merged["data"]["list"][0]["title"] == "[VIP] 试听歌"
+
+
+def test_env_hot_reload_search_show_source(tmp_path, monkeypatch):
+    """FNMUSIC_SEARCH_SHOW_SOURCE 默认开启；合法热重载生效，非法忽略，空值回退默认。"""
+    monkeypatch.setenv("FNMUSIC_SEARCH_SHOW_SOURCE", "")
+    monkeypatch.setattr(pa, "CONF", dict(CONF))
+    assert "search_show_source" in pa.CONF
+    env_file = tmp_path / ".env"
+
+    env_file.write_text("FNMUSIC_SEARCH_SHOW_SOURCE=false\n", encoding="utf-8")
+    changed = apply_env_hot_reload(str(env_file))
+    assert "search_show_source" in changed
+    assert pa.CONF["search_show_source"] is False
+    assert os.environ.get("FNMUSIC_SEARCH_SHOW_SOURCE") == "false"
+
+    # 拼写错误不覆盖现有配置与环境变量
+    env_file.write_text("FNMUSIC_SEARCH_SHOW_SOURCE=typo\n", encoding="utf-8")
+    assert apply_env_hot_reload(str(env_file)) == []
+    assert pa.CONF["search_show_source"] is False
+    assert os.environ.get("FNMUSIC_SEARCH_SHOW_SOURCE") == "false"
+
+    # 空值恢复默认 True
+    env_file.write_text("FNMUSIC_SEARCH_SHOW_SOURCE=\n", encoding="utf-8")
+    changed = apply_env_hot_reload(str(env_file))
+    assert "search_show_source" in changed
+    assert pa.CONF["search_show_source"] is True

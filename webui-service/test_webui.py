@@ -218,6 +218,10 @@ def test_config_view_merges_defaults(env_file):
         assert rj["values"]["FNMUSIC_NETEASE_DIRECT_PLAY"] == "false"
         assert rj["values"]["FNMUSIC_MUSICDL_DIRECT_PLAY"] == "false"
         assert rj["values"]["FNMUSIC_LX_DIRECT_PLAY"] == "false"
+        # 「允许 HTTP」默认关闭，属于热重载键
+        assert rj["values"]["FNMUSIC_DIRECT_ALLOW_HTTP"] == "false"
+        assert rj["schema"]["FNMUSIC_DIRECT_ALLOW_HTTP"]["kind"] == "bool"
+        assert rj["schema"]["FNMUSIC_DIRECT_ALLOW_HTTP"]["reload"] == "hot"
         # BASE_ENV 未启用 musicdl 且缺实验开关键：默认新版官方聚合
         assert rj["values"]["FNMUSIC_MUSICDL_OFFICIAL_SEARCH"] == "true"
         assert rj["schema"]["FNMUSIC_MUSICDL_OFFICIAL_SEARCH"]["kind"] == "bool"
@@ -226,6 +230,90 @@ def test_config_view_merges_defaults(env_file):
         page = client.get("/").text
         assert f'window.FNMUSIC_WEBUI_BUILD = "{webui.STATIC_BUILD_ID}"' in page
         assert f"app.js?build={webui.STATIC_BUILD_ID}" in page
+
+
+def test_playback_cache_config_defaults(env_file):
+    with authed_client() as client:
+        r = client.get("/api/config")
+        assert r.status_code == 200
+        values = r.json()["values"]
+        assert values["FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED"] == "true"
+        assert values["FNMUSIC_PLAYBACK_CACHE_MAX_MB"] == "512"
+        assert values["FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED"] == "true"
+        assert values["FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS"] == "14"
+        assert "FNMUSIC_TEE_CACHE_MAX" not in r.json()["schema"]
+        assert "FNMUSIC_TRANSCODE_CACHE_MAX_MB" not in r.json()["schema"]
+
+
+def test_playback_cache_config_allows_one_policy_only(env_file):
+    with authed_client() as client:
+        saved = client.put("/api/config", json={"values": {
+            "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED": False,
+            "FNMUSIC_PLAYBACK_CACHE_MAX_MB": 300,
+        }})
+        assert saved.status_code == 200
+        values = client.get("/api/config").json()["values"]
+        assert values["FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED"] == "false"
+        assert values["FNMUSIC_PLAYBACK_CACHE_MAX_MB"] == "300"
+        assert values["FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED"] == "true"
+
+
+def test_playback_cache_config_rejects_double_off_without_writing(env_file):
+    before = env_file.read_bytes()
+    with authed_client() as client:
+        rejected = client.put("/api/config", json={"values": {
+            "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED": False,
+            "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED": False,
+        }})
+        assert rejected.status_code == 400
+        assert "不能同时关闭" in rejected.json()["error"]
+    assert env_file.read_bytes() == before
+
+
+def test_playback_cache_config_rejects_invalid_number_without_writing(env_file):
+    before = env_file.read_bytes()
+    with authed_client() as client:
+        for key, value in (
+            ("FNMUSIC_PLAYBACK_CACHE_MAX_MB", 0),
+            ("FNMUSIC_PLAYBACK_CACHE_MAX_MB", 102401),
+            ("FNMUSIC_PLAYBACK_CACHE_MAX_MB", 512.5),
+            ("FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS", 0),
+            ("FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS", 3660),
+            ("FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS", "14.0"),
+        ):
+            rejected = client.put("/api/config", json={"values": {key: value}})
+            assert rejected.status_code == 400, (key, value)
+    assert env_file.read_bytes() == before
+
+
+def test_playback_cache_legacy_keys_ignored_but_valid_setting_saves(env_file):
+    with authed_client() as client:
+        saved = client.put("/api/config", json={"values": {
+            "FNMUSIC_TEE_CACHE_MAX": 99,
+            "FNMUSIC_TRANSCODE_CACHE_MAX_MB": 1,
+            "FNMUSIC_PLAYBACK_CACHE_MAX_MB": 256,
+        }})
+        assert saved.status_code == 200
+        assert saved.json()["ignored_keys"] == [
+            "FNMUSIC_TEE_CACHE_MAX", "FNMUSIC_TRANSCODE_CACHE_MAX_MB"]
+        assert "FNMUSIC_PLAYBACK_CACHE_MAX_MB" in saved.json()["changed"]
+    text = env_file.read_text(encoding="utf-8")
+    assert "FNMUSIC_PLAYBACK_CACHE_MAX_MB='256'" in text
+    assert "FNMUSIC_TEE_CACHE_MAX='2'" in text
+    assert "FNMUSIC_TRANSCODE_CACHE_MAX_MB='1'" not in text
+
+
+def test_write_env_revalidates_playback_cache_policy(env_file):
+    env_file.write_text(
+        BASE_ENV
+        + "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED='false'\n"
+        + "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED='true'\n",
+        encoding="utf-8",
+    )
+    before = env_file.read_bytes()
+    with pytest.raises(ValueError, match="不能同时关闭"):
+        webui.write_env({"FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED": "false"})
+    assert env_file.read_bytes() == before
 
 
 def test_musicdl_official_search_default_and_roundtrip(env_file):
@@ -287,15 +375,15 @@ def test_put_hot_keys_roundtrip_preserves_custom(env_file):
         r = client.put("/api/config", json={"values": {
             "FNMUSIC_QUALITY_MODE": "balanced",
             "FNMUSIC_RECOMMEND_DAILY": False,
-            "FNMUSIC_TEE_CACHE_MAX": 5,
+            "FNMUSIC_PLAYBACK_CACHE_MAX_MB": 5,
         }})
         assert r.status_code == 200
         rj = r.json()
-        assert set(rj["changed"]) == {"FNMUSIC_PLAY_QUALITY", "FNMUSIC_RECOMMEND_DAILY", "FNMUSIC_TEE_CACHE_MAX"}
+        assert set(rj["changed"]) == {"FNMUSIC_PLAY_QUALITY", "FNMUSIC_RECOMMEND_DAILY", "FNMUSIC_PLAYBACK_CACHE_MAX_MB"}
         assert rj["actions"] == []
     text = env_file.read_text(encoding="utf-8")
     assert "FNMUSIC_PLAY_QUALITY='lossless'" in text
-    assert "FNMUSIC_TEE_CACHE_MAX='5'" in text
+    assert "FNMUSIC_PLAYBACK_CACHE_MAX_MB='5'" in text
     assert "CUSTOM_KEY='keepme'" in text          # 用户自定义键保留
     assert "# generated by install.sh" in text     # 文件头保留
     assert env_file.with_name(env_file.name + ".webui.bak").exists()  # 写前备份
@@ -320,6 +408,21 @@ def test_put_direct_play_keys_are_independent_hot_settings(env_file, svctl, comb
         assert svctl.calls == []
         values = webui.read_env()
         assert all(values[key] == str(value).lower() for key, value in expected.items())
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_put_direct_allow_http_is_independent_hot_setting(env_file, svctl, enabled):
+    """「允许 HTTP」是独立热键：保存即写 .env，不触发音源进程重启。"""
+    with authed_client() as client:
+        assert client.get("/api/config").json()["values"]["FNMUSIC_DIRECT_ALLOW_HTTP"] == "false"
+        r = client.put("/api/config", json={"values": {"FNMUSIC_DIRECT_ALLOW_HTTP": enabled}})
+        assert r.status_code == 200
+        assert r.json()["changed"] == ["FNMUSIC_DIRECT_ALLOW_HTTP"]
+        assert r.json()["actions"] == []
+        assert svctl.calls == []
+        assert webui.read_env()["FNMUSIC_DIRECT_ALLOW_HTTP"] == str(enabled).lower()
+        view = client.get("/api/config").json()["values"]["FNMUSIC_DIRECT_ALLOW_HTTP"]
+        assert view == str(enabled).lower()
 
 
 def test_put_noop_returns_empty_change(env_file):
@@ -679,9 +782,9 @@ def test_search_probe_control_removed():
 
 def test_put_int_clamps_and_bool_normalizes(env_file):
     with authed_client() as client:
-        r = client.put("/api/config", json={"values": {"FNMUSIC_TEE_CACHE_MAX": 999}})
+        r = client.put("/api/config", json={"values": {"FNMUSIC_TEE_HANDOFF_MAX": 999}})
         assert r.status_code == 200
-    assert "FNMUSIC_TEE_CACHE_MAX='100'" in env_file.read_text(encoding="utf-8")
+    assert "FNMUSIC_TEE_HANDOFF_MAX='20'" in env_file.read_text(encoding="utf-8")
 
 
 def test_lyric_auto_dl_default_false_and_roundtrip(env_file):
@@ -1243,6 +1346,131 @@ def test_lx_all_failed_sources_save_inactive_and_allow_future_saves(env_file, sv
         assert response.status_code == 200
         assert not response.json()["warnings"]
         assert client.get("/api/config").json()["values"]["FNMUSIC_PLAY_QUALITY"] == "exhigh"
+
+
+def test_status_lx_source_lists_startup_auto_disabled_sources(env_file, monkeypatch):
+    """状态视图带出“启动失败后自动改为未激活”的源及其原因，供界面说明。"""
+    env_file.write_text("FNMUSIC_NETEASE_ENABLED='false'\nFNMUSIC_LX_ENABLED='true'\n", encoding="utf-8")
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+
+    def handler(request):
+        return httpx.Response(200, json={
+            "ok": True,
+            "sources": [{"id": "good.js", "name": "可用源", "status": "success"}],
+            "auto_disabled": [
+                {"id": "bad.js", "name": "失效源", "url": "https://s/bad.js",
+                 "code": "resolve_timeout", "at": 1.5},
+                {"name": "没有标识"}, "junk",
+                {"id": "x.js", "code": "initialization_failed", "at": "soon"},
+            ]})
+
+    _mock_http(handler)
+    with authed_client() as client:
+        status = client.get("/api/status").json()
+    assert status["lx_source"]["auto_disabled"] == [
+        {"id": "bad.js", "name": "失效源", "url": "https://s/bad.js", "code": "resolve_timeout", "at": 1.5},
+        {"id": "x.js", "name": "", "url": "", "code": "initialization_failed", "at": 0},
+    ]
+    assert [s["id"] for s in status["lx_source"]["sources"]] == ["good.js"]
+    # 旧版洛雪服务的响应没有这一项
+    assert webui._lx_source_snapshot({"sources": []})["auto_disabled"] == []
+
+
+def _startup_disabled_stub(monkeypatch, bad, good):
+    """洛雪服务桩：bad 已在启动时改为未激活，good（可为空）正常运行。返回记录到的写请求。"""
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    posts = []
+
+    def handler(req):
+        if req.method == "GET":
+            active = [{"id": "good.js", "url": good, "status": "success", "platforms": ["kw"]}] if good else []
+            return httpx.Response(200, json={"ok": True, "data": {
+                "sources": active,
+                "auto_disabled": [{"id": "bad.js", "name": "失效源", "url": bad,
+                                   "code": "resolve_timeout", "at": 1.0}]}})
+        body = json.loads(req.content)
+        posts.append(body)
+        if body.get("enabled") is False:
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(400, json={"ok": False, "category": "runtime", "error": "源初始化失败"})
+
+    _mock_http(handler)
+    return posts
+
+
+@pytest.mark.parametrize("with_good_source", [True, False])
+def test_lx_save_keeps_startup_disabled_source_inactive_on_stale_page(
+        env_file, svctl, monkeypatch, with_good_source):
+    """页面打开后源在启动时被改为未激活、配置尚未同步：旧页面照原样提交也不重试激活。"""
+    bad, good = "https://s/bad.js", "https://s/good.js"
+    items = [{"name": "失效源", "url": bad, "id": "bad.js", "active": True}]
+    if with_good_source:
+        items.append({"name": "可用源", "url": good, "id": "good.js", "active": True})
+    env_file.write_text(
+        "FNMUSIC_LX_ENABLED='true'\nFNMUSIC_NETEASE_ENABLED='false'\n"
+        f"LX_SOURCE_URL='{bad}'\n"
+        f"LX_SOURCE_LIST='{json.dumps(items, ensure_ascii=False)}'\n", encoding="utf-8")
+    posts = _startup_disabled_stub(monkeypatch, bad, good if with_good_source else "")
+
+    with authed_client() as client:
+        response = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false", "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": json.dumps(items, ensure_ascii=False)}})
+        assert response.status_code == 200
+        result = response.json()
+        assert result["ok"] is True
+        warning = next(w for w in result["warnings"] if w.get("reason") == "startup_timeout")
+        assert (warning["source"], warning["auto_disabled"], warning["saved_active"]) == ("失效源", True, False)
+        action = next(a for a in result["actions"] if a.get("url") == bad)
+        assert (action["op"], action["ok"], action["auto_disabled"]) == ("deactivate", True, True)
+        saved = client.get("/api/config").json()["values"]
+    assert json.loads(saved["LX_SOURCE_LIST"])[0]["active"] is False
+    assert saved["LX_SOURCE_URL"] == (good if with_good_source else "")
+    # 只剩这一个源时也不以“请至少激活一个洛雪源”拒绝；两种请求都不发，原因得以保留
+    assert posts == []
+
+
+def test_lx_save_retries_when_user_explicitly_reactivates_startup_disabled_source(env_file, svctl, monkeypatch):
+    """配置已同步为未激活后，用户主动重新激活照常重试。"""
+    bad = "https://s/bad.js"
+    env_file.write_text(
+        "FNMUSIC_LX_ENABLED='true'\nFNMUSIC_NETEASE_ENABLED='false'\nLX_SOURCE_URL=''\n"
+        f"LX_SOURCE_LIST='{json.dumps([{'name': '失效源', 'url': bad, 'id': 'bad.js', 'active': False}])}'\n",
+        encoding="utf-8")
+    posts = _startup_disabled_stub(monkeypatch, bad, "")
+
+    with authed_client() as client:
+        response = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false", "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": json.dumps([{"name": "失效源", "url": bad, "id": "bad.js", "active": True}])}})
+        assert response.status_code == 200
+        result = response.json()
+        assert [(p["url"], p["enabled"]) for p in posts] == [(bad, True), ("bad.js", False)]
+        assert len(result["warnings"]) == 1 and "reason" not in result["warnings"][0]
+        saved = client.get("/api/config").json()["values"]
+    assert json.loads(saved["LX_SOURCE_LIST"])[0]["active"] is False
+    assert saved["LX_SOURCE_URL"] == ""
+
+
+def test_lx_save_waits_for_first_start_of_lxmusic(env_file, svctl, monkeypatch):
+    """洛雪服务首次启动要等完脚本的启动超时：保存的就绪等待不能还是 12 秒。"""
+    bad = "https://s/bad.js"
+    env_file.write_text(
+        "FNMUSIC_LX_ENABLED='true'\nFNMUSIC_NETEASE_ENABLED='false'\nLX_SOURCE_URL=''\n"
+        f"LX_SOURCE_LIST='{json.dumps([{'name': '失效源', 'url': bad, 'id': 'bad.js', 'active': False}])}'\n",
+        encoding="utf-8")
+    _startup_disabled_stub(monkeypatch, bad, "")
+    waits = []
+
+    async def ready(*args, **kwargs):
+        waits.append(kwargs.get("timeout"))
+        return {"ok": True, "status": 200, "stage": "", "error": ""}
+
+    monkeypatch.setattr(webui, "_lx_ensure_ready", ready)
+    with authed_client() as client:
+        assert client.put("/api/config", json={"values": {
+            "FNMUSIC_LX_ENABLED": "true", "FNMUSIC_NETEASE_ENABLED": "false"}}).status_code == 200
+    assert len(waits) == 1 and 19.0 < waits[0] <= webui.LX_SAVE_READY_TIMEOUT == 20.0
 
 
 def test_lx_multi_source_deactivate_reconciles(env_file, svctl, monkeypatch):
@@ -2467,6 +2695,52 @@ def test_cleanup_endpoint_placeholder(env_file, method, path, payload):
     assert env_file.read_bytes() == before
 
 
+@pytest.mark.parametrize("payload", [{}, {"confirm": False}, {"confirm": True}])
+def test_playback_cache_clear_forwards_callers_confirmation(env_file, monkeypatch, payload):
+    calls = []
+
+    async def maintenance(method, path, body=None):
+        calls.append((method, path, body))
+        return {"ok": body == {"confirm": True}}
+
+    monkeypatch.setattr(webui, "_try_maintenance_socket", maintenance)
+    with authed_client() as client:
+        response = client.post("/api/maintenance/playback-cache/clear", json=payload)
+    assert response.status_code == 200
+    assert calls == [("POST", "/api/maintenance/playback-cache/clear", payload)]
+
+
+def test_playback_cache_clear_status_forwards_job_id(env_file, monkeypatch):
+    calls = []
+
+    async def maintenance(method, path, body=None):
+        calls.append((method, path, body))
+        return {"ok": True, "job": {"id": "a" * 32, "status": "done"}}
+
+    monkeypatch.setattr(webui, "_try_maintenance_socket", maintenance)
+    with authed_client() as client:
+        response = client.get("/api/maintenance/playback-cache/clear/" + "a" * 32)
+    assert response.status_code == 200
+    assert calls == [("GET", "/api/maintenance/playback-cache/clear/" + "a" * 32, None)]
+
+
+@pytest.mark.parametrize("method,path,payload", [
+    ("POST", "/api/maintenance/playback-cache/clear", {"confirm": True}),
+    ("GET", "/api/maintenance/playback-cache/clear/job-1", None),
+])
+def test_playback_cache_clear_endpoint_placeholder(env_file, method, path, payload):
+    before = env_file.read_bytes()
+    for prefix in ("", "/app/fnmusic-ext"):
+        with authed_client() as client:
+            response = client.request(method, prefix + path, json=payload)
+            assert response.status_code == 501
+            assert response.json()["detail"] == "直连模式不支持清除试听与转码缓存，请在飞牛桌面内打开管理台"
+        with TestClient(webui.app) as client:
+            denied = client.request(method, prefix + path, json=payload)
+            assert denied.status_code == 403
+    assert env_file.read_bytes() == before
+
+
 @pytest.mark.parametrize("method,path,payload", [
     ("GET", "/api/maintenance/organize", None),
     ("POST", "/api/maintenance/organize", {
@@ -2531,7 +2805,10 @@ def test_experimental_features_are_grouped_under_dedicated_menu():
 
     direct = page("exp-direct")
     assert all(f'id="{element}"' in direct for element in
-               ("direct-netease", "direct-musicdl", "direct-lx"))
+               ("direct-netease", "direct-musicdl", "direct-lx", "direct-allow-http"))
+    # 「允许 HTTP」带问号帮助，说明关闭时 HTTP 直链改由 NAS 中转
+    assert 'data-help="direct-allow-http"' in direct
+    assert "NAS 中转" in html.split('data-help-id="direct-allow-http"', 1)[1].split("</template>", 1)[0]
     assert 'id="direct-netease"' not in page("search")
 
     musicdl_search = page("exp-musicdl-search")
@@ -3451,10 +3728,27 @@ def test_self_update_direct_access_returns_501(env_file):
         r1 = client.get("/api/self-update")
         assert r1.status_code == 501
         assert "当前访问方式不支持自动更新" in r1.json()["error"]
+        assert r1.json()["error_code"] == "UNSUPPORTED_ENTRYPOINT"
 
         r2 = client.post("/api/self-update", json={"target_id": "a" * 32, "confirm": True})
         assert r2.status_code == 501
         assert "当前访问方式不支持自动更新" in r2.json()["error"]
+        assert r2.json()["error_code"] == "UNSUPPORTED_ENTRYPOINT"
+
+        r3 = client.get("/api/self-update/target?tag=v3.3.0")
+        assert r3.status_code == 501
+        assert r3.json()["error_code"] == "UNSUPPORTED_ENTRYPOINT"
+
+
+def test_self_update_direct_access_still_requires_admin(env_file):
+    with TestClient(webui.app) as client:
+        for method, path in (
+            ("GET", "/api/self-update"),
+            ("GET", "/api/self-update/target?tag=v3.3.0"),
+            ("POST", "/api/self-update"),
+        ):
+            response = client.request(method, path)
+            assert response.status_code == 403
 
 
 def test_hidden_toggled_elements_not_defeated_by_display():
@@ -3607,3 +3901,86 @@ def test_scan_timing_ui_bindings():
     assert 'FNMUSIC_SCAN_DELAY_S: parseFloat($("#scan-delay").value)' in js
     assert 'FNMUSIC_SCAN_COOLDOWN_S: parseFloat($("#scan-cooldown").value)' in js
     assert "updateScanLabels" in js
+
+
+def test_search_show_source_defaults_and_saves(env_file):
+    """FNMUSIC_SEARCH_SHOW_SOURCE：默认 true、属于 search 分组且热重载，可正常保存与回读。"""
+    with authed_client() as client:
+        view = client.get("/api/config")
+        assert view.status_code == 200
+        body = view.json()
+        assert body["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "true"
+        assert body["schema"]["FNMUSIC_SEARCH_SHOW_SOURCE"]["kind"] == "bool"
+        assert body["schema"]["FNMUSIC_SEARCH_SHOW_SOURCE"]["group"] == "search"
+        assert body["schema"]["FNMUSIC_SEARCH_SHOW_SOURCE"]["reload"] == "hot"
+
+        saved = client.put("/api/config", json={"values": {"FNMUSIC_SEARCH_SHOW_SOURCE": False}})
+        assert saved.status_code == 200
+        assert "FNMUSIC_SEARCH_SHOW_SOURCE" in saved.json()["changed"]
+    assert "FNMUSIC_SEARCH_SHOW_SOURCE='false'" in env_file.read_text(encoding="utf-8")
+    with authed_client() as client:
+        again = client.get("/api/config")
+        assert again.json()["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "false"
+        restored = client.put("/api/config", json={"values": {"FNMUSIC_SEARCH_SHOW_SOURCE": True}})
+        assert restored.status_code == 200
+        assert restored.json()["values"]["FNMUSIC_SEARCH_SHOW_SOURCE"] == "true"
+
+
+def test_llm_timeout_schema_roundtrip_and_rejects_invalid(env_file):
+    """Issue #167：FNMUSIC_LLM_TIMEOUT_S 属于 llm 分组热重载，范围 5–60 秒、默认 60 秒。"""
+    with authed_client() as client:
+        view = client.get("/api/config").json()
+        assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "60"
+        spec = view["schema"]["FNMUSIC_LLM_TIMEOUT_S"]
+        assert spec["kind"] == "float"
+        assert spec["group"] == "llm"
+        assert spec["reload"] == "hot"
+        assert spec["min"] == 5 and spec["max"] == 60
+
+        for raw, expected in [(5, "5.0"), (20, "20.0"), (35.5, "35.5"), ("60", "60.0")]:
+            saved = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": raw}})
+            assert saved.status_code == 200, saved.json()
+            assert client.get("/api/config").json()["values"]["FNMUSIC_LLM_TIMEOUT_S"] == expected
+
+        before = env_file.read_bytes()
+        for bad in (4.9, 60.1, 0, -5, "", "abc", "nan", "inf", None):
+            bad_resp = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": bad}})
+            assert bad_resp.status_code == 400, bad
+            assert env_file.read_bytes() == before
+
+
+def test_llm_timeout_preserves_saved_value(env_file):
+    env_file.write_text(BASE_ENV + "FNMUSIC_LLM_TIMEOUT_S='20.0'\n", encoding="utf-8")
+    before = env_file.read_bytes()
+    with authed_client() as client:
+        view = client.get("/api/config").json()
+    assert view["schema"]["FNMUSIC_LLM_TIMEOUT_S"]["default"] == "60"
+    assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "20.0"
+    assert env_file.read_bytes() == before
+
+
+def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeypatch):
+    """WebUI /api/maintenance/llm-test 仅允许空体 POST，并转发到 maintenance socket（75 秒超时）。"""
+    calls = []
+
+    async def fake_socket(method, path, body=None, *, timeout=35.0):
+        calls.append((method, path, body, timeout))
+        return {"ok": True, "stage": "ok", "elapsed_ms": 1200}
+
+    monkeypatch.setattr(webui, "_try_maintenance_socket", fake_socket)
+    with authed_client() as client:
+        ok_resp = client.post("/api/maintenance/llm-test", json={})
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["ok"] is True
+        assert calls == [("POST", "/api/maintenance/llm-test", {}, 75.0)]
+
+        bad_resp = client.post("/api/maintenance/llm-test", json={"model": "override"})
+        assert bad_resp.status_code == 400
+
+    async def no_socket(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(webui, "_try_maintenance_socket", no_socket)
+    with authed_client() as client:
+        fallback = client.post("/api/maintenance/llm-test", json={})
+        assert fallback.status_code == 501

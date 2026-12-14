@@ -548,6 +548,25 @@ def invalidate_llm_bundles() -> int:
     return removed
 
 
+def clear_llm_failure_state() -> int:
+    """只清理失败重试冷却状态文件（liked.json.state），保留已生成成功的批次。"""
+    cleared = 0
+    root = Path(rec.recommend_cache_dir())
+    try:
+        for folder in root.iterdir() if root.exists() else []:
+            if not folder.is_dir():
+                continue
+            path = str(folder / "liked.json")
+            state_path = path + ".state"
+            with _lock_for(path):
+                if os.path.exists(state_path):
+                    _unlink(state_path)
+                    cleared += 1
+    except OSError as error:
+        logger.warning("liked failure state cleanup failed: %s", error)
+    return cleared
+
+
 def _candidate_line(candidate: dict) -> str:
     return json.dumps(candidate, ensure_ascii=False)
 
@@ -794,13 +813,33 @@ async def build_llm_bundle(
             "artist": candidate_map[identifier].get("artist", ""), "segment": segment,
         }) for identifier in identifiers) + "\n"
     prompt += '返回 JSON {"preference":[候选id],"new":[候选id],"explore":[候选id]}。'
+    started = time.monotonic()
+    logger.info(
+        "[llm] liked_build_start user=%s target=%d pref=%d explore=%d new=%d prompt_chars=%d",
+        user_guid, target, len(groups["preference"]), len(groups["explore"]), len(groups["new"]), len(prompt),
+    )
     try:
         selections = _selected_ids(await rec.call_llm_json(llm_http, prompt))
     except Exception as error:
-        logger.warning("liked model failed; using local fallback: %s", error)
+        reason = getattr(error, "reason", type(error).__name__)
+        code = getattr(error, "code", "")
+        elapsed_ms = int(getattr(error, "elapsed_ms", 0) or max(0, int((time.monotonic() - started) * 1000)))
+        detail = rec._redact_text(getattr(error, "detail", str(error)), 240)
+        logger.warning(
+            "[llm] liked_model_failed user=%s reason=%s code=%s elapsed_ms=%d detail=%s; using local fallback",
+            user_guid, reason, code or "-", elapsed_ms, detail or "-",
+        )
         selections = {}
     model_ok = any(identifier in groups[segment] for segment in groups
                    for identifier in selections.get(segment, selections.get("all", [])))
+    if model_ok:
+        logger.info(
+            "[llm] liked_model_ok user=%s selected_pref=%d selected_new=%d selected_explore=%d",
+            user_guid,
+            len(selections.get("preference", [])),
+            len(selections.get("new", [])),
+            len(selections.get("explore", [])),
+        )
     if not model_ok:
         groups["new"] = []
     # All asynchronous work is over. Re-read current metadata, favorites and deletion flags.
@@ -864,4 +903,8 @@ async def build_llm_bundle(
         if not rec._atomic_write_json(path, bundle):
             return empty
         _unlink(_liked_state_path(user_guid))
+    logger.info(
+        "[llm] liked_build_done user=%s model_ok=%s tracks=%d elapsed_ms=%d",
+        user_guid, model_ok, len(tracks), max(0, int((time.monotonic() - started) * 1000)),
+    )
     return bundle

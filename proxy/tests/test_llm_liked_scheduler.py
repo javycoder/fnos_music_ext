@@ -585,3 +585,132 @@ def test_lifespan_starts_and_stops_scheduler_even_when_env_watch_off(monkeypatch
         assert not pa._LIKED_TASKS
 
     asyncio.run(scenario())
+
+
+def test_timeout_reload_clears_failure_cooldown_only_and_logs(tmp_path, monkeypatch, caplog):
+    """调整 FNMUSIC_LLM_TIMEOUT_S 只清失败冷却并输出脱敏热重载日志，不删除已成功的缓存。"""
+    day = rec.today_key()
+    rec.save_daily_cache("u1", day, {"marker": "daily-ok"}, "daily")
+    liked_path = Path(localrec._liked_path("u1"))
+    liked_path.parent.mkdir(parents=True, exist_ok=True)
+    liked_path.write_text('{"engine":"llm-liked-v1","tracks":[{"title":"a"}]}')
+    state_path = Path(localrec._liked_state_path("u1"))
+    state_path.write_text('{"failedAt":1,"nextRetryAt":9999999999}')
+    pa._EMPTY_BUILD_COOLDOWN.update({f"u1:daily:{day}": 10.0, f"u1:hot:{day}": 20.0})
+
+    monkeypatch.setenv("FNMUSIC_LLM_API_KEY", "sk-hidden-key-value-99")
+    monkeypatch.setenv("FNMUSIC_LLM_TIMEOUT_S", "20")
+    env = tmp_path / "settings.env"
+    env.write_text("FNMUSIC_LLM_TIMEOUT_S=45\n", encoding="utf-8")
+    wake = Mock()
+    monkeypatch.setattr(pa, "_LIKED_WAKEUP", wake)
+
+    caplog.set_level("INFO", logger="fnmusic_proxy")
+    changes = pa.apply_env_hot_reload(str(env))
+    assert changes == ["FNMUSIC_LLM_TIMEOUT_S"]
+    pa._refresh_recommend_config(changes)
+
+    assert f"u1:daily:{day}" not in pa._EMPTY_BUILD_COOLDOWN
+    assert f"u1:hot:{day}" in pa._EMPTY_BUILD_COOLDOWN
+    assert liked_path.exists()
+    assert not state_path.exists()
+    wake.set.assert_called_once()
+    assert os.environ["FNMUSIC_LLM_TIMEOUT_S"] == "45"
+    assert rec.llm_timeout_s() == 45.0
+
+    log_text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "[llm] config_reloaded" in log_text
+    assert "FNMUSIC_LLM_TIMEOUT_S" in log_text
+    assert "timeout_s=45" in log_text
+    assert "sk-hidden-key-value-99" not in log_text
+
+
+def test_maintenance_llm_test_reloads_latest_env_before_running(tmp_path, monkeypatch):
+    """通过维护接口触发大模型测试前，应立刻同步 .env 最新已保存值。"""
+    env = tmp_path / "settings.env"
+    env.write_text(
+        "FNMUSIC_LLM_BASE_URL=https://llm.invalid/v1\n"
+        "FNMUSIC_LLM_API_KEY=sk-fresh-key\n"
+        "FNMUSIC_LLM_MODEL=fresh-model\n"
+        "FNMUSIC_LLM_TIMEOUT_S=55\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FNMUSIC_ENV_FILE", str(env))
+    monkeypatch.setenv("FNMUSIC_LLM_TIMEOUT_S", "20")
+    monkeypatch.setenv("FNMUSIC_LLM_MODEL", "stale-model")
+
+    seen = {}
+
+    async def fake_test_llm_config(_client):
+        seen["timeout_s"] = rec.llm_timeout_s()
+        seen["model"] = rec.llm_model()
+        return {"ok": True, "timeout_s": seen["timeout_s"], "config": {"model": seen["model"]}}
+
+    monkeypatch.setattr(rec, "test_llm_config", fake_test_llm_config)
+    monkeypatch.setattr(pa, "get_llm_client", lambda _app: object())
+
+    status, payload = asyncio.run(pa._maintenance_request("POST", "/api/maintenance/llm-test", {}))
+    assert status == 200
+    assert payload["ok"] is True
+    assert seen == {"timeout_s": 55.0, "model": "fresh-model"}
+
+
+def test_maintenance_llm_test_yields_while_library_lock_is_held(tmp_path, monkeypatch):
+    env = tmp_path / "settings.env"
+    env.write_text("FNMUSIC_LLM_MODEL=after-wait\n", encoding="utf-8")
+    monkeypatch.setenv("FNMUSIC_ENV_FILE", str(env))
+    monkeypatch.setenv("FNMUSIC_LLM_MODEL", "before-wait")
+
+    async def run():
+        held = asyncio.Event()
+        attempted = asyncio.Event()
+        release = threading.Event()
+        lock = threading.RLock()
+        loop = asyncio.get_running_loop()
+
+        class ObservedLibraryLock:
+            def acquire(self, blocking=True):
+                attempted.set()
+                return lock.acquire(blocking=blocking)
+
+            def release(self):
+                lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *_args):
+                self.release()
+
+        def hold_lock():
+            with lock:
+                loop.call_soon_threadsafe(held.set)
+                release.wait(5)
+
+        async def fake_test_llm_config(_client):
+            assert asyncio.get_running_loop() is loop
+            return {"ok": True, "model": rec.llm_model()}
+
+        monkeypatch.setattr(pa, "_LIBRARY_FILE_LOCK", ObservedLibraryLock())
+        monkeypatch.setattr(pa, "get_llm_client", lambda _app: object())
+        monkeypatch.setattr(rec, "test_llm_config", fake_test_llm_config)
+        worker = threading.Thread(target=hold_lock, daemon=True)
+        worker.start()
+        task = None
+        try:
+            await asyncio.wait_for(held.wait(), timeout=2)
+            task = asyncio.create_task(pa._maintenance_llm_test())
+            await asyncio.wait_for(attempted.wait(), timeout=2)
+            assert not task.done()
+            assert rec.llm_model() == "before-wait"
+            release.set()
+            assert await asyncio.wait_for(task, timeout=2) == (200, {"ok": True, "model": "after-wait"})
+        finally:
+            release.set()
+            await asyncio.to_thread(worker.join, 2)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())

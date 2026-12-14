@@ -517,10 +517,17 @@ async def load_page(
         lx_pending = bool(conf.get("lx_enabled") and not session.lx_confirmed)
         interrupted = short and (unfinished or lx_pending or time.monotonic() >= deadline)
         session.interrupted = interrupted
+        show_source = bool(conf.get("search_show_source", True))
         window = session.items[start:end]
+        cards = []
+        for item in window:
+            # 按当前搜索配置动态渲染歌单标题，保证命中会话缓存时开关切换也能立即生效
+            card = dict(item.card)
+            card["name"] = pubpl.format_card_name(item.entry, item.summary, show_source=show_source)
+            cards.append(card)
         open_more = (unfinished or lx_pending) and not interrupted
         return PageResult(
-            cards=[item.card for item in window],
+            cards=cards,
             founds=window,
             pool_length=len(session.items),
             open_more=open_more,

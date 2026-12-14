@@ -83,6 +83,7 @@ GET /music/api/v1/search/track?q=<关键词>&page=<页号>&size=<页大小>
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `FNMUSIC_SEARCH_DEEP_PAGE` | `true` | 深分页总开关；关闭后在线结果只显示首屏聚合部分 |
+| `FNMUSIC_SEARCH_SHOW_SOURCE` | `true` | 是否在单曲与歌单搜索结果前显示来源前缀；关闭后仍保留 `[VIP]` 与首页公共歌单标签 |
 | `FNMUSIC_SEARCH_DEEP_MAX_PAGES` | `10` | 每个关键词向单个音源最多取多少页（1-50） |
 | `FNMUSIC_WEB_SEARCH_RESULT_LIMIT` | `50` | 网页版单曲搜索一次返回的合计上限（1-200），见第 5 节 |
 

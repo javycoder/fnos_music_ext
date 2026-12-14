@@ -17,9 +17,12 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import shlex
+import stat
 import sys
 import tempfile
 import threading
@@ -177,27 +180,49 @@ def quote_env_value(value: str) -> str:
     return "'" + escape_single_quoted(value) + "'"
 
 
-def parse_env_file(path: str | Path, *, strict: bool = False) -> "tuple[list[tuple[str, str]], list[str]]":
-    """解析 .env 文件。
-
-    返回 (kv_list, other_lines)：kv_list 为按出现顺序的 (key, value) 元组，
-    other_lines 为注释/空行等非赋值行（仅记录内容，位置信息不保留）。
-    """
-    kv: list[tuple[str, str]] = []
+def parse_env_text(text: str) -> "tuple[list[tuple[str, str]], list[str]]":
+    """解析 .env 文本，规则与 parse_env_file 一致。"""
+    kv: "list[tuple[str, str]]" = []
     others: list[str] = []
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError:
-        if strict:
-            raise
-        return kv, others
-    for line in text.splitlines():
+    for line in str(text or "").splitlines():
         m = _LINE_RE.match(line)
         if m:
             kv.append((m.group(1), unquote_env_value(m.group(2))))
         elif line.strip():
             others.append(line.rstrip())
     return kv, others
+
+
+def parse_env_file(path: str | Path, *, strict: bool = False) -> "tuple[list[tuple[str, str]], list[str]]":
+    """解析 .env 文件。
+
+    返回 (kv_list, other_lines)：kv_list 为按出现顺序的 (key, value) 元组，
+    other_lines 为注释/空行等非赋值行（仅记录内容，位置信息不保留）。
+    """
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        if strict:
+            raise
+        return [], []
+    return parse_env_text(text)
+
+
+def replace_env_value(text: str, key: str, value: str) -> "tuple[str, bool]":
+    """把 .env 文本中生效的最后一处赋值换成 value，其余行原样保留。
+
+    识别规则与 parse_env_text 相同；文本里没有该键时不改动，返回 (原文, False)。
+    """
+    lines = str(text or "").splitlines(keepends=True)
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        body = line.rstrip("\r\n")
+        match = _LINE_RE.match(body)
+        if not match or match.group(1) != key:
+            continue
+        lines[index] = f"{key}={quote_env_value(value)}" + line[len(body):]
+        return "".join(lines), True
+    return text, False
 
 
 TRUTHY = {"true", "1", "yes", "on"}
@@ -367,7 +392,34 @@ def preserve_user_comments(
     return out
 
 
-def write_env_atomic(path: str | Path, content: str, mode: int = 0o640) -> None:
+# fsync 返回这些 errno 表示该文件系统不支持落盘刷新，只能沿用旧行为；其余错误
+# （EIO 等）必须让写入在 replace 之前失败并保留旧配置。
+_FSYNC_UNSUPPORTED = frozenset(filter(None, (
+    errno.EINVAL, getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None),
+    getattr(errno, "ENOSYS", None))))
+
+
+def _fsync_directory(directory: Path) -> None:
+    """让目录项（rename）本身落盘。"""
+    if os.name != "posix":
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        # 新文件内容此时已经落盘；目录刷写失败只会让这次替换在断电后回退为旧的
+        # 完好配置，不能把已经生效的保存报告成失败。
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def write_env_atomic(path: str | Path, content: str | bytes, mode: int = 0o640) -> None:
+    """原子替换写入；临时文件落盘后才 rename，断电后不会留下半截或全 0 的文件。"""
+    data = content.encode("utf-8") if isinstance(content, str) else content
     path = Path(path)
     try:
         existing = path.stat()
@@ -375,8 +427,8 @@ def write_env_atomic(path: str | Path, content: str, mode: int = 0o640) -> None:
         existing = None
     tmp_fd, tmp_name = tempfile.mkstemp(dir=str(path.parent or "."), prefix=".env.merge.")
     try:
-        with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-            f.write(content)
+        with os.fdopen(tmp_fd, "wb") as f:
+            f.write(data)
             # 原子替换不能丢失已有共享组。root保留完整属主；非root只改组，
             # 内核允许使用补充组，拒绝时必须在replace之前失败并保留旧配置。
             if existing is not None and hasattr(os, "fchown"):
@@ -386,10 +438,139 @@ def write_env_atomic(path: str | Path, content: str, mode: int = 0o640) -> None:
                     os.fchown(f.fileno(), -1, existing.st_gid)
             if hasattr(os, "fchmod"):
                 os.fchmod(f.fileno(), mode)
+            # os.replace 只保证读到「旧文件或新文件」，不保证新内容已落盘：btrfs 等
+            # 文件系统上断电后 rename 可能先于数据持久化，留下大小不变、尾部全 0 的
+            # 文件（#173）。
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError as exc:
+                if exc.errno not in _FSYNC_UNSUPPORTED:
+                    raise
         os.replace(tmp_name, str(path))
+        _fsync_directory(path.parent)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+
+
+class DotenvError(ValueError):
+    pass
+
+
+def parse_startup_dotenv(text: str) -> dict[str, str]:
+    """Parse the installer's shell-quoted dotenv as data, never as commands."""
+    env = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:]
+        key, sep, value = line.partition("=")
+        if not sep or not key.replace("_", "a").isalnum():
+            raise DotenvError("invalid dotenv assignment")
+        try:
+            words = shlex.split(value, comments=True)
+        except ValueError:
+            raise DotenvError("invalid dotenv quoting") from None
+        if len(words) > 1:
+            raise DotenvError("dotenv value must be quoted")
+        env[key] = words[0] if words else ""
+    return env
+
+
+def _newest_env_backup(path: Path) -> tuple[bytes, str] | None:
+    prefix = path.name + ".bak."
+    candidates = [path.with_name(path.name + ".webui.bak")]
+    candidates.extend(p for p in path.parent.glob(prefix + "*")
+                      if re.fullmatch(r"[0-9]{14}", p.name[len(prefix):]))
+    snapshots = []
+    for candidate in candidates:
+        try:
+            st = candidate.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            # The installer uses cp -p, so mtime reflects the saved configuration's
+            # freshness rather than the time the copy was made.
+            snapshots.append((st.st_mtime_ns, candidate.name, candidate))
+    for _, name, candidate in sorted(snapshots, reverse=True):
+        try:
+            data = candidate.read_bytes()
+            if b"\0" not in data and parse_startup_dotenv(data.decode("utf-8")):
+                return data, name
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _read_env_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def _check_recovery_owner(path: Path) -> None:
+    uid = getattr(os, "geteuid", lambda: 0)()
+    if uid and path.stat().st_uid != uid:
+        # A non-root atomic replace would silently take over a root-owned file.
+        raise PermissionError("configuration owner must perform recovery")
+
+
+def _restore_env(path: Path, log_name: str) -> bytes:
+    _check_recovery_owner(path)
+    with env_file_lock(path, timeout=10):
+        current = _read_env_bytes(path)
+        if b"\0" not in current:
+            return current
+        _check_recovery_owner(path)
+        backup = _newest_env_backup(path)
+        if backup is None:
+            raise DotenvError(".env contains NUL bytes and no intact backup is readable: "
+                              ".env.webui.bak, .env.bak.*")
+        data, source = backup
+        suffix = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+        kept = path.with_name(f"{path.name}.bak.corrupt-{suffix}-{time.time_ns() % 10**9:09d}")
+        write_env_atomic(path, data, mode=stat.S_IMODE(path.stat().st_mode))
+        try:
+            write_env_atomic(kept, current, mode=0o600)
+            note = f"; damaged copy kept as {kept.name}"
+        except OSError:
+            note = ""
+    print(f"[{log_name}] note: .env contained NUL bytes (damaged by an unclean shutdown); "
+          f"restored from {source}{note}", file=sys.stderr, flush=True)
+    return data
+
+
+def read_startup_dotenv(path: Path, *, wait_for_host: float = 0, log_name: str = "takeover") -> str:
+    """Repair NUL damage under the shared lock before any service consumes .env."""
+    try:
+        data = _read_env_bytes(path)
+        if b"\0" in data:
+            try:
+                data = _restore_env(path, log_name)
+            except (OSError, DotenvError):
+                if wait_for_host <= 0:
+                    raise
+                # Docker can see a root-owned .env or a 0600 host backup but
+                # must not loosen its permissions. Let the host recover it.
+                deadline = time.monotonic() + wait_for_host
+                while time.monotonic() < deadline:
+                    time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+                    data = _read_env_bytes(path)
+                    if data and b"\0" not in data:
+                        break
+                else:
+                    raise
+        return data.decode("utf-8")
+    except TimeoutError:
+        raise DotenvError("config file busy; damaged .env not repaired") from None
+    except OSError:
+        raise DotenvError("unable to read or restore .env; check its owner and backup permissions") from None
+    except UnicodeDecodeError:
+        raise DotenvError(".env is not valid UTF-8") from None
 
 
 def read_installed_version(env_path: str | Path) -> str:
@@ -437,5 +618,19 @@ def main(argv: "list[str] | None" = None) -> int:
     return 0
 
 
+def recovery_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Recover .env before starting the source services")
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--wait-for-host", type=float, default=0)
+    args = parser.parse_args(argv)
+    try:
+        read_startup_dotenv(args.path, wait_for_host=args.wait_for_host, log_name="entrypoint")
+    except DotenvError as exc:
+        parser.exit(1, f"[entrypoint] {exc}\n")
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["recover"]:
+        raise SystemExit(recovery_main(sys.argv[2:]))
     raise SystemExit(main())

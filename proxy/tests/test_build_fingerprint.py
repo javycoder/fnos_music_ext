@@ -12,6 +12,7 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -108,7 +109,7 @@ def make_repo(path: Path) -> Path:
 @pytest.fixture(autouse=True)
 def clean_build_env(monkeypatch):
     for key in ("FNMUSIC_BASE_IMAGE", "FNMUSIC_PIP_INDEX", "FNMUSIC_APT_MIRROR",
-                "FNMUSIC_BUILD_FINGERPRINT"):
+                "FNMUSIC_FFMPEG_MIRRORS", "FNMUSIC_BUILD_FINGERPRINT"):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -273,7 +274,7 @@ def run_ensure(repo: Path, env_extra: dict | None = None):
     script += common_functions() + "\nensure_image_current\n"
     env = {k: v for k, v in os.environ.items()
            if k not in ("FNMUSIC_BASE_IMAGE", "FNMUSIC_PIP_INDEX", "FNMUSIC_APT_MIRROR",
-                        "FNMUSIC_BUILD_FINGERPRINT", "BASE_IMAGE")}
+                        "FNMUSIC_FFMPEG_MIRRORS", "FNMUSIC_BUILD_FINGERPRINT", "BASE_IMAGE")}
     env.update({k: str(v) for k, v in (env_extra or {}).items()})
     result = subprocess.run([str(BASH), "-c", script], env=env,
                             capture_output=True, text=True)
@@ -458,7 +459,7 @@ def run_extend(repo: Path, env_extra: dict | None = None):
     script += extend_parts() + "\n"
     env = {k: v for k, v in os.environ.items()
            if k not in ("FNMUSIC_BASE_IMAGE", "FNMUSIC_PIP_INDEX", "FNMUSIC_APT_MIRROR",
-                        "FNMUSIC_BUILD_FINGERPRINT", "BASE_IMAGE")}
+                        "FNMUSIC_FFMPEG_MIRRORS", "FNMUSIC_BUILD_FINGERPRINT", "BASE_IMAGE")}
     env.update({k: str(v) for k, v in (env_extra or {}).items()})
     result = subprocess.run([str(BASH), "-c", script], env=env,
                             capture_output=True, text=True)
@@ -602,14 +603,31 @@ exec /usr/bin/env -i PATH="$PATH" "$@"
     sudo.chmod(0o755)
     docker.write_text('''#!/bin/bash
 if [ "$1" = info ]; then exit 1; fi
-printf '%s|%s|%s|%s|%s' "${FNMUSIC_BUILD_FINGERPRINT-unset}" "${FNMUSIC_BASE_IMAGE-unset}" "${FNMUSIC_PIP_INDEX-unset}" "${FNMUSIC_APT_MIRROR-unset}" "${UNRELATED-unset}"
+printf '%s|%s|%s|%s|%s|%s' "${FNMUSIC_BUILD_FINGERPRINT-unset}" "${FNMUSIC_BASE_IMAGE-unset}" "${FNMUSIC_PIP_INDEX-unset}" "${FNMUSIC_APT_MIRROR-unset}" "${FNMUSIC_FFMPEG_MIRRORS-unset}" "${UNRELATED-unset}"
 ''')
     body = function((BASE / script).read_text(), "run_docker")
-    body += '\nFNMUSIC_BUILD_FINGERPRINT=internal FNMUSIC_BASE_IMAGE=mirror FNMUSIC_PIP_INDEX= FNMUSIC_APT_MIRROR=apt run_docker compose config --format json\n'
+    body += '\nFNMUSIC_BUILD_FINGERPRINT=internal FNMUSIC_BASE_IMAGE=mirror FNMUSIC_PIP_INDEX= FNMUSIC_APT_MIRROR=apt FNMUSIC_FFMPEG_MIRRORS="https://a.example/rel https://b.example/rel" run_docker compose config --format json\n'
     result = subprocess.run([str(BASH), "-c", body], capture_output=True, text=True,
                             env={**os.environ, "PATH": str(bindir) + ":/usr/bin:/bin", "UNRELATED": "secret"})
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "internal|mirror||apt|unset"
+    assert result.stdout == "internal|mirror||apt|https://a.example/rel https://b.example/rel|unset"
+
+
+@pytest.mark.parametrize("script", ["install.sh", "extend.sh"])
+def test_run_docker_forwards_every_compose_build_key(script):
+    """compose 构建参数里出现的每个 FNMUSIC_ 键都必须经 run_docker 转发。
+
+    仅 `sudo docker` 可用时 run_docker 用 `sudo env` 白名单式透传构建变量；漏一个，
+    对应的 .env 配置在那种环境下就静默失效（issue #24 的下载源逃生口即走这条路）。
+    """
+    compose = (BASE / "docker-compose.yml").read_text(encoding="utf-8")
+    args_block = compose.split("args:", 1)[1].split("image:", 1)[0]
+    keys = set(re.findall(r"\$\{(FNMUSIC_\w+)", args_block))
+    assert {"FNMUSIC_BASE_IMAGE", "FNMUSIC_PIP_INDEX", "FNMUSIC_APT_MIRROR",
+            "FNMUSIC_FFMPEG_MIRRORS"} <= keys
+    forwarded = function((BASE / script).read_text(), "run_docker").split("for key in", 1)[1]
+    forwarded = forwarded.split("; do", 1)[0].split()
+    assert keys <= set(forwarded), keys - set(forwarded)
 
 
 def test_real_compose_config_read_only(tmp_path, monkeypatch):

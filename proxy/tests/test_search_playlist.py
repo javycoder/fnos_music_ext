@@ -144,3 +144,70 @@ def test_official_failure_is_not_replaced():
     with TestClient(app) as client:
         response = client.get("/music/api/v1/search/playlist", params={"q": "公开"})
     assert response.json()["code"] == 99999
+
+
+def test_search_show_source_false_hides_search_playlist_prefix_keeps_home_public(monkeypatch):
+    subscribed = [{"provider": "netease", "source": "netease", "kind": "playlist", "id": "sub-1"}]
+    monkeypatch.setitem(CONF, "public_playlists_enabled", True)
+    monkeypatch.setitem(CONF, "public_playlists_sync_all", False)
+    monkeypatch.setitem(CONF, "public_playlists_by_user", '{"user-a": ' + str(subscribed).replace("'", '"') + "}")
+    monkeypatch.setitem(CONF, "search_show_source", False)
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/user/me"):
+            return httpx.Response(200, json={"code": 0, "data": {"guid": "user-a"}})
+        if request.url.path.endswith("/playlist/list"):
+            return httpx.Response(200, json={"code": 0, "data": {"list": [{"guid": "official-home", "name": "官方首页", "trackCount": 1}], "total": 1}})
+        if request.url.path.endswith("/search/playlist"):
+            return httpx.Response(200, json={"code": 0, "data": {"list": [{"guid": "official-1", "name": "官方歌单", "trackCount": 1}], "total": 1}})
+        return httpx.Response(200, json={"code": 0, "data": None})
+
+    def netease(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/sub-1"):
+            return httpx.Response(200, json={"ok": True, "data": {
+                "id": "sub-1", "name": "首页订阅歌单", "source": "netease", "kind": "playlist", "cover_url": "", "track_count": 5,
+            }})
+        if request.url.path.endswith("/900"):
+            return httpx.Response(200, json={"ok": True, "data": {
+                "id": "900", "name": "网易公开", "source": "netease", "kind": "playlist", "cover_url": "", "track_count": 2,
+            }})
+        return httpx.Response(200, json={
+            "ok": True,
+            "items": [{"id": "900", "name": "网易公开", "source": "netease", "kind": "playlist", "cover_url": "", "track_count": 2}],
+            "raw_count": 1, "total": 1, "has_more": False,
+        })
+
+    def lx(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/capabilities"):
+            return httpx.Response(200, json={"ok": True, "sources": [{"id": "kw", "playback_available": True}]})
+        if request.url.path.endswith("/kw1"):
+            return httpx.Response(200, json={"ok": True, "data": {
+                "id": "kw1", "name": "洛雪公开", "source": "kw", "kind": "playlist", "cover_url": "", "track_count": 4,
+            }})
+        return httpx.Response(200, json={
+            "ok": True,
+            "items": [{"id": "kw1", "name": "洛雪公开", "source": "kw", "kind": "playlist", "cover_url": "", "track_count": 4}],
+            "raw_count": 1, "total": 1, "has_more": False,
+        })
+
+    app.state.upstream_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream), base_url="http://unix")
+    app.state.netease_client = httpx.AsyncClient(transport=httpx.MockTransport(netease), base_url="http://netease")
+    app.state.musicbox_client = app.state.netease_client
+    app.state.lx_client = httpx.AsyncClient(transport=httpx.MockTransport(lx), base_url="http://lx")
+
+    with TestClient(app) as client:
+        searched = client.get("/music/api/v1/search/playlist", params={"q": "公开", "page": 1, "size": 24}).json()
+        assert [row["name"] for row in searched["data"]["list"]] == ["官方歌单", "网易公开", "洛雪公开"]
+
+        discovered_guid = searched["data"]["list"][2]["guid"]
+        detail = client.get("/music/api/v1/playlist/detail", params={"guid": discovered_guid}).json()
+        assert detail["data"]["name"] == "洛雪公开"
+        batch = client.get("/music/api/v1/playlist/batch-detail", params={"guids": discovered_guid}).json()
+        assert batch["data"]["list"][0]["name"] == "洛雪公开"
+
+        home = client.get("/music/api/v1/playlist/list").json()
+        home_names = [row["name"] for row in home["data"]["list"]]
+        assert "[网易] 首页订阅歌单" in home_names
+        sub_guid = pubpl.playlist_guid(subscribed[0])
+        sub_detail = client.get("/music/api/v1/playlist/detail", params={"guid": sub_guid}).json()
+        assert sub_detail["data"]["name"] == "[网易] 首页订阅歌单"

@@ -366,12 +366,13 @@
         <div class="page-head">
           <div>
             <h2><span>搜索设置</span><button class="help-btn" type="button" data-help="search" aria-label="搜索设置帮助">?</button></h2>
-            <p class="page-sub">设置搜索翻页策略，日常使用保持默认即可。</p>
+            <p class="page-sub">设置搜索结果显示与翻页策略，日常使用保持默认即可。</p>
           </div>
         </div>
         <div class="card">
           <div class="card-title"><span>在线搜索与翻页策略</span><button class="help-btn" type="button" data-help="search" aria-label="搜索设置帮助">?</button></div>
           <label class="switch-row"><span>开启搜索自动深分页<span class="sub">首屏有效结果不够时自动向后翻页补齐，本地歌曲始终置顶</span></span><input type="checkbox" id="search-deep"></label>
+          <label class="switch-row"><span>搜索结果显示来源<span class="sub">开启后在单曲与歌单搜索结果前显示音源来源前缀；关闭后隐藏来源前缀，仍保留 [VIP] 试听提示</span></span><input type="checkbox" id="search-show-source"></label>
           <label class="field"><span>Web 搜索结果数量</span>
             <input class="input" id="search-web-limit" type="number" min="1" max="200" step="1" inputmode="numeric">
           </label>
@@ -415,7 +416,7 @@
           <div class="card-title"><span>播放直连（302 重定向 · Beta）</span><button class="help-btn" type="button" data-help="direct-play" aria-label="播放直连帮助">?</button></div>
           <div class="direct-list">
             <div class="direct-option">
-              <label for="direct-netease">网易云音乐<span class="sub">优先 HTTPS，升级不可用时回退合规 HTTP</span></label>
+              <label for="direct-netease">网易云音乐<span class="sub">优先 HTTPS，不可升级时地址仍是 HTTP</span></label>
               <input type="checkbox" id="direct-netease">
               <button class="help-btn" type="button" data-help="direct-netease" aria-label="网易云音乐盒子播放直连帮助">?</button>
             </div>
@@ -425,9 +426,14 @@
               <button class="help-btn" type="button" data-help="direct-musicdl" aria-label="musicdl 播放直连帮助">?</button>
             </div>
             <div class="direct-option">
-              <label for="direct-lx">洛雪自定义源<span class="sub">支持合规 HTTP，兼容性取决于脚本与 CDN</span></label>
+              <label for="direct-lx">洛雪自定义源<span class="sub">地址可能是 HTTP，兼容性取决于脚本与 CDN</span></label>
               <input type="checkbox" id="direct-lx">
               <button class="help-btn" type="button" data-help="direct-lx" aria-label="洛雪播放直连帮助">?</button>
+            </div>
+            <div class="direct-option">
+              <label for="direct-allow-http">允许 HTTP<span class="sub">关闭时 HTTP 直链改由 NAS 中转</span></label>
+              <input type="checkbox" id="direct-allow-http">
+              <button class="help-btn" type="button" data-help="direct-allow-http" aria-label="允许 HTTP 直链帮助">?</button>
             </div>
           </div>
           <p class="hint">测试功能；HTTP 音频为明文传输，如遇播放异常可以关闭</p>
@@ -450,9 +456,7 @@
           <details class="adv-fold">
             <summary>高级：缓存参数</summary>
             <div class="adv-body">
-              <label class="field"><span>关闭边听边存时的临时缓存曲数 <b id="tee-count-label"></b></span>
-                <input class="input" id="tee-max" type="number" min="1" max="100">
-              </label>
+              <p class="hint">试听与转码缓存的容量上限和保留时间已在「储存」页统一设置。</p>
             </div>
           </details>
         </div>
@@ -564,7 +568,7 @@
         <div class="card" id="user-storage-card">
           <div class="card-title"><span>按用户保存</span></div>
           <label class="switch-row"><span>每个用户使用独立目录<span class="sub">默认关闭。未自定义的用户保存到下载根目录下以「用户名.标识」命名的子目录，标识用于区分同名用户；关闭时仍使用上面的统一目录。</span></span><input type="checkbox" id="tee-save-by-user"></label>
-          <p class="hint">升级后首次启动会把旧版命名的用户目录自动改为「用户名.标识」，歌曲和歌词原样保留，歌曲引用同步更新。歌曲已进入飞牛音乐曲库时，改名会等飞牛音乐运行后进行；目录改名后需重新扫描曲库。切换自定义目录不会迁移或删除已有文件。目录权限以下载服务的实际检查为准。</p>
+          <p class="hint">服务启动就绪后会在后台把本地盘中旧版命名的自动用户目录改为「用户名.标识」，歌曲和歌词原样保留，歌曲引用同步更新。位于网络挂载上的目录以及已配置自定义目录的用户会跳过自动改名，原有目录照常兼容可用。歌曲已进入飞牛音乐曲库时，改名会等飞牛音乐运行后进行；目录改名后需重新扫描曲库。切换自定义目录不会迁移或删除已有文件。目录权限以下载服务的实际检查为准。</p>
           <div id="user-storage-list"></div>
           <div id="user-storage-stale"></div>
         </div>
@@ -596,6 +600,23 @@
             <span id="dir-cache-check" class="dir-check" hidden></span>
           </div>
         </div>
+        <div class="card" id="playback-cache-card">
+          <div class="card-title"><span>缓存清理</span><button class="help-btn" type="button" data-help="cache-cleanup" aria-label="缓存清理帮助">?</button></div>
+          <label class="switch-row"><span>按容量上限清理<span class="sub">试听与 HLS 转码缓存合计超过上限时，优先删除最久未播放的缓存</span></span><input type="checkbox" id="pb-cache-size-enabled"></label>
+          <label class="field"><span>容量上限（MB）</span>
+            <input class="input" id="pb-cache-max-mb" type="number" min="1" max="102400" step="1">
+          </label>
+          <label class="switch-row"><span>按存活时间清理<span class="sub">缓存完整生成超过设定天数后自动删除；重播不会延长保留时间</span></span><input type="checkbox" id="pb-cache-age-enabled"></label>
+          <label class="field"><span>保留天数</span>
+            <input class="input" id="pb-cache-age-days" type="number" min="1" max="3650" step="1">
+          </label>
+          <p class="hint">两项至少开启一项。修改后点击页面底部「保存并生效」，清理规则会立即应用。</p>
+          <div class="btn-row">
+            <button class="btn" id="pb-cache-clear" type="button">清除试听与转码缓存</button>
+          </div>
+          <p class="hint" id="pb-cache-status" role="status" aria-live="polite"></p>
+          <pre id="pb-cache-details" class="log-view" hidden></pre>
+        </div>
       </section>
 
       <!-- 高级：大模型 -->
@@ -622,7 +643,7 @@
           <label class="field"><span>接口密钥 (API Key)</span><input class="input" id="llm-key" type="password" placeholder="sk-…"></label>
           <label class="field"><span>模型名称 (Model)</span><input class="input" id="llm-model" placeholder="留空使用 gpt-4o-mini"></label>
           <details class="adv-fold">
-            <summary>高级：协议、Token 限额与自定义请求体</summary>
+            <summary>高级：协议、超时、Token 限额与自定义请求体</summary>
             <div class="adv-body">
               <label class="field"><span>接口协议</span>
                 <select class="input" id="llm-protocol">
@@ -630,11 +651,16 @@
                   <option value="responses">Responses（/responses）</option>
                 </select>
               </label>
+              <label class="field"><span>单次请求超时（秒）</span><input class="input" id="llm-timeout" type="number" min="5" max="60" step="any" value="60"></label>
               <label class="field"><span>单次最大输出 Token</span><input class="input" id="llm-max-tokens" type="number" min="256" max="131072" step="1" value="8192"></label>
               <label class="field"><span>每日 Token 消耗上限（0 为不限制）</span><input class="input" id="llm-daily-limit" type="number" min="0" step="1" value="1000000"></label>
               <label class="field"><span>附加请求参数（JSON 对象，选填）</span><input class="input" id="llm-extra-body" placeholder='{"thinking":{"type":"disabled"}}'></label>
             </div>
           </details>
+          <div class="btn-row">
+            <button class="btn" id="llm-test" type="button">大模型测试</button>
+          </div>
+          <div class="report" id="llm-test-report" role="status" aria-live="polite" hidden></div>
         </div>
         <div class="card" id="llm-usage-card">
           <div class="card-title">
@@ -845,6 +871,11 @@
   <template data-help-id="direct-lx">
     <p>兼容性取决于你用的洛雪脚本与目标 CDN。换脚本后若出现「能搜到但播不出」，优先关闭此项。</p>
   </template>
+  <template data-help-id="direct-allow-http">
+    <p><b>关闭（默认）：</b>只把 HTTPS 直链交给播放器。拿到的地址是 HTTP 时不走直连，改由 NAS 中转，拖动进度也按 NAS 中转处理。</p>
+    <p><b>开启：</b>HTTP 与 HTTPS 直链都会交给播放器。HTTP 为明文传输，不提供加密和防篡改保护。</p>
+    <p>这项对三个音源同时生效，需要至少打开一个音源的直连开关才有效果；改动保存后立即生效。</p>
+  </template>
   <template data-help-id="quality">
     <p><b>在线播放音质</b>只影响在线听歌取哪个档位（保存后立即生效）：从「标准」到「沉浸声」共七档，默认「无损」。</p>
     <p>所选档位缺失时<b>只向下逐级降档，不会回升</b>。实际音质受账号权益与音源能力限制；musicdl 不保证每个平台都提供全部档位，也绝不会把低品质音频重新编码后标成 Hi-Res 或母带。</p>
@@ -858,6 +889,7 @@
     <p><b>精选公共歌单</b>开启后，可按飞牛音乐用户分别勾选网易/洛雪的官方榜单与分类歌单，作为只读歌单展示（单个歌单最多载入前 1,000 首）。勾选“同步全部用户”后，所有用户共用“全部用户”歌单；取消后恢复各用户自己的历史配置。两套配置独立保存，切换后需保存生效。musicdl 没有统一的歌单发现接口。</p>
   </template>
   <template data-help-id="search">
+    <p><b>搜索结果显示来源：</b>默认开启。开启时会在单曲搜索（如 <code>[music box]</code>、<code>[dl]</code>、<code>[脚本名-平台]</code>）与歌单搜索（如 <code>[网易]</code>、<code>[酷我]</code>）的结果标题前显示来源标识；关闭后不显示这些来源前缀，但网易付费歌曲的 <code>[VIP]</code> 试听提示以及首页精选公共歌单的来源前缀仍保留。</p>
     <p><b>自动深分页：</b>首屏有效结果不够填满列表时，自动向后翻页补齐。本地曲库歌曲始终排在最前；musicdl 不支持分页，仅参与首屏。关闭后只显示首次搜索结果。</p>
     <p><b>超时与页数：</b>单次搜索默认最多等 15 秒，超时只交付本地结果；自动翻页默认最多 10 页，避免频繁请求触发音源风控。</p>
     <p><b>Web 搜索结果数量：</b>官方网页版的单曲搜索会一次显示接口返回的全部结果，不会自动请求下一页。本插件需要联网搜索音源，不能一次性返回太多结果：数量设得越大，搜索耗时可能越长，搜索失败的概率也可能上升，因此请结合自己的需求适度设置本数值（默认 50）。此设置只影响网页版单曲搜索，不影响 App 和主动分页的请求。</p>
@@ -880,6 +912,11 @@
     <p>存放试听滚动缓存、转码过渡文件与去重标记。<b>一般留空即可</b>，默认使用安装目录下的 <code>cache</code>。</p>
     <p>注意：缓存目录不能与下载目录相同，也不能互为父子目录；更换目录后旧缓存不会自动迁移。</p>
   </template>
+  <template data-help-id="cache-cleanup">
+    <p><b>容量上限：</b>纯试听音频与完整 HLS 转码缓存共用一个额度。超过上限时优先删除最久未实际播放的缓存；正在播放或正在使用的缓存会跳过，因此可能暂时超过上限。</p>
+    <p><b>存活时间：</b>从缓存完整生成开始计算，重播只刷新最近使用顺序，不延长保留时间。两项至少开启一项。</p>
+    <p><b>手动清理：</b>会删除当前可安全回收的试听与 HLS 缓存，不触碰曲库、入库暂存、下载转码、歌词、封面和去重标记。结果中的释放量是实际删除的文件大小。</p>
+  </template>
   <template data-help-id="download-dir">
     <p><b>下载保存目录：</b>边听边存、收藏或歌单自动下载的歌曲都存到这里。建议留空由系统自动探测飞牛官方共享曲库，便于音乐自动扫描入库。</p>
     <p><b>文件夹归类与整理：</b>请前往「实验功能 → 目录归类与整理」设置。</p>
@@ -896,7 +933,8 @@
   <template data-help-id="llm">
     <p><b>用途：</b>接入 OpenAI 兼容大模型（如 DeepSeek、GPT-4o-mini），按你的曲库与收听偏好生成推荐歌单。填好接口<b>不会自动启用</b>推荐用途，需分别勾选「猜你喜欢」与「每日推荐」。每日推荐优先级：网易原生推荐 &gt; 大模型 &gt; 本地曲库兜底。</p>
     <p><b>生成规则：</b>猜你喜欢间隔至少 0.5 小时，数量 0–100；数量为 0 时<b>停止生成且不展示猜你喜欢</b>。首批生成后从<b>首次被客户端获取</b>开始计时，尚未被获取的批次<b>不会到期或轮换</b>，间隔不是缓存失效时间。取消用途或当日 Token 用尽会回到本地推荐，本地推荐门槛不变：<b>本地有效、未收藏候选至少 20 首</b>。</p>
-    <p><b>接口参数：</b>模型留空使用 <code>gpt-4o-mini</code>；每日 Token 上限填 <code>0</code> 表示不限制，达到上限当天暂停调用、次日重置。单次最大输出默认 8192，包含推理 token。</p>
+    <p><b>接口参数：</b>模型留空使用 <code>gpt-4o-mini</code>；单次请求超时支持 5–60 秒（默认 60 秒）；每日/热门推荐整条构建链的总预算 <code>FNMUSIC_RECOMMEND_BUDGET_S</code> 默认 120 秒，为模型生成、歌曲搜索与可播放性验证留出余量。已有 <code>.env</code> 中显式设置的超时和总预算保持不变，可按需调整。每日 Token 上限填 <code>0</code> 表示不限制，达到上限当天暂停调用、次日重置。单次最大输出默认 8192，包含推理 token。</p>
+    <p><b>大模型测试：</b>使用当前<b>已保存</b>的接口地址、密钥、模型、协议、单次最大输出与超时设置，发起一次固定样例歌曲推荐与 JSON 解析验证，用于暴露连通、鉴权、模型名、输出超限、内容审查、实际耗时、是否超时、Token 用量及 JSON 不可解析等问题；测试消耗会如实计入当日用量。</p>
     <p><b>DeepSeek 读取响应超时或正文为空：</b>可在「附加请求参数」中实际填入 <code>{"thinking":{"type":"disabled"}}</code> 并保存，再触发一次推荐对比。框里的灰色文字只是示例，留空不会关闭思考。若显示连接超时，请先检查 NAS 到接口地址的网络，不必反复换密钥。</p>
     <p>如果推理模型仍返回空正文，可尝试调大单次最大输出。保存后代理热重载生效；启用后会后台预生成首批，不必先打开歌单。</p>
   </template>
@@ -947,7 +985,7 @@
       <div class="update-changelog" id="update-modal-changelog"></div>
 
       <!-- 确认提示文本 -->
-      <div id="update-modal-prompt" class="update-prompt" hidden></div>
+      <div id="update-modal-prompt" class="update-prompt" role="status" aria-live="polite">准备中，正在检查自动安装能力与安装包…</div>
 
       <!-- 下载与安装进度条 -->
       <div id="update-modal-progress" class="update-progress-block" hidden>
@@ -966,8 +1004,9 @@
 
       <div class="btn-row modal-actions">
         <button class="btn" id="update-cancel-btn">取消</button>
-        <button class="btn primary" id="update-install-btn" hidden>下载并安装</button>
-        <a class="btn primary" id="update-upgrade-btn" target="_blank" rel="noopener">升级</a>
+        <button class="btn" id="update-retry-btn" hidden>重新检查安装条件</button>
+        <button class="btn primary" id="update-install-btn" disabled>下载并安装</button>
+        <a class="btn" id="update-upgrade-btn" target="_blank" rel="noopener noreferrer">手动下载安装包（备用）</a>
       </div>
     </div>
   </div>

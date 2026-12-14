@@ -91,6 +91,13 @@ _PLAYBACK_LEASES: dict[str, tuple[Session, float, float]] = {}
 # guid → Lock；弱值字典：持锁协程的局部引用维持条目存活，全部结束后自动回收，
 # 常驻进程不随历史 guid 无界累积。
 _SESSION_LOCKS: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
+_COMPLETION_HOOK = None
+
+
+def set_completion_hook(hook) -> None:
+    """注册完整缓存发布回调；由宿主代理接入统一回收器。"""
+    global _COMPLETION_HOOK
+    _COMPLETION_HOOK = hook
 
 
 def _serialized(fn):
@@ -394,17 +401,13 @@ async def _finalize_complete_output(sess: Session) -> None:
         sess.declared_count = produced
     sess.status = "done"
     sess.done_ts = time.time()
-    # 转正：LRU 访问时间 = 完成时间
     _write_state(sess)
     _SESSIONS.pop(sess.guid, None)
-    _touch_state(sess.directory)
-
-
-def _touch_state(directory: str) -> None:
-    try:
-        os.utime(os.path.join(directory, STATE_NAME), None)
-    except OSError:
-        pass
+    if callable(_COMPLETION_HOOK):
+        try:
+            _COMPLETION_HOOK(sess.directory, sess.guid)
+        except Exception:  # noqa: BLE001
+            logger.warning("transcode completion hook failed: %s", sess.guid)
 
 
 @_serialized
@@ -417,7 +420,6 @@ async def ensure_session(
     bitrate: str = "128k",
     hls_time: float = 10.0,
     max_active: int = 2,
-    max_cache_bytes: int = 512 * 1024 * 1024,
     headers: dict | None = None,
     source_fingerprint: dict | None = None,
     on_failure=None,
@@ -436,13 +438,11 @@ async def ensure_session(
     if state and source_fingerprint is not None and state.get("source_fingerprint") != source_fingerprint:
         state = None
     if state:
-        _touch_state(directory)
         return _reused_session_from_state(guid, directory, state, duration_s, hls_time, bitrate)
 
     if not FFMPEG_BIN:
         return None
     _reap_expired(root=root, ttl_s=1e18)  # 顺带清半成品目录
-    await _enforce_quota(root=root, max_bytes=max_cache_bytes)
 
     if duration_s <= 0:
         duration_s = await probe_duration(src, headers) or 0.0
@@ -529,7 +529,6 @@ def peek_cached(guid: str, root: str) -> Session | None:
         sess = _reused_session_from_state(guid, directory, state, 0, 10.0, "128k")
         _write_state(sess)
         return sess
-    _touch_state(directory)
     return _reused_session_from_state(guid, directory, state, 0, 10.0, "128k")
 
 
@@ -668,46 +667,6 @@ def _reap_expired(root: str, ttl_s: float) -> int:
     return removed
 
 
-def _dir_size(directory: str) -> int:
-    total = 0
-    for name in os.listdir(directory):
-        try:
-            total += os.path.getsize(os.path.join(directory, name))
-        except OSError:
-            pass
-    return total
-
-
-async def _enforce_quota(root: str, max_bytes: int) -> None:
-    """超出配额时按 state.json 的 atime（LRU）逐个删完整缓存目录。"""
-    hls_root = os.path.join(root, "hls")
-    if not os.path.isdir(hls_root):
-        return
-    entries = []
-    total = 0
-    for name in os.listdir(hls_root):
-        d = os.path.join(hls_root, name)
-        if not os.path.isdir(d) or not _usable_cache(d):
-            continue
-        size = _dir_size(d)
-        try:
-            atime = os.path.getmtime(os.path.join(d, STATE_NAME))
-        except OSError:
-            atime = 0
-        entries.append((atime, d, size))
-        total += size
-    if total <= max_bytes:
-        return
-    for atime, d, size in sorted(entries):
-        if total <= max_bytes:
-            break
-        if playback_in_use(d):
-            continue
-        logger.info("transcode cache LRU evict: %s (%d bytes)", d, size)
-        _remove_dir(d)
-        total -= size
-
-
 async def probe_duration(src: str, headers: dict | None = None) -> float:
     """ffprobe 取时长（秒）；失败返回 0。"""
     if not FFPROBE_BIN:
@@ -790,10 +749,9 @@ async def wait_tail_segments(
             return None
 
 
-async def maintain(root: str, ttl_s: float, max_bytes: int) -> None:
-    """心跳/播放请求顺带触发的维护：TTL 回收 + 配额 LRU。"""
+async def maintain(root: str, ttl_s: float) -> None:
+    """心跳/播放请求顺带触发的维护：只回收超时半成品，不按配额删完整缓存。"""
     _reap_expired(root=root, ttl_s=ttl_s)
-    await _enforce_quota(root=root, max_bytes=max_bytes)
 
 
 async def shutdown_all() -> None:

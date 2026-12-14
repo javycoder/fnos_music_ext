@@ -108,8 +108,8 @@ async def test_tee_off_only_caches_into_cache_dir(monkeypatch, listen):
 
 
 @pytest.mark.anyio
-async def test_tee_off_keeps_latest_n_rolling(monkeypatch, listen):
-    """开关关：滚动保留最新 tee_cache_max 首，最旧的音频/ref 一并淘汰。"""
+async def test_tee_off_keeps_rolling_until_unified_cleanup(monkeypatch, listen):
+    """开关关：试听音频登记到统一回收器，不再按曲数立即淘汰。"""
     monkeypatch.setitem(p.CONF, "tee_save_enabled", False)
     for i, guid in enumerate(["online:kuwo:1", "online:kuwo:2", "online:kuwo:3"]):
         await listen(guid, title=f"歌{i}")
@@ -117,10 +117,10 @@ async def test_tee_off_keeps_latest_n_rolling(monkeypatch, listen):
         os.utime(os.path.join(p.CONF["cache_dir"], f"{safe}.flac"), (1000 + i, 1000 + i))
     cache_dir = p.CONF["cache_dir"]
     assert sorted(f for f in os.listdir(cache_dir) if f.endswith(".flac")) == [
-        "online_kuwo_2.flac", "online_kuwo_3.flac",
+        "online_kuwo_1.flac", "online_kuwo_2.flac", "online_kuwo_3.flac",
     ]
-    assert not os.path.exists(os.path.join(cache_dir, "online_kuwo_1.lrc"))
-    assert not os.path.exists(os.path.join(cache_dir, "online_kuwo_1.ref"))
+    meta = os.path.join(cache_dir, ".fnmusic-playback-gc", "meta")
+    assert len([name for name in os.listdir(meta) if name.endswith(".json")]) == 3
     assert audio_files(p.CONF["library_dir"]) == []
 
 
@@ -302,8 +302,8 @@ async def test_auto_lyric_after_finalize_guards(monkeypatch):
     assert calls == []
 
 
-def test_cache_gc_keeps_latest_and_library_refs(tmp_path):
-    """purge_rolling：淘汰最旧滚动音频+歌词；指向曲库存活文件的 ref 保留，陈旧 ref 清理。"""
+def test_cache_gc_purges_all_rolling_and_dead_refs(tmp_path):
+    """purge_rolling：清空滚动音频+歌词；指向曲库存活文件的 ref 保留，陈旧 ref 清理。"""
     cache_dir = tmp_path / "cache"
     library_dir = tmp_path / "library"
     cache_dir.mkdir()
@@ -327,14 +327,12 @@ def test_cache_gc_keeps_latest_and_library_refs(tmp_path):
     (cache_dir / "online_kuwo_8.ref").write_text(str(library_dir / "已删除"), encoding="utf-8")
     (cache_dir / "notes.txt").write_text("keep me", encoding="utf-8")
 
-    removed = gc.purge_rolling(str(cache_dir), keep=2)
+    removed = gc.purge_rolling(str(cache_dir))
 
-    assert sorted(f for f in os.listdir(cache_dir) if f.endswith(".mp3")) == [
-        "online_kuwo_2.mp3", "online_kuwo_3.mp3",
-    ]
+    assert sorted(f for f in os.listdir(cache_dir) if f.endswith(".mp3")) == []
     assert not (cache_dir / "online_kuwo_1.lrc").exists()
     assert not (cache_dir / "online_kuwo_1.ref").exists()
-    assert (cache_dir / "online_kuwo_2.ref").exists()
+    assert not (cache_dir / "online_kuwo_2.ref").exists()
     assert (cache_dir / "online_kuwo_9.ref").exists()
     assert not (cache_dir / "online_kuwo_8.ref").exists()
     assert (cache_dir / "notes.txt").exists()
@@ -362,7 +360,7 @@ def test_cache_gc_cli_reads_env_cache_dir(tmp_path, capsys):
 
 
 def test_cache_gc_missing_dir_is_noop(tmp_path):
-    assert gc.purge_rolling(str(tmp_path / "nope"), keep=0) == []
+    assert gc.purge_rolling(str(tmp_path / "nope")) == []
 
 
 class Whole(httpx.AsyncByteStream):
@@ -752,6 +750,7 @@ async def test_queued_deferred_promotion_rechecks_tee_before_writing(monkeypatch
     await asyncio.wait_for(task, timeout=2)
     assert os.path.isfile(cached)
     assert p._is_deferred_cache_file(guid, cached)
+    assert os.path.basename(cached) not in p.pbc._PINS
     assert audio_files(p.CONF["library_dir"]) == []
 
 

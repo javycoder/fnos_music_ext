@@ -928,6 +928,200 @@ def test_dotenv_is_data_not_executable(tmp_path):
     assert not (tmp_path/'SHOULD_NOT_EXIST').exists()
 
 
+def _damaged_dotenv(path, head):
+    """断电截断的 .env：完好的前缀 + 清零的尾部（#173 现场）。"""
+    damaged = head.encode('utf-8') + b'\x00' * 3693
+    path.write_bytes(damaged)
+    return damaged
+
+
+@pytest.mark.parametrize('head', [
+    "FNMUSIC_VERSION='3.3.1'\nFNMUSIC_LLM_API_KEY='SECRET-in-damaged'\n",  # 整行 NUL
+    "FNMUSIC_VERSION='3.3.1'\nFNMUSIC_LLM_API_KEY='SECRET-in-dama",  # NUL 落在值中间
+])
+def test_nul_damaged_dotenv_is_restored_from_newest_clean_backup(tmp_path, head):
+    backup = tmp_path/'.env.webui.bak'
+    backup.write_text("FNMUSIC_VERSION='3.3.0'\nFNMUSIC_LLM_API_KEY='SECRET-in-backup'\n")
+    older = tmp_path/'.env.bak.20261101000000'
+    older.write_text("FNMUSIC_VERSION='3.2.0'\n")
+    os.utime(older, (100, 100))
+    damaged = _damaged_dotenv(tmp_path/'.env', head)
+    env = takeover.environment(tmp_path)
+    assert env['FNMUSIC_VERSION'] == '3.3.0'
+    assert env['FNMUSIC_LLM_API_KEY'] == 'SECRET-in-backup'
+    assert (tmp_path/'.env').read_text() == backup.read_text()
+    # 损坏原件另存为私有副本：升级保留、restore.sh 清理。
+    kept, = tmp_path.glob('.env.bak.corrupt-*')
+    assert kept.read_bytes() == damaged
+    if os.name == 'posix':
+        assert kept.stat().st_mode & 0o777 == 0o600
+    assert not list(tmp_path.glob('.env.merge.*'))
+
+
+def test_nul_damaged_dotenv_skips_damaged_webui_backup_for_newest_install_backup(tmp_path):
+    # #173 现场：同一次断电把 .env 与 .env.webui.bak 的尾部一起清零。
+    _damaged_dotenv(tmp_path/'.env.webui.bak', "FNMUSIC_VERSION='3.3.0'\n")
+    older = tmp_path/'.env.bak.20261001000000'
+    older.write_text("FNMUSIC_VERSION='3.1.0'\n")
+    os.utime(older, (100, 100))
+    (tmp_path/'.env.bak.20261101000000').write_text("FNMUSIC_VERSION='3.2.3'\n")
+    _damaged_dotenv(tmp_path/'.env', "FNMUSIC_VERSION='3.3.1'\n")
+    assert takeover.environment(tmp_path)['FNMUSIC_VERSION'] == '3.2.3'
+    assert (tmp_path/'.env').read_text() == "FNMUSIC_VERSION='3.2.3'\n"
+
+
+def test_dotenv_recovery_skips_undecodable_newest_backup_and_preserves_bytes(tmp_path):
+    webui = tmp_path/'.env.webui.bak'
+    install = tmp_path/'.env.bak.20261213120000'
+    unreadable = tmp_path/'.env.bak.20261214120000'
+    archived = tmp_path/'.env.bak.corrupt-20261214130000'
+    webui.write_bytes(b"A='older'\r\n")
+    install.write_bytes(b"A='latest valid'\r\n")
+    unreadable.write_bytes(b"A='\xe4\xb8'\n")
+    archived.write_bytes(b"A='diagnostic only'\n")
+    for i, p in enumerate((webui, install, unreadable, archived), 1):
+        os.utime(p, (100 * i, 100 * i))
+    env_file = tmp_path/'.env'
+    damaged = b"A='\xe4\xb8\0\0\0\r\n"
+    env_file.write_bytes(damaged)
+    assert takeover.environment(tmp_path)['A'] == 'latest valid'
+    assert env_file.read_bytes() == install.read_bytes()
+    kept, = set(tmp_path.glob('.env.bak.corrupt-*')) - {archived}
+    assert kept.read_bytes() == damaged
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='uses the Linux sources entrypoint')
+def test_sources_entrypoint_repairs_dotenv_before_reading_flags(tmp_path):
+    env_file = tmp_path/'.env'
+    damaged = _damaged_dotenv(env_file, '')
+    env_file.with_name('.env.webui.bak').write_text(
+        'FNMUSIC_MUSICDL_ENABLED=false\nFNMUSIC_NETEASE_ENABLED=false\n'
+        'FNMUSIC_LX_ENABLED=true\nFNMUSIC_WEBUI_ENABLED=true\n')
+    bin_dir = tmp_path/'bin'
+    bin_dir.mkdir()
+    for name in ('supervisord', 'supervisorctl'):
+        stub = bin_dir/name
+        stub.write_text('#!/bin/sh\nexit 0\n')
+        stub.chmod(0o700)
+    container = BASE/'container'
+    result = subprocess.run(
+        ['sh', str(container/'entrypoint.sh')], cwd=tmp_path,
+        env={**os.environ, 'PATH': f"{bin_dir}:{os.environ['PATH']}",
+             'ENV_FLAG_LIB': str(container/'env_flag.sh'), 'FNMUSIC_ENV_FILE': str(env_file),
+             'FNMUSIC_LOG_DIR': str(tmp_path/'logs'), 'DATA_PATH': str(tmp_path/'lxserver'),
+             'LX_DATA_DIR': str(tmp_path/'lxmusic'),
+             'LXSERVER_META_DATA_DIR': str(tmp_path/'lxserver-meta'), 'LX_READY_WAIT': '0'},
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    assert 'restored from .env.webui.bak' in result.stderr
+    assert '[entrypoint] started lxmusic' in result.stdout
+    assert '[entrypoint] started webui' in result.stdout
+    kept, = tmp_path.glob('.env.bak.corrupt-*')
+    assert kept.read_bytes() == damaged
+
+
+def test_source_startup_waits_for_host_if_it_cannot_repair(tmp_path, monkeypatch):
+    from proxy import env_merge
+
+    env_file = tmp_path/'.env'
+    damaged = _damaged_dotenv(env_file, "A='damaged'\n")
+
+    def denied(*_):
+        raise PermissionError
+
+    monkeypatch.setattr(env_merge, '_restore_env', denied)
+    with pytest.raises(env_merge.DotenvError, match='owner and backup permissions'):
+        env_merge.read_startup_dotenv(env_file, wait_for_host=0.01)
+    assert env_file.read_bytes() == damaged
+    monkeypatch.setattr(env_merge.time, 'sleep',
+                        lambda _: env_merge.write_env_atomic(env_file, "A='host restored'\n"))
+    assert env_merge.read_startup_dotenv(env_file, wait_for_host=1) == "A='host restored'\n"
+
+
+def test_nul_damaged_dotenv_without_clean_backup_fails_closed(tmp_path):
+    # 断电留下的空备份同样不能当配置用。
+    (tmp_path/'.env.webui.bak').write_bytes(b'')
+    _damaged_dotenv(tmp_path/'.env.bak.20261101000000', "FNMUSIC_VERSION='3.1.0'\n")
+    damaged = _damaged_dotenv(tmp_path/'.env', "FNMUSIC_LLM_API_KEY='SECRET-never-log'\n")
+    with pytest.raises(takeover.Unsafe) as caught:
+        takeover.environment(tmp_path)
+    assert 'NUL' in str(caught.value) and '.env.bak.*' in str(caught.value)
+    assert 'SECRET-never-log' not in str(caught.value)
+    assert (tmp_path/'.env').read_bytes() == damaged
+    assert not list(tmp_path.glob('.env.bak.corrupt-*'))
+
+
+def test_intact_dotenv_is_never_rewritten(tmp_path):
+    env_file = tmp_path/'.env'
+    env_file.write_text("A='one'\n")
+    (tmp_path/'.env.webui.bak').write_text("A='older'\n")
+    before = env_file.stat()
+    assert takeover.environment(tmp_path)['A'] == 'one'
+    after = env_file.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['.env', '.env.webui.bak']
+
+
+def test_damaged_dotenv_repair_yields_to_concurrent_save(tmp_path, monkeypatch):
+    """等锁期间别的写入者（如 WebUI 保存）已换上完好文件：以其结果为准，不再恢复。"""
+    import threading
+    from proxy import env_merge
+
+    env_file = tmp_path/'.env'
+    _damaged_dotenv(env_file, "FNMUSIC_VERSION='3.3.1'\n")
+    (tmp_path/'.env.webui.bak').write_text("FNMUSIC_VERSION='3.3.0'\n")
+    holding, finished = threading.Event(), threading.Event()
+
+    def webui_save():
+        with env_merge.env_file_lock(env_file):
+            holding.set()
+            time.sleep(1.0)
+            env_merge.write_env_atomic(env_file, "FNMUSIC_VERSION='3.4.0'\n")
+        finished.set()
+
+    entered = []
+    original = env_merge._restore_env
+    monkeypatch.setattr(takeover, '_load_env_merge', lambda: env_merge)
+    monkeypatch.setattr(env_merge, '_restore_env',
+                        lambda path, log: (entered.append(path), original(path, log))[1])
+    writer = threading.Thread(target=webui_save)
+    writer.start()
+    assert holding.wait(5)
+    env = takeover.environment(tmp_path)
+    writer.join(15)
+    assert finished.is_set() and entered, '测试没有走到恢复路径'
+    assert env['FNMUSIC_VERSION'] == '3.4.0'
+    assert env_file.read_text() == "FNMUSIC_VERSION='3.4.0'\n"
+    assert not list(tmp_path.glob('.env.bak.corrupt-*'))
+
+
+def test_supervisor_starts_from_backup_when_dotenv_is_nul_damaged(state, servers, tmp_path):
+    """#173：断电后 .env 尾部清零时，代理从备份启动，而不是无限重启。"""
+    servers(state.upstream, official=True)
+    base = _fake_checkout(tmp_path)
+    with (base/'proxy/app.py').open('a') as handle:
+        handle.write("@app.get('/mark')\ndef mark(): return {'version': os.environ.get('FNMUSIC_VERSION')}\n")
+    (base/'.env.webui.bak').write_text("FNMUSIC_VERSION='3.3.0'\n")
+    damaged = _damaged_dotenv(base/'.env', "FNMUSIC_VERSION='3.3.1'\nFNMUSIC_LLM_API_KEY='SECRET-never-log'\n")
+    command = [sys.executable, str(BASE/'proxy/takeover.py'), 'run', '--base', str(base),
+               '--target', str(state.target), '--upstream', str(state.upstream), '--state-dir', str(state.directory)]
+    supervisor = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        takeover.wait_ready(state, 20)
+        body, _ = takeover.request(state.target, '/mark')
+        assert body == {'version': '3.3.0'}
+    finally:
+        if supervisor.poll() is None:
+            supervisor.terminate()
+        out, err = supervisor.communicate(timeout=12)
+    assert 'restored from .env.webui.bak' in err
+    assert 'SECRET' not in out+err
+    assert (base/'.env').read_text() == "FNMUSIC_VERSION='3.3.0'\n"
+    kept, = base.glob('.env.bak.corrupt-*')
+    assert kept.read_bytes() == damaged
+    assert supervisor.returncode == 0
+
+
 @pytest.mark.parametrize('action', ['term', 'child-kill', 'startup-fail'])
 def test_real_supervisor_signal_and_crash_rollback(state, servers, tmp_path, action):
     servers(state.target, official=True)

@@ -34,6 +34,13 @@ def test_fs_check_body_accepts_absolute_path():
         "path": "/vol1/music"}
 
 
+def test_playback_cache_clear_body_requires_explicit_boolean():
+    assert m._validate_body("POST", m.PLAYBACK_CLEAR_PATH, {"confirm": True}) == {"confirm": True}
+    for body in ({}, {"confirm": 1}, {"confirm": "true"}, {"confirm": True, "path": "/tmp"}):
+        with pytest.raises(ValueError):
+            m._validate_body("POST", m.PLAYBACK_CLEAR_PATH, body)
+
+
 @pytest.mark.parametrize("body", [
     {}, {"path": 1}, {"path": None}, {"path": "/x", "extra": 1},
     {"path": "relative"}, {"path": "/a/../b"}, {"path": "/a\n"}, {"path": "/a\x00"},
@@ -84,6 +91,14 @@ def test_private_permissions_delegation_and_stop(tmp_path):
             status, _ = await exchange(path, request("GET", m.CLEANUP_PATH + "/" + "a" * 32, b""))
             assert status == 202
             assert calls[-1][2] == {}
+            status, _ = await exchange(path, request(
+                "POST", m.PLAYBACK_CLEAR_PATH, b'{"confirm":true}'))
+            assert status == 202
+            assert calls[-1] == ("POST", m.PLAYBACK_CLEAR_PATH, {"confirm": True})
+            status, _ = await exchange(path, request(
+                "GET", m.PLAYBACK_CLEAR_PATH + "/" + "a" * 32, b""))
+            assert status == 202
+            assert calls[-1] == ("GET", m.PLAYBACK_CLEAR_PATH + "/" + "a" * 32, {})
             with pytest.raises(FileExistsError):
                 await m.start(loop, callback, path)
             assert (await exchange(path, request()))[0] == 202
@@ -372,4 +387,37 @@ def test_stop_preserves_replacement_and_closes_clients(tmp_path):
             await writer.wait_closed()
         except ConnectionResetError:
             pass
+    asyncio.run(run())
+
+
+def test_llm_test_route_body_validation_and_extended_timeout(tmp_path, monkeypatch):
+    """llm-test 仅允许空 POST 请求，并使用 75 秒独立回调超时以免截断 60 秒慢模型。"""
+    assert m.LLM_TEST_CALLBACK_TIMEOUT >= 75
+    assert m._route("POST", m.LLM_TEST_PATH)
+    assert not m._route("GET", m.LLM_TEST_PATH)
+    assert m._validate_body("POST", m.LLM_TEST_PATH, {}) == {}
+    with pytest.raises(ValueError, match="empty"):
+        m._validate_body("POST", m.LLM_TEST_PATH, {"FNMUSIC_LLM_API_KEY": "secret"})
+
+    monkeypatch.setattr(m, "CALLBACK_TIMEOUT", 0.02)
+    monkeypatch.setattr(m, "LLM_TEST_CALLBACK_TIMEOUT", 0.5)
+
+    async def run():
+        async def callback(method, path, body):
+            if path == m.LLM_TEST_PATH:
+                await asyncio.sleep(0.06)
+                return 200, {"ok": True, "stage": "ok"}
+            await asyncio.sleep(0.06)
+            return 200, {"ok": True}
+
+        path = tmp_path / "maintenance.sock"
+        server = await m.start(asyncio.get_running_loop(), callback, path)
+        try:
+            assert (await exchange(path, request(target=m.SCAN_ADMIN_TEST_PATH, body=b"{}")))[0] == 408
+            status, payload = await exchange(path, request(target=m.LLM_TEST_PATH, body=b"{}"))
+            assert status == 200
+            assert payload == {"ok": True, "stage": "ok"}
+        finally:
+            await m.stop(server)
+
     asyncio.run(run())

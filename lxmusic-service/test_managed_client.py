@@ -48,8 +48,8 @@ class _StubManager:
             return "a.js"
         raise SourceNotFound(target)
 
-    async def set_enabled(self, source_id, enabled, *, deadline):
-        self.calls.append(("set_enabled", source_id, enabled, deadline))
+    async def set_enabled(self, source_id, enabled, *, deadline, automatic=False):
+        self.calls.append(("set_enabled", source_id, enabled, deadline, automatic))
         return source_id == "a.js"
 
     async def delete_source(self, source_id, *, deadline):

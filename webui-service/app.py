@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -60,10 +61,27 @@ from proxy.fnlog import (  # noqa: E402
 )
 from proxy import llm_usage  # noqa: E402  # 每日大模型 token 账本（纯 stdlib）
 from proxy import publicplaylists as pubpl
+from proxy import playback_cache_policy as pbc_policy
 from config_jobs import ConfigJobStore
 
 job_store = ConfigJobStore()
 _config_job_tasks: set[asyncio.Task] = set()
+_lx_auto_disable_guard_key = secrets.token_bytes(32)
+
+
+def _lx_auto_disable_guard(values: dict) -> str:
+    # 兼容视图会过滤无效列表项，此时浏览器无法验证完整的洛雪变更。
+    try:
+        items = json.loads(values.get("LX_SOURCE_LIST") or "[]")
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        return ""
+    # values 下发时会隐藏部分原始设置；用进程内随机密钥比较其余 .env 内容，
+    # 不暴露可用于离线猜测密码的摘要。WebUI 重启后自然失效，保留常规冲突保护。
+    other = sorted((key, value) for key, value in values.items()
+                   if key not in ("LX_SOURCE_LIST", "LX_SOURCE_URL"))
+    return hmac.digest(_lx_auto_disable_guard_key, json.dumps(other).encode("utf-8"), "sha256").hex()
 
 
 def compute_config_revision(env_dict: dict | None = None) -> str:
@@ -188,8 +206,12 @@ PROVIDERS = _ProvidersDict({
     "lxmusic": "FNMUSIC_LX_ENABLED",
 })
 
-# #98：仅兼容旧客户端仍会提交的退休键；不进入公开配置 Schema。
-RETIRED_CONFIG_KEYS = frozenset({"FNMUSIC_SEARCH_PROBE"})
+# #98/#142：仅兼容旧客户端仍会提交的退休键；不进入公开配置 Schema。
+RETIRED_CONFIG_KEYS = frozenset({
+    "FNMUSIC_SEARCH_PROBE",
+    "FNMUSIC_TEE_CACHE_MAX",
+    "FNMUSIC_TRANSCODE_CACHE_MAX_MB",
+})
 
 # WebUI 可管理的配置键与元数据（kind/default/reload 驱动前端渲染与校验）。
 # reload: hot=proxy 热重载即生效；process=需要切换/重启对应音源进程。
@@ -203,6 +225,8 @@ SCHEMA: dict[str, dict] = {
     # 文档兜底；GET /api/config 用 resolve_musicdl_official_search 按存量/新装给出真实默认。
     "FNMUSIC_MUSICDL_OFFICIAL_SEARCH": {"kind": "bool", "default": "true", "group": "musicdl", "reload": "hot", "label": "新版 musicdl 聚合搜索"},
     "FNMUSIC_LX_DIRECT_PLAY": {"kind": "bool", "default": "false", "group": "direct", "reload": "hot", "label": "洛雪播放直连"},
+    # 播放直连是否允许下发 http 直链：默认关闭，http 直链改由 NAS 中转；对三个音源同时生效。
+    "FNMUSIC_DIRECT_ALLOW_HTTP": {"kind": "bool", "default": "false", "group": "direct", "reload": "hot", "label": "直连允许 HTTP"},
     "FNMUSIC_ONLINE_SOURCES": {"kind": "csv", "default": "", "group": "musicdl", "reload": "process", "label": "musicdl 启用平台"},
     "MUSICDL_SOURCES": {"kind": "csv", "default": "", "group": "musicdl", "reload": "process", "label": "musicdl 服务白名单（联动）"},
     "LX_SOURCE_URL": {"kind": "str", "default": "", "group": "lx", "reload": "process", "label": "洛雪源脚本地址（http(s) URL 或 file:// 上传地址）"},
@@ -229,7 +253,6 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_DOWNLOAD_LAYOUT": {"kind": "enum", "values": ["flat", "artist", "album", "artist_album"], "default": "flat", "group": "storage", "reload": "hot", "label": "存放方式（beta）"},
     "FNMUSIC_TEE_SAVE_MODE": {"kind": "enum", "values": ["auto", "direct", "staged"], "default": "auto", "group": "storage", "reload": "hot", "label": "落盘方式"},
     "FNMUSIC_CACHE_DIR": {"kind": "dir", "default": "", "group": "storage", "reload": "hot", "label": "歌曲缓存目录（留空=安装目录 cache）"},
-    "FNMUSIC_TEE_CACHE_MAX": {"kind": "int", "default": "2", "min": 1, "max": 100, "group": "tee", "reload": "hot", "label": "关闭时滚动缓存数"},
     "FNMUSIC_FAV_AUTO_BIND": {"kind": "bool", "default": "false", "group": "tee", "reload": "hot", "label": "收藏自动绑定本地"},
     "FNMUSIC_AUTO_COVER": {"kind": "bool", "default": "true", "group": "tee", "reload": "hot", "label": "自动下载封面"},
     "FNMUSIC_LYRIC_AUTO_DL": {"kind": "bool", "default": "false", "group": "tee", "reload": "hot", "label": "自动下载歌词"},
@@ -246,6 +269,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LLM_API_KEY": {"kind": "secret", "default": "", "group": "llm", "reload": "hot", "label": "API Key"},
     "FNMUSIC_LLM_MODEL": {"kind": "str", "default": "gpt-4o-mini", "group": "llm", "reload": "hot", "label": "模型"},
     "FNMUSIC_LLM_PROTOCOL": {"kind": "enum", "values": ["chat", "responses"], "default": "chat", "group": "llm", "reload": "hot", "label": "接口协议"},
+    "FNMUSIC_LLM_TIMEOUT_S": {"kind": "float", "default": "60", "min": 5, "max": 60, "step": "any", "group": "llm", "reload": "hot", "label": "单次请求超时（秒）"},
     "FNMUSIC_LLM_MAX_TOKENS": {"kind": "int", "default": "8192", "min": 256, "max": 131072, "group": "llm", "reload": "hot", "label": "单次输出上限（token）"},
     "FNMUSIC_LLM_DAILY_TOKEN_LIMIT": {"kind": "int", "default": "1000000", "min": 0, "max": 1000000000, "group": "llm", "reload": "hot", "label": "每日 token 上限（0=不限制）"},
     "FNMUSIC_LLM_EXTRA_BODY": {"kind": "str", "default": "", "group": "llm", "reload": "hot", "label": "附加请求参数（JSON 对象）"},
@@ -255,12 +279,14 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LIKED_SIZE": {"kind": "int", "default": "20", "min": 0, "max": 100, "strict": True, "group": "llm", "reload": "hot", "label": "猜你喜欢歌曲数量"},
     "FNMUSIC_SEARCH_TIMEOUT": {"kind": "int", "default": "30", "min": 1, "max": 60, "group": "search", "reload": "hot", "label": "搜索超时时间"},
     "FNMUSIC_SEARCH_DEEP_PAGE": {"kind": "bool", "default": "true", "group": "search", "reload": "hot", "label": "搜索深分页"},
+    "FNMUSIC_SEARCH_SHOW_SOURCE": {"kind": "bool", "default": "true", "group": "search", "reload": "hot", "label": "搜索结果显示来源"},
     "FNMUSIC_SEARCH_DEEP_MAX_PAGES": {"kind": "int", "default": "10", "min": 1, "max": 50, "group": "search", "reload": "hot", "label": "深分页页数上限"},
     "FNMUSIC_WEB_SEARCH_RESULT_LIMIT": {"kind": "int", "default": "50", "min": 1, "max": 200, "strict": True, "group": "search", "reload": "hot", "label": "Web 搜索结果数量"},
     "FNMUSIC_NETEASE_MY_PLAYLISTS": {"kind": "bool", "default": "false", "group": "source", "reload": "hot", "label": "网易账号歌单"},
     NETEASE_PLAYLIST_RECIPIENTS_KEY: {"kind": "str", "default": "", "group": "source", "reload": "hot", "label": "网易账号歌单接收用户"},
     "FNMUSIC_NETEASE_PLAYLIST_RESIDENT": {"kind": "bool", "default": "false", "group": "source", "reload": "hot", "label": "网易云歌单常驻"},
 }
+SCHEMA.update(pbc_policy.WEBUI_SCHEMA)
 
 _PROVIDER_KEYS = set(PROVIDERS.values())
 _USER_MAP_KINDS = {
@@ -307,6 +333,13 @@ def write_env(updates: dict[str, str]) -> list[str]:
                 if key in updates:
                     updates[key] = preview[key]
             _validate_user_directory_overlap(preview)
+        if updates.keys() & set(pbc_policy.WEBUI_SCHEMA):
+            final = dict(read_env())
+            final.update(updates)
+            try:
+                pbc_policy.parse_playback_cache_policy(final)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
         return _write_env_unlocked(updates)
 
 
@@ -602,6 +635,9 @@ def preview_reconcile_after_save(keep_musicbox: bool = False, keep_netease: bool
 
 # ---------------------------------------------------------- 洛雪链路就绪保障 --
 LX_READY_TIMEOUT = 30.0
+# 保存配置等待洛雪链路就绪的上限：服务首次启动要等完脚本的启动超时（6 秒）
+# 并把自动改为未激活的源同步进配置，12 秒会在这一步误报不可连接。
+LX_SAVE_READY_TIMEOUT = 20.0
 # 已在跑或正在起来的进程不再重复 start（supervisorctl 会报 already started）
 _LX_RUNNING_STATES = ("RUNNING", "STARTING", "BACKOFF")
 _lx_ready_lock = asyncio.Lock()
@@ -1020,6 +1056,23 @@ def _dumps_lx_list(items: list[dict]) -> str:
     return json.dumps(items, ensure_ascii=False, separators=(",", ":"))
 
 
+def _lx_auto_disabled(snapshot: object) -> list[dict]:
+    """归一化「启动失败后自动改为未激活」的源列表；旧服务响应没有这一项。"""
+    entries = []
+    raw = snapshot.get("auto_disabled") if isinstance(snapshot, dict) else None
+    for entry in raw if isinstance(raw, list) else []:
+        if not isinstance(entry, dict) or not (entry.get("id") or entry.get("url")):
+            continue
+        entries.append({
+            "id": str(entry.get("id") or ""),
+            "name": str(entry.get("name") or ""),
+            "url": str(entry.get("url") or ""),
+            "code": str(entry.get("code") or ""),
+            "at": entry.get("at") if isinstance(entry.get("at"), (int, float)) else 0,
+        })
+    return entries
+
+
 def _lx_source_snapshot(snapshot: dict, *, unavailable: bool = False, error: str = "") -> dict:
     """旧服务响应保守归一化；只有明确 success 才算源已初始化。"""
     result = dict(snapshot)
@@ -1039,6 +1092,7 @@ def _lx_source_snapshot(snapshot: dict, *, unavailable: bool = False, error: str
              else "unconfigured")
     result.update(sources=sources, initialized=bool(ready), ready_count=ready,
                   failed_count=failed, pending_count=pending,
+                  auto_disabled=_lx_auto_disabled(snapshot),
                   state="unavailable" if unavailable else snapshot.get("state") or state)
     if error:
         result["error"] = error
@@ -1240,6 +1294,8 @@ def validate_updates(values: dict) -> dict[str, str]:
     # 三选一互斥：以"应用后的最终状态"判断
     final = dict(existing)
     final.update(updates)
+    if updates.keys() & set(pbc_policy.WEBUI_SCHEMA):
+        pbc_policy.parse_playback_cache_policy(final)
     # 储存目录互斥：缓存目录与下载目录不能相同或互为父子（否则滚动缓存被官方扫描进曲库）
     if updates.keys() & {"FNMUSIC_CACHE_DIR", "FNMUSIC_TEE_SAVE_DIR"}:
         final_cache = _normalize_dir_path("歌曲缓存目录", final.get("FNMUSIC_CACHE_DIR"))
@@ -1796,6 +1852,7 @@ async def api_status(request: Request):
 @app.get("/api/config")
 async def api_config():
     values = read_env()
+    lx_auto_disable_guard = _lx_auto_disable_guard(values)
     # 兼容升级：列表项缺 active 标记时按 LX_SOURCE_URL 推导（旧数据一次加载即升级）
     ref_url = str(values.get("LX_SOURCE_URL") or "").strip()
     if ref_url:
@@ -1820,6 +1877,7 @@ async def api_config():
         "webui_build": STATIC_BUILD_ID,
         "env_path": str(ENV_PATH),
         "revision": compute_config_revision(values),
+        "lx_auto_disable_guard": lx_auto_disable_guard,
         "scan_admin_password_configured": password_configured,
     }
 
@@ -1931,7 +1989,8 @@ class _SaveSnapshotError(ValueError):
         self.stage = stage
 
 
-async def _save_lx_snapshot(request: Request, seconds: float = 3.0) -> list[dict]:
+async def _save_lx_state(request: Request, seconds: float = 3.0) -> tuple[list[dict], list[dict]]:
+    """洛雪运行状态：已启用的源，以及启动失败后自动改为未激活的源。"""
     code, payload = await _save_lx_http(request, "GET", "/api/v1/source?read_only=true", seconds=seconds)
     if code != 200 or payload.get("ok") is not True:
         data = payload.get("data") or {}
@@ -1943,6 +2002,11 @@ async def _save_lx_snapshot(request: Request, seconds: float = 3.0) -> list[dict
     if not isinstance(sources, list) or any(
             not isinstance(s, dict) or not (s.get("id") or s.get("url")) for s in sources):
         raise ValueError("洛雪运行状态格式异常")
+    return sources, _lx_auto_disabled(data)
+
+
+async def _save_lx_snapshot(request: Request, seconds: float = 3.0) -> list[dict]:
+    sources, _ = await _save_lx_state(request, seconds)
     return sources
 
 
@@ -1971,17 +2035,43 @@ async def _save_lx_updates(request: Request, before: dict, updates: dict,
                                       str(updates.get("LX_SOURCE_URL", before.get("LX_SOURCE_URL")) or ""))
     else:
         items = [dict(i) for i in old_items]
-    if (list_supplied or legacy_url) and not any(i.get("active") for i in items):
-        saved_inactive = bool(old_items) and all(i.get("active") is False for i in old_items)
-        if not saved_inactive:
-            return JSONResponse(status_code=400, content={"ok": False, "error": "请至少激活一个洛雪源"})
+    saved_inactive = bool(old_items) and all(i.get("active") is False for i in old_items)
+    # 提交时仍按“已激活”、而运行状态已是启动失败自动改为未激活的源：页面打开后
+    # 配置被启动流程改过，不再重试激活，按运行状态落为未激活。
+    stale_active = [
+        item for item in items
+        if item.get("active") and old_by_url.get(item["url"], {}).get("active")
+    ] if list_supplied or legacy_url else []
+    no_active = (list_supplied or legacy_url) and not any(i.get("active") for i in items)
+    if no_active and not saved_inactive and not stale_active:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "请至少激活一个洛雪源"})
     try:
-        sources = await _save_lx_snapshot(request, _save_remaining(3.0))
+        sources, auto_disabled = await _save_lx_state(request, _save_remaining(3.0))
     except (httpx.HTTPError, TimeoutError, ValueError) as exc:
         return JSONResponse(status_code=503, content={
             "ok": False, "category": "service_unavailable",
             "stage": getattr(exc, "stage", "webui_to_lxmusic"),
             "error": f"无法读取洛雪运行状态，未改动配置：{redact(str(exc))}"})
+    # 运行时里它们已是未激活，不必再发停用请求；停用还会抹掉“启动失败”的原因。
+    forced_off: set[str] = set()
+    for item in stale_active:
+        target = _saved_source_target(auto_disabled, item)
+        if not target:
+            continue
+        forced_off.add(item["url"])
+        item["active"] = False
+        source = item.get("name") or item["url"]
+        actions.append({"kind": "lx_activate", "op": "deactivate", "source": source, "url": item["url"],
+                        "ok": True, "auto_disabled": True})
+        warnings.append({
+            "source": source, "url": item["url"], "message": "启动失败，已自动改为未激活",
+            "category": "runtime", "auto_disabled": True, "saved_active": False,
+            "reason": ("startup_timeout" if target.get("code") in ("resolve_timeout", "source_init_timeout")
+                       else "startup_failed"),
+            "code": target.get("code") or "",
+        })
+    if no_active and not saved_inactive and not forced_off:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "请至少激活一个洛雪源"})
     operation_deadline = _config_save_deadline.get() - min(5.0, CONFIG_SAVE_TIMEOUT * 0.15)
     desired = {i["url"]: i for i in items}
     confirmed_targets = {i["url"]: _saved_source_target(sources, i) for i in items}
@@ -1989,7 +2079,7 @@ async def _save_lx_updates(request: Request, before: dict, updates: dict,
     if list_supplied or legacy_url:
         # 用户取消项优先；未变且已就绪的源不重复激活、不重新下载。
         for url, item in old_by_url.items():
-            if item.get("active") and not desired.get(url, {}).get("active"):
+            if url not in forced_off and item.get("active") and not desired.get(url, {}).get("active"):
                 jobs.append((desired.get(url, dict(item)), False))
         for item in items:
             target = _saved_source_target(sources, item)
@@ -2201,7 +2291,7 @@ async def _save_config(body: ConfigBody, request: Request, result: dict):
     warnings = result["warnings"]
     # 服务准备、源操作、收尾共用同一个保存期限。
     if lx_provider:
-        ready = await _lx_ensure_ready(request, timeout=_save_remaining(min(12.0, LX_READY_TIMEOUT)),
+        ready = await _lx_ensure_ready(request, timeout=_save_remaining(LX_SAVE_READY_TIMEOUT),
                                        preview=current_provider(before) != "lxmusic")
         if not ready["ok"]:
             return JSONResponse(content={"ok": False, "error": ready["error"],
@@ -2271,6 +2361,8 @@ async def _save_config(body: ConfigBody, request: Request, result: dict):
     restart_keys = [k for k in changed if SCHEMA.get(k, {}).get("reload") == "restart"]
     result.update(restart_keys=restart_keys, complete=not warnings and all(a["ok"] for a in actions),
                   new_revision=compute_config_revision(after),
+                  lx_auto_disable_guard=_lx_auto_disable_guard(after),
+                  presence=dict.fromkeys(after.keys(), True),
                   values={key: value for key, value in after.items() if key in SCHEMA
                           and SCHEMA[key].get("kind") != "secret"})
     return result
@@ -2916,6 +3008,26 @@ async def api_maintenance_cleanup(request: Request, job_id: str = ""):
     raise HTTPException(status_code=501, detail="直连模式不支持清理垃圾文件，请在飞牛桌面内打开管理台")
 
 
+@app.post("/api/maintenance/playback-cache/clear")
+@app.get("/api/maintenance/playback-cache/clear/{job_id}")
+async def api_maintenance_playback_cache_clear(request: Request, job_id: str = ""):
+    """清除试听与转码缓存；只转发管理员维护通道。"""
+    if job_id:
+        result = await _try_maintenance_socket(
+            "GET", f"/api/maintenance/playback-cache/clear/{job_id}")
+    else:
+        try:
+            body = await request.json()
+        except ValueError:
+            body = {}
+        result = await _try_maintenance_socket(
+            "POST", "/api/maintenance/playback-cache/clear", body)
+    if result is not None:
+        return result
+    raise HTTPException(
+        status_code=501, detail="直连模式不支持清除试听与转码缓存，请在飞牛桌面内打开管理台")
+
+
 @app.get("/api/maintenance/music-users")
 async def api_maintenance_music_users():
     """读取飞牛音乐用户。优先通过 maintenance socket 直连宿主。"""
@@ -2958,6 +3070,22 @@ async def api_maintenance_scan_admin_test(request: Request):
     if result is not None:
         return result
     raise HTTPException(status_code=501, detail="直连模式不支持测试管理员扫描登录，请在飞牛桌面内打开管理台")
+
+
+@app.post("/api/maintenance/llm-test")
+async def api_maintenance_llm_test(request: Request):
+    """只用已保存的大模型配置执行端到端连通与推荐解析测试，不接受请求参数。"""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    if body != {}:
+        raise HTTPException(status_code=400, detail="大模型测试不允许请求参数")
+    # 通道超时设为 75 秒，确保配置最高 60 秒的大模型请求不被提前截断。
+    result = await _try_maintenance_socket("POST", "/api/maintenance/llm-test", {}, timeout=75.0)
+    if result is not None:
+        return result
+    raise HTTPException(status_code=501, detail="直连模式不支持大模型测试，请在飞牛桌面内打开管理台")
 
 
 @app.post("/api/maintenance/scan-user")
@@ -3287,7 +3415,11 @@ async def api_update_check(request: Request):
 async def api_self_update_fallback(full_path: str = ""):
     return JSONResponse(
         status_code=501,
-        content={"ok": False, "error": "当前访问方式不支持自动更新，请通过应用中心或宿主管理网关访问"},
+        content={
+            "ok": False,
+            "error_code": "UNSUPPORTED_ENTRYPOINT",
+            "error": "当前访问方式不支持自动更新，请通过应用中心或宿主管理网关访问",
+        },
     )
 
 

@@ -9,6 +9,14 @@ SUP_CONF="${SUPERVISOR_CONF:-/etc/supervisor/supervisord.conf}"
 
 log() { echo "[entrypoint] $*"; }
 
+# 音源可能比宿主代理先启动：不能把断电后的清零配置当作所有音源均关闭。
+if [ -f "$ENV_FILE" ]; then
+    env_recovery="$(dirname "$0")/../proxy/env_merge.py"
+    if [ ! -f "$env_recovery" ]; then
+        env_recovery=/srv/proxy/env_merge.py
+    fi
+    python3 -I "$env_recovery" recover "$ENV_FILE" --wait-for-host 12
+fi
 export_source_env
 
 # lxserver 的管理密码经上游原生的 ADMIN_PASSWORD 环境变量传入：上游在读完

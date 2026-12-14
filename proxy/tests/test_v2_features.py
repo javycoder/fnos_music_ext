@@ -7,6 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from proxy import playback_cache_policy as policy
 from proxy import recommend as dailyrec
 from proxy.app import (
     CONF,
@@ -148,9 +149,10 @@ def test_ordered_stream_alternatives_unknown_bitrate_keep_tail(monkeypatch):
 
 _HOT_ENV_KEYS = [
     "musicdl_enabled", "netease_enabled", "lx_enabled", "online_sources", "lx_sources",
-    "quality_mode", "tee_save_enabled", "tee_save_dir", "tee_cache_max", "cache_dir",
+    "quality_mode", "tee_save_enabled", "tee_save_dir", "cache_dir",
     "recommend_hot", "recommend_daily", "cover_enrich", "llm_base_url", "llm_model",
     "search_timeout", "web_search_result_limit",
+    "playback_cache_policy", "playback_cache_policy_error",
 ]
 
 
@@ -167,6 +169,8 @@ def conf_guard():
         "FNMUSIC_ONLINE_SOURCES", "LX_SOURCES", "FNMUSIC_QUALITY_MODE",
         "FNMUSIC_TEE_SAVE_ENABLED", "FNMUSIC_TEE_SAVE_DIR", "FNMUSIC_TEE_CACHE_MAX",
         "FNMUSIC_CACHE_DIR",
+        "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED", "FNMUSIC_PLAYBACK_CACHE_MAX_MB",
+        "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED", "FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS",
         "FNMUSIC_RECOMMEND_HOT", "FNMUSIC_RECOMMEND_DAILY", "FNMUSIC_COVER_ENRICH",
         "FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL", "FNMUSIC_PUBLIC_PLAYLISTS_SELECTION",
         "FNMUSIC_PUBLIC_PLAYLISTS_BY_USER",
@@ -194,6 +198,7 @@ def test_env_hot_reload_whitelist_updates_conf_and_environ(tmp_path, conf_guard)
         "FNMUSIC_QUALITY_MODE=balanced\n"
         "FNMUSIC_TEE_SAVE_ENABLED=false\n"
         "FNMUSIC_TEE_CACHE_MAX=999\n"
+        "FNMUSIC_PLAYBACK_CACHE_MAX_MB=256\n"
         "FNMUSIC_RECOMMEND_HOT=false\n"
         "FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL=true\n"
         "LX_SOURCES=kw,kg\n"
@@ -208,7 +213,7 @@ def test_env_hot_reload_whitelist_updates_conf_and_environ(tmp_path, conf_guard)
     assert CONF["lx_enabled"] is True
     assert CONF["quality_mode"] == "balanced"
     assert CONF["tee_save_enabled"] is False
-    assert CONF["tee_cache_max"] == 100  # 钳制到 1-100
+    assert CONF["playback_cache_policy"].max_bytes == 256 * 1024 * 1024
     assert CONF["recommend_hot"] is False
     assert CONF["public_playlists_sync_all"] is True
     assert CONF["lx_sources"] == ["kw", "kg"]
@@ -255,8 +260,56 @@ def test_env_hot_reload_ignores_invalid_values(tmp_path, conf_guard):
     )
     changed = apply_env_hot_reload(str(env_file))
     assert CONF["quality_mode"] == before["quality_mode"]
-    assert CONF["tee_cache_max"] == before["tee_cache_max"]
+    assert CONF["playback_cache_policy"] == before["playback_cache_policy"]
     assert "lx_enabled" in changed and CONF["lx_enabled"] is False
+
+
+def test_env_hot_reload_playback_cache_policy_atomic(tmp_path, conf_guard):
+    """四键整组生效；双关非法时保留上一组有效策略并记录错误。"""
+    CONF["playback_cache_policy"] = policy.parse_playback_cache_policy({
+        "FNMUSIC_PLAYBACK_CACHE_MAX_MB": "128",
+    })
+    CONF["playback_cache_policy_error"] = ""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED=false\n"
+        "FNMUSIC_PLAYBACK_CACHE_MAX_MB=256\n"
+        "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED=true\n"
+        "FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS=30\n",
+        encoding="utf-8",
+    )
+    changed = apply_env_hot_reload(str(env_file))
+    current = CONF["playback_cache_policy"]
+    assert "playback_cache_policy" in changed
+    assert current.size_enabled is False
+    assert current.max_bytes == 256 * 1024 * 1024
+    assert current.age_enabled is True
+    assert current.max_age_seconds == 30 * 86400
+    assert CONF["playback_cache_policy_error"] == ""
+
+    env_file.write_text(
+        "FNMUSIC_PLAYBACK_CACHE_SIZE_ENABLED=false\n"
+        "FNMUSIC_PLAYBACK_CACHE_AGE_ENABLED=false\n",
+        encoding="utf-8",
+    )
+    apply_env_hot_reload(str(env_file))
+    assert CONF["playback_cache_policy"] == current
+    assert "不能同时关闭" in CONF["playback_cache_policy_error"]
+
+
+def test_env_hot_reload_playback_cache_defaults_when_missing(tmp_path, conf_guard):
+    """四个键完全缺失时恢复新默认值，旧曲数键不再参与运行时。"""
+    CONF["playback_cache_policy"] = policy.parse_playback_cache_policy({
+        "FNMUSIC_PLAYBACK_CACHE_MAX_MB": "64",
+        "FNMUSIC_PLAYBACK_CACHE_MAX_AGE_DAYS": "2",
+    })
+    env_file = tmp_path / ".env"
+    env_file.write_text("FNMUSIC_TEE_CACHE_MAX=999\n", encoding="utf-8")
+    changed = apply_env_hot_reload(str(env_file))
+    current = CONF["playback_cache_policy"]
+    assert current.max_bytes == 512 * 1024 * 1024
+    assert current.max_age_seconds == 14 * 86400
+    assert "tee_cache_max" not in changed
 
 
 def test_env_hot_reload_missing_file_noop(tmp_path, conf_guard):

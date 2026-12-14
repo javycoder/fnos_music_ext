@@ -92,7 +92,7 @@ def test_solid_controls_and_status_toasts_have_readable_contrast(selector):
                                 (".btn.primary", "--accent"),
                                 (".btn.danger:hover", "--err"),
                                 (".badge.new", "--err"),
-                                (".toast.ok", "--ok"), (".toast.fail", "--err")]:
+                                (".toast.ok", "--ok"), (".toast.warn", "--warn"), (".toast.fail", "--err")]:
         body = blocks(control)[0]
         assert f"background: var({background})" in body
         assert "color: var(--on-accent)" in body

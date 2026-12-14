@@ -470,25 +470,25 @@ def wait_ready(state, seconds):
     raise Unsafe('readiness deadline exceeded: ' + reason)
 
 
+def _load_env_merge():
+    import importlib.util
+    # The supervisor does not add the app tree to sys.path.
+    spec = importlib.util.spec_from_file_location(
+        'env_merge', Path(__file__).resolve().with_name('env_merge.py'))
+    shared = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shared)
+    return shared
+
+
 def environment(base):
-    # Parse the installer's shell-quoted dotenv as data; do not execute arbitrary shell.
-    import shlex
     env = os.environ.copy()
     file = base / '.env'
     if file.exists():
-        for line in file.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-            if line.startswith('export '):
-                line = line[7:]
-            key, sep, value = line.partition('=')
-            if not sep or not key.replace('_', 'a').isalnum():
-                raise Unsafe('invalid dotenv assignment')
-            words = shlex.split(value, comments=True)
-            if len(words) > 1:
-                raise Unsafe('dotenv value must be quoted')
-            env[key] = words[0] if words else ''
+        shared = _load_env_merge()
+        try:
+            env.update(shared.parse_startup_dotenv(shared.read_startup_dotenv(file)))
+        except shared.DotenvError as exc:
+            raise Unsafe(str(exc)) from None
     env.update(FNMUSIC_HOME=str(base), PYTHONUNBUFFERED='1', PYTHONDONTWRITEBYTECODE='1',
                FNMUSIC_BACKGROUND_JOBS='1')
     return env
@@ -652,6 +652,7 @@ def wait_official_target(state, budget):
 def supervise(state, base):
     env = environment(base)
     env['FNMUSIC_UPSTREAM_SOCK'] = str(state.upstream)
+    env['FNMUSIC_TAKEOVER_MANAGED'] = '1'
     preflight(base, env)
     child = None
     log_thread = None

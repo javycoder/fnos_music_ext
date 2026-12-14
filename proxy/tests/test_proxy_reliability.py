@@ -62,7 +62,11 @@ async def test_livez_never_constructs_dependency_clients(monkeypatch):
         pytest.fail("liveness must not touch dependencies")
     for name in ("get_upstream_client", "get_musicdl_client", "get_musicbox_client", "get_lx_client"):
         monkeypatch.setattr(p, name, forbidden)
-    assert await p.ext_livez() == {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=p.app), base_url="http://local.test",
+    ) as client:
+        response = await client.get("/_ext/livez")
+    assert response.json() == {"ok": True, "service": "fnmusic-ext", "pid": os.getpid()}
 
 
 @pytest.mark.anyio

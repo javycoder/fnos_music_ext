@@ -393,6 +393,10 @@ ensure_image_current() {
         return 0
     fi
     log_info "应用镜像缺失或构建输入变化，重建 ${APP_IMAGE}..."
+    # 通用包在这一步联网下载依赖，应用中心进度会长时间停在 55% 不动（issue #24）。
+    # 进度条期间没有任何输出，先把耗时预期和看真实进度的位置说清楚，免得被当成卡死。
+    log_info "现场构建需联网下载依赖，通常 2–3 分钟，网络差时更久；应用中心进度在此期间不推进属正常。"
+    log_info "真实进度可看安装日志：${FNMUSIC_DURABLE_LOG:-/var/log/apps/fnmusic-ext-install.log}。"
     # issue #24：非 tty 下构建进度条会被压成静默（fpk 安装看似"卡在 55%"），默认 plain
     export BUILDKIT_PROGRESS="${BUILDKIT_PROGRESS:-plain}"
     FNMUSIC_BUILD_FINGERPRINT="${fingerprint}" \

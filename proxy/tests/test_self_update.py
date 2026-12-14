@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import subprocess
 import tarfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,13 +26,16 @@ from proxy.self_update import (
 )
 
 
-def test_get_capability():
+def test_get_capability_stays_closed_until_upgrade_is_verified():
     cap = get_capability()
-    assert cap["allowed"] is True
+    assert cap["allowed"] is False
+    assert cap["native_upgrade"] is False
+    assert cap["error_code"]
+    assert cap["reason"]
     assert cap["target_arch"] in ("amd64", "arm64")
 
 
-def test_resolve_target_priority_gitee_then_github():
+def test_resolve_target_uses_github_and_ignores_gitee_attachments():
     gh_release = {
         "tag_name": "v2.12.4",
         "formal_base": "2.12.4",
@@ -38,7 +43,7 @@ def test_resolve_target_priority_gitee_then_github():
         "assets": [
             {
                 "name": "fnmusic-ext-2.12.4-0.fpk",
-                "browser_download_url": "https://github.com/dl/fnmusic-ext-2.12.4-0.fpk",
+                "browser_download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/fnmusic-ext-2.12.4-0.fpk",
                 "size": 5000,
                 "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             }
@@ -67,10 +72,10 @@ def test_resolve_target_priority_gitee_then_github():
     snap = resolve_target("v2.12.4", arch="amd64", http_getter=mock_fetch)
     assert snap is not None
     assert snap.install_version == "2.12.4-0"
-    assert snap.source == "gitee"  # Gitee takes priority
-    assert len(snap.candidates) == 2
-    assert snap.candidates[0]["source"] == "gitee"
-    assert snap.candidates[1]["source"] == "github"
+    assert snap.source == "github"
+    assert len(snap.candidates) == 1
+    assert snap.candidates[0]["source"] == "github"
+    assert snap.download_url.startswith("https://github.com/javycoder/fnos_music_ext/releases/download/")
     assert snap.sha256 == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 
@@ -82,7 +87,7 @@ def test_resolve_target_fallback_github_when_gitee_has_no_fpk():
         "assets": [
             {
                 "name": "fnmusic-ext-2.12.4-0.fpk",
-                "browser_download_url": "https://github.com/dl/fnmusic-ext-2.12.4-0.fpk",
+                "browser_download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/fnmusic-ext-2.12.4-0.fpk",
                 "size": 5000,
                 "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             }
@@ -118,7 +123,7 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
     bad_sha = "0" * 64
 
     candidate = {
-        "download_url": "https://example.com/test.fpk",
+        "download_url": "https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/test.fpk",
         "size": len(content),
         "sha256": correct_sha,
     }
@@ -129,7 +134,7 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
         install_version="2.12.4-0",
         architecture="amd64",
         asset_name="test.fpk",
-        download_url="https://example.com/test.fpk",
+        download_url="https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/test.fpk",
         size=len(content),
         sha256=correct_sha,
         sha256_url="",
@@ -156,7 +161,8 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
 
     dest = tmp_path / "test.fpk"
 
-    with patch("urllib.request.urlopen", return_value=MockResp()):
+    with patch("proxy.self_update._open_download", return_value=MockResp()), \
+         patch("shutil.disk_usage", return_value=type("Usage", (), {"free": 2**40})()):
         ok, err = _download_and_verify(candidate, target, dest)
     assert ok is True
     assert dest.is_file()
@@ -165,7 +171,8 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
     # SHA mismatch
     bad_candidate = dict(candidate, sha256=bad_sha)
     dest_bad = tmp_path / "bad.fpk"
-    with patch("urllib.request.urlopen", return_value=MockResp()):
+    with patch("proxy.self_update._open_download", return_value=MockResp()), \
+         patch("shutil.disk_usage", return_value=type("Usage", (), {"free": 2**40})()):
         ok, err = _download_and_verify(bad_candidate, target, dest_bad)
     assert ok is False
     assert "不匹配" in err
@@ -174,11 +181,59 @@ def test_download_and_verify_success_and_sha_mismatch(tmp_path):
     no_digest = dict(candidate, sha256="")
     target.sha256 = ""
     dest_unknown = tmp_path / "unknown.fpk"
-    with patch("urllib.request.urlopen", return_value=MockResp()):
+    with patch("proxy.self_update._open_download", return_value=MockResp()), \
+         patch("shutil.disk_usage", return_value=type("Usage", (), {"free": 2**40})()):
         ok, err = _download_and_verify(no_digest, target, dest_unknown)
     assert ok is False
     assert "SHA256" in err
     assert not dest_unknown.exists()
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_name", "oversize", "mismatch", "direct_mismatch"])
+def test_download_uses_trusted_sidecar_only_when_direct_digest_is_unusable(tmp_path, case):
+    content = b"test FPK"
+    asset = "fnmusic-ext-2.12.4-0.fpk"
+    url = f"https://github.com/javycoder/fnos_music_ext/releases/download/v2.12.4/{asset}"
+    sha256 = hashlib.sha256(content).hexdigest()
+    direct_digest = "0" * 64 if case == "direct_mismatch" else "malformed"
+    release = {
+        "tag_name": "v2.12.4",
+        "assets": [
+            {"name": asset, "browser_download_url": url, "size": len(content),
+             "digest": f"sha256:{direct_digest}"},
+            {"name": asset + ".sha256", "browser_download_url": url + ".sha256"},
+        ],
+    }
+    target = resolve_target("v2.12.4", arch="amd64", http_getter=lambda _: release)
+    expected_digest = direct_digest if case == "direct_mismatch" else ""
+    assert target.sha256 == target.candidates[0]["sha256"] == expected_digest
+    # Also accept older job snapshots that retained a malformed, non-empty digest.
+    target.sha256 = direct_digest
+    candidate = dict(target.candidates[0], sha256=direct_digest)
+    checksum = "1" * 64 if case == "mismatch" else sha256
+    name = "different.fpk" if case == "wrong_name" else asset
+    sidecar = f"{checksum}  {name}\n".encode()
+    if case == "oversize":
+        sidecar += b" " * 4096
+
+    class Response(io.BytesIO):
+        status = 200
+        headers = {"Content-Length": str(len(content))}
+
+    dest = tmp_path / asset
+    with patch("proxy.self_update._open_download",
+               side_effect=[Response(content), Response(sidecar)]) as opener, \
+         patch("shutil.disk_usage", return_value=SimpleNamespace(free=2**40)):
+        ok, error = _download_and_verify(candidate, target, dest)
+    if case == "direct_mismatch":
+        assert [call.args[0].full_url for call in opener.call_args_list] == [url]
+    else:
+        assert [call.args[0].full_url for call in opener.call_args_list] == [url, url + ".sha256"]
+    if case == "valid":
+        assert ok and not error and dest.read_bytes() == content
+    else:
+        assert not ok and "SHA256" in error and not dest.exists()
+    assert not list(tmp_path.glob("*.part"))
 
 
 def test_create_data_backup(tmp_path):
@@ -298,7 +353,8 @@ def test_job_lifecycle_and_deduplication(tmp_path, monkeypatch):
     su._TARGET_CACHE["snap-1"] = snap
 
     # Mock subprocess.Popen so worker doesn't run asynchronously in test
-    with patch("shutil.which", return_value=None), patch("subprocess.Popen") as mock_popen:
+    with patch("shutil.which", return_value=None), patch("subprocess.Popen") as mock_popen, \
+         patch.object(su, "get_capability", return_value={"native_upgrade": True, "error_code": "", "reason": ""}):
         status, resp = start_update_job("snap-1")
         assert status == 202
         assert resp["ok"] is True
@@ -366,7 +422,8 @@ def test_start_update_recovers_disk_job_and_falls_back_when_systemd_rejects(tmp_
     su._TARGET_CACHE[snap.target_id] = snap
     with patch("shutil.which", return_value="/usr/bin/systemd-run"), \
          patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)) as systemd, \
-         patch("subprocess.Popen") as detached:
+         patch("subprocess.Popen") as detached, \
+         patch.object(su, "get_capability", return_value={"native_upgrade": True, "error_code": "", "reason": ""}):
         status, response = start_update_job(snap.target_id)
         assert status == 202
         assert systemd.call_count == 1
@@ -409,7 +466,8 @@ def test_systemd_timeout_does_not_overwrite_or_duplicate_job(tmp_path, monkeypat
 
     with patch("shutil.which", return_value="/usr/bin/systemd-run"), \
          patch("subprocess.run", side_effect=timeout) as systemd, \
-         patch("subprocess.Popen") as detached:
+         patch("subprocess.Popen") as detached, \
+         patch.object(su, "get_capability", return_value={"native_upgrade": True, "error_code": "", "reason": ""}):
         status, response = start_update_job(snap.target_id)
         assert status == 503
         assert "超时" in response["error"]
@@ -424,12 +482,83 @@ def test_systemd_timeout_does_not_overwrite_or_duplicate_job(tmp_path, monkeypat
         detached.assert_not_called()
 
 
+@pytest.fixture
+def queued_update(tmp_path, monkeypatch):
+    import proxy.self_update as su
+
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    daemon = tmp_path / "daemon.sock"
+    daemon.touch()
+    monkeypatch.setattr(su, "DAEMON_SOCKET", str(daemon))
+    snap = TargetSnapshot(
+        target_id="snap", tag="v2.12.4", formal_base="2.12.4",
+        install_version="2.12.4-0", architecture="amd64",
+        asset_name="fnmusic-ext-2.12.4-0.fpk", download_url="https://example.com/fpk",
+        size=100, sha256="", sha256_url="", source="github", candidates=[{}],
+        created_at=time.time(), expires_at=time.time() + 600,
+    )
+    job = UpdateJob(
+        id="job", target_id=snap.target_id, tag=snap.tag, install_version=snap.install_version,
+        architecture=snap.architecture, status="queued", phase="downloading", source="",
+        downloaded_bytes=0, total_bytes=0, daemon_task_id="", error_code="", message="",
+        created_at=time.time(), updated_at=time.time(),
+    )
+    su._save_job_state(job_dir, job)
+    monkeypatch.setattr(su, "get_target_snapshot", lambda _: snap)
+    return job_dir, snap
+
+
+def test_worker_preserves_signature_confirmation_error_without_submitting(queued_update, monkeypatch):
+    import proxy.self_update as su
+
+    job_dir, snap = queued_update
+    monkeypatch.setattr(su, "get_capability", lambda: {"native_upgrade": True})
+    monkeypatch.setattr(su, "_download_and_verify", lambda *args, **kwargs: (True, ""))
+    monkeypatch.setattr(su, "create_data_backup", lambda *args: True)
+    client = su.NativeAppCenterClient(su.DAEMON_SOCKET)
+    monkeypatch.setattr(su, "NativeAppCenterClient", lambda _: client)
+    with patch.object(client, "stage_fpk", return_value={
+        "appName": "fnmusic-ext", "version": snap.install_version, "packageType": "fpk",
+    }), patch.object(client, "_request", return_value={
+        "code": 0, "data": {"packageVerification": {"requiresConfirmation": True}},
+    }) as request, patch.object(client, "submit_update") as submit:
+        assert su.execute_job(job_dir) == 5
+    request.assert_called_once()
+    submit.assert_not_called()
+    state = su._read_job_state(job_dir)
+    assert state.status == "failed" and state.phase == "installing"
+    assert state.error_code == "INSTALL_CONFIRMATION_REQUIRED"
+    assert "应用中心" in state.message and not state.daemon_task_id
+
+
+def test_unverified_installer_blocks_both_job_entrypoints(queued_update, monkeypatch):
+    import proxy.self_update as su
+
+    job_dir, snap = queued_update
+    monkeypatch.setattr(su, "os", SimpleNamespace(name="posix", getuid=lambda: 0, path=os.path))
+    monkeypatch.setattr(su, "normalize_arch", lambda: "amd64")
+    with patch("shutil.which", return_value="/usr/bin/systemd-run"), \
+         patch.object(su, "get_job_base_dir") as job_base, \
+         patch.object(su, "_download_and_verify") as download, \
+         patch.object(su, "NativeAppCenterClient") as client:
+        status, payload = su.start_update_job(snap.target_id)
+        assert status == 503 and payload["error_code"] == "INSTALLER_UNVERIFIED"
+        assert su.execute_job(job_dir) == 5
+    job_base.assert_not_called()
+    download.assert_not_called()
+    client.assert_not_called()
+    state = su._read_job_state(job_dir)
+    assert state.status == "failed" and state.error_code == "INSTALLER_UNVERIFIED"
+
+
 def test_execute_job_does_not_report_install_success_without_daemon(tmp_path, monkeypatch):
     import proxy.self_update as su
 
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     monkeypatch.setattr(su, "DAEMON_SOCKET", str(tmp_path / "missing.sock"))
+    monkeypatch.setattr(su, "get_capability", lambda: {"native_upgrade": True, "error_code": "", "reason": ""})
     snap = TargetSnapshot(
         target_id="snap", tag="v2.12.4", formal_base="2.12.4",
         install_version="2.12.4-0", architecture="amd64",
@@ -461,6 +590,7 @@ def test_execute_job_rejects_mismatched_staged_revision(tmp_path, monkeypatch):
     daemon = tmp_path / "daemon.sock"
     daemon.touch()
     monkeypatch.setattr(su, "DAEMON_SOCKET", str(daemon))
+    monkeypatch.setattr(su, "get_capability", lambda: {"native_upgrade": True, "error_code": "", "reason": ""})
     snap = TargetSnapshot(
         target_id="snap", tag="v2.12.4", formal_base="2.12.4",
         install_version="2.12.4-1", architecture="amd64",
