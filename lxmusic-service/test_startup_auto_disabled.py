@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import contextmanager
 
 import pytest
 
@@ -164,6 +165,65 @@ def test_env_update_clears_pointer_when_no_source_stays_active():
     assert _env_value(updated, "LX_SOURCE_URL") == ""
 
 
+@pytest.mark.parametrize("list_line", ["", "LX_SOURCE_LIST='[]'\r\n"])
+@pytest.mark.parametrize("pointer", ["https://example.test/slow.js", SLOW_FILE])
+def test_write_auto_disabled_keeps_legacy_single_source(list_line, pointer, monkeypatch, tmp_path):
+    text = f"# 旧单源\r\n{list_line}LX_SOURCE_URL='{pointer}'\r\nOTHER_KEY='原样'\r\n"
+    path = tmp_path / ".env"
+    path.write_bytes(text.encode("utf-8"))
+    monkeypatch.setenv("LX_ENV_PATH", str(path))
+    entries = _entries(url=pointer, name="公益源·O'Brien")
+    assert lxapp._write_auto_disabled_env(entries) is True
+    saved = path.read_bytes().decode("utf-8")
+    assert _env_items(saved) == [
+        {"url": pointer, "name": "公益源·O'Brien", "active": False, "id": SLOW_ID}]
+    assert _env_value(saved, "LX_SOURCE_URL") == ""
+    assert saved.startswith("# 旧单源\r\n") and "OTHER_KEY='原样'\r\n" in saved
+    assert "\n" not in saved.replace("\r\n", "")
+    assert lxapp._persisted_source_targets() == []
+    assert lxapp._write_auto_disabled_env(entries) is False
+    assert path.read_bytes().decode("utf-8") == saved
+
+
+def test_write_auto_disabled_replaces_only_effective_assignments(monkeypatch, tmp_path):
+    earlier = "LX_SOURCE_LIST='[]'\r\nLX_SOURCE_URL='https://example.test/earlier.js'\r\n"
+    text = earlier + _env_text([{"url": SLOW_FILE, "active": True}], pointer=SLOW_FILE).replace("\n", "\r\n")
+    path = tmp_path / ".env"
+    path.write_bytes(text.encode("utf-8"))
+    monkeypatch.setenv("LX_ENV_PATH", str(path))
+    assert lxapp._write_auto_disabled_env(_entries()) is True
+    saved = path.read_bytes().decode("utf-8")
+    assert saved.startswith(earlier)
+    assert _env_items(saved) == [{"url": SLOW_FILE, "active": False}]
+    assert _env_value(saved, "LX_SOURCE_URL") == ""
+    assert "\n" not in saved.replace("\r\n", "")
+
+
+def test_legacy_write_reads_latest_pointer_under_lock(monkeypatch, tmp_path):
+    path = tmp_path / ".env"
+    path.write_bytes(f"LX_SOURCE_URL='{SLOW_FILE}'\n".encode("utf-8"))
+    monkeypatch.setenv("LX_ENV_PATH", str(path))
+    latest = b"LX_SOURCE_URL='https://example.test/replacement.js'\nOTHER_KEY='new'\n"
+
+    @contextmanager
+    def concurrent_save(target, *, timeout):
+        assert target == path and timeout == 5
+        target.write_bytes(latest)
+        yield
+
+    monkeypatch.setattr(lxapp, "env_file_lock", concurrent_save)
+    assert lxapp._write_auto_disabled_env(_entries()) is False
+    assert path.read_bytes() == latest
+
+
+def test_env_update_does_not_rewrite_unrelated_pointer_or_active_fields():
+    unrelated = "https://example.test/elsewhere.js"
+    items = [{"url": SLOW_FILE, "active": True}, {"url": "https://example.test/idle.js"}]
+    saved = lxapp._auto_disabled_env_update(_env_text(items, pointer=unrelated), _entries())
+    assert _env_value(saved, "LX_SOURCE_URL") == unrelated
+    assert _env_items(saved) == [{**items[0], "active": False}, items[1]]
+
+
 @pytest.mark.parametrize(
     "text, entries",
     [
@@ -200,10 +260,11 @@ def test_write_auto_disabled_env_never_creates_missing_file(monkeypatch, tmp_pat
     assert not path.exists()
 
 
-def test_mirror_to_env_writes_once_started_and_tolerates_failures(monkeypatch, tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_mirror_to_env_writes_once_started_and_tolerates_failures(monkeypatch, tmp_path, legacy):
     items = [{"url": SLOW_FILE, "id": SLOW_ID, "name": "HYWmusic_公益版", "active": True}]
     path = tmp_path / ".env"
-    text = _env_text(items, pointer=SLOW_FILE)
+    text = f"LX_SOURCE_URL='{SLOW_FILE}'\n" if legacy else _env_text(items, pointer=SLOW_FILE)
     path.write_text(text, encoding="utf-8")
     monkeypatch.setenv("LX_ENV_PATH", str(path))
 

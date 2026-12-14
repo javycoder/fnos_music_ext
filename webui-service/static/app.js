@@ -26,6 +26,7 @@ let configValues = {};   // GET /api/config 的 values
 let configPresence = {}; // .env 显式存在的键（区分默认空与管理员清空）
 let configSchema = {};   // 旧后端缺新键时禁用对应控件且不提交未知键
 let currentConfigRevision = "";
+let lxAutoDisableGuard = "";
 let userStorageStatus = null;
 let userStorageReady = false;
 let userStorageError = "";
@@ -48,6 +49,7 @@ const DOWNLOAD_LAYOUT_LABELS = {
 let qrTimer = null;
 let lxVerifiedUrl = null; // 已通过测试的 lx URL（保存时免二次校验提示用）
 let lxSourceList = [];    // 本地待保存配置；运行状态轮询不可覆盖 active
+let lxActivationEdits = new WeakSet(); // 即使用户先取消再激活，也要保留明确的激活意图
 let lxSourceOrder = [];   // 洛雪稳定源 ID 顺序；停用时保留历史位置
 let lxRuntimeSnapshot = null; // /api/status 的只读运行快照
 // CPU 异常按稳定源 ID 缓存：刷新失败时保留已知红标，只把当前读数降为未知。
@@ -788,20 +790,9 @@ async function loadStatus(timeoutMs = 0, { notify = true } = {}) {
   }
   if (autoDisabledNotice.length) {
     if (notify) toast(autoDisabledNotice.join("；"), "warn", 6000);
-    await refreshConfigAfterLxAutoDisabled();
+    await lxAdoptAutoDisabledConfig();
   }
   return autoDisabledNotice;
-}
-
-// 配置里的激活状态已随启动流程改为未激活：页面没有未保存的修改时直接重载；
-// 有修改时只合并这一项，保住用户正在编辑的内容。
-async function refreshConfigAfterLxAutoDisabled() {
-  const editing = dirty || lxSourceListDirty || String(($("#lx-url") && $("#lx-url").value) || "").trim();
-  if (editing) {
-    await lxAdoptAutoDisabledConfig();
-    return;
-  }
-  try { await loadConfig(); } catch (_) { /* 配置暂时读不到：保留下次刷新 */ }
 }
 
 /* -------------------------------------------------------------- 配置读写 */
@@ -810,6 +801,7 @@ async function loadConfig(timeoutMs = 0) {
   configValues = cfg.values;
   configPresence = cfg.presence || {};
   currentConfigRevision = cfg.revision || "";
+  lxAutoDisableGuard = cfg.lx_auto_disable_guard || "";
   configSchema = cfg.schema || {};
   scanAdminPasswordConfigured = Boolean(cfg.scan_admin_password_configured);
   const expectedBuild = typeof window !== "undefined" ? window.FNMUSIC_WEBUI_BUILD || "" : "";
@@ -966,6 +958,7 @@ function applyConfigToForm() {
   $("#lx-url-timeout").value = v.LX_URL_TIMEOUT || "15.0";
   $("#lx-probe-timeout").value = v.LX_PROBE_TIMEOUT || "3.0";
   lxSourceListDirty = false;
+  lxActivationEdits = new WeakSet();
   try {
     const rawList = v.LX_SOURCE_LIST;
     lxSourceList = rawList ? JSON.parse(rawList) : [];
@@ -1200,6 +1193,8 @@ async function saveConfig() {
   try {
     let values;
     try { values = filterConfigBySchema(collectConfig()); } catch (exc) { toast(exc.message, "fail"); return; }
+    const baseRevision = currentConfigRevision;
+    if (currentPage === "lx" && !lxSourceListDirty) delete values.LX_SOURCE_LIST;
     // 从点击起计时，目录检查共用三秒，不能在按钮禁用前无限等待。
     btn.textContent = "保存中（检查目录）…";
     for (const [key, label] of [["FNMUSIC_TEE_SAVE_DIR", "下载目录"], ["FNMUSIC_CACHE_DIR", "歌曲缓存目录"]]) {
@@ -1219,11 +1214,10 @@ async function saveConfig() {
     btn.textContent = pendingNew > 0
       ? `保存中（快速确认 ${pendingNew} 个新源，一分钟内返回）…`
       : "保存中（一分钟内返回）…";
-    if (currentPage === "lx" && !lxSourceListDirty) delete values.LX_SOURCE_LIST;
     let result = await api("/api/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ values, base_revision: currentConfigRevision || null }),
+      body: JSON.stringify({ values, base_revision: baseRevision || null }),
     }, remaining());
     if (result.job_id && ["pending", "running"].includes(result.status)) {
       result = await pollConfigJob(result.job_id, (job) => {
@@ -1278,6 +1272,8 @@ async function saveConfig() {
     clearLxCpuAlertsAfterSavedConfig(result);
     if (result.values) {
       configValues = { ...configValues, ...result.values };
+      configPresence = result.presence || configPresence;
+      lxAutoDisableGuard = result.lx_auto_disable_guard || "";
       applyConfigToForm();
       clearDirty();
     } else {
@@ -3346,32 +3342,110 @@ function syncLxAutoDisabledNotice() {
   return parts;
 }
 
-// 页面有未保存的修改时不能整体重载配置：只把「配置里已改为未激活、页面上仍按旧配置
-// 显示为已激活、用户也没动过」的源同步为未激活，并跟上新的配置版本，下一次保存才不会被
-// 判为配置冲突。
+function lxMirroredEqual(before, next) {
+  if (before === next) return true;
+  if (!before || !next || typeof before !== "object" || typeof next !== "object"
+      || Array.isArray(before) !== Array.isArray(next)) return false;
+  const keys = Object.keys(before);
+  return keys.length === Object.keys(next).length
+    && keys.every((key) => Object.hasOwn(next, key) && lxMirroredEqual(before[key], next[key]));
+}
+
+function lxMirroredMarker(item, entries) {
+  // 与 lxmusic 的写回匹配一致；不要用界面状态的显示名称兜底。
+  const id = item.id || "";
+  const url = item.url.trim();
+  let file = "";
+  if (url.startsWith("file://")) {
+    let decoded = url;
+    try { decoded = decodeURIComponent(url); } catch (_) { /* 使用原值 */ }
+    file = decoded.replace(/\\/g, "/").split("/").pop() || "";
+  }
+  const stem = file.replace(/\.js$/, "");
+  for (const matches of [
+    entries.filter((entry) => id && entry.id === id),
+    entries.filter((entry) => entry.url === url),
+    entries.filter((entry) => file && ([file, stem].includes(entry.id) || entry.name === stem)),
+  ]) {
+    if (matches.length) return matches.length === 1 ? matches[0] : null;
+  }
+  return null;
+}
+
+function lxMirroredPatch(before, next, entries) {
+  let items, saved;
+  try {
+    items = JSON.parse(before.LX_SOURCE_LIST || "[]");
+    saved = JSON.parse(next.LX_SOURCE_LIST || "[]");
+  } catch (_) { return null; }
+  const validList = (list) => Array.isArray(list)
+    && list.every((item) => item && !Array.isArray(item) && typeof item.url === "string" && item.url.trim())
+    && new Set(list.map((item) => item.url.trim())).size === list.length;
+  const rawPointer = before.LX_SOURCE_URL ?? "";
+  if (!validList(items) || !validList(saved) || typeof rawPointer !== "string") return null;
+  const pointer = rawPointer.trim();
+  let legacyItem = null;
+  if (!items.length && pointer) {
+    const marker = lxMirroredMarker({ url: pointer }, entries);
+    if (!marker) return null;
+    items = [{ name: marker.name || "", url: pointer, active: true, ...(marker.id ? { id: marker.id } : {}) }];
+    legacyItem = items[0];
+  } else if (pointer && !items.some((item) => Object.hasOwn(item, "active"))) {
+    items = items.map((item) => ({ ...item, active: item.url.trim() === pointer }));
+  }
+  if (items.length !== saved.length) return null;
+  const disabled = new Set();
+  const active = [];
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    const stored = saved[index];
+    const url = item.url.trim();
+    if (item.active === true && stored.active === false && lxMirroredMarker(item, entries)) {
+      if (!lxMirroredEqual({ ...item, active: false }, stored)) return null;
+      disabled.add(url);
+    } else {
+      if (!lxMirroredEqual(item, stored)) return null;
+      if (item.active === true) active.push(url);
+    }
+  }
+  const expectedPointer = disabled.has(pointer) ? (active[0] || "") : rawPointer;
+  return disabled.size && (next.LX_SOURCE_URL ?? "") === expectedPointer ? { disabled, legacyItem } : null;
+}
+
+// 只能接纳可证明的自动停用补丁，不能用更新后的 revision 掩盖另一个保存。
 async function lxAdoptAutoDisabledConfig() {
+  const before = configValues;
+  const revision = currentConfigRevision;
+  const entries = lxAutoDisabledList();
+  if (!revision || !lxAutoDisableGuard || !entries.length) return;
   let cfg;
   try { cfg = await api("/api/config"); } catch (_) { return; }
-  const next = cfg.values || {};
-  const same = (key) => {
-    const normalize = (value) => String(typeof value === "boolean" ? String(value) : (value ?? ""));
-    return normalize(next[key]) === normalize(configValues[key]);
-  };
-  if (Object.keys(next).some((key) => !LX_MIRRORED_KEYS.has(key) && !same(key))) return;
-  let saved;
-  try { saved = JSON.parse(next.LX_SOURCE_LIST || "[]"); } catch (_) { return; }
-  if (!Array.isArray(saved)) return;
+  if (before !== configValues || revision !== currentConfigRevision || !cfg.revision || cfg.revision === revision
+      || cfg.lx_auto_disable_guard !== lxAutoDisableGuard || !cfg.values || !cfg.presence) return;
+  const next = cfg.values;
+  const unrelatedKeys = new Set([...Object.keys(before), ...Object.keys(next)]);
+  for (const key of unrelatedKeys) {
+    if (!LX_MIRRORED_KEYS.has(key) && (!Object.hasOwn(before, key) || !Object.hasOwn(next, key)
+        || !lxMirroredEqual(before[key], next[key]))) return;
+  }
+  const patch = lxMirroredPatch(before, next, entries);
+  if (!patch || cfg.presence.LX_SOURCE_URL !== configPresence.LX_SOURCE_URL
+      || (cfg.presence.LX_SOURCE_LIST !== configPresence.LX_SOURCE_LIST
+          && !(patch.legacyItem && cfg.presence.LX_SOURCE_LIST && !configPresence.LX_SOURCE_LIST))) return;
+
   let adopted = false;
-  lxAutoDisabledList().forEach((entry) => {
-    const local = lxSourceList.find((item) => item && findLxRuntimeSource(item, [entry]));
-    const stored = saved.find((item) => item && item.url === (local && local.url));
-    if (!local || !local.active || !stored || stored.active !== false) return;
+  for (const local of lxSourceList) {
+    if (!local || local.active !== true || !patch.disabled.has(local.url.trim()) || lxActivationEdits.has(local)) continue;
     local.active = false;
+    if (patch.legacyItem) {
+      if (!local.id && patch.legacyItem.id) local.id = patch.legacyItem.id;
+      if (patch.legacyItem.name && local.name === lxDefaultName(local.url)) local.name = patch.legacyItem.name;
+    }
     adopted = true;
-  });
+  }
   configValues = next;
-  configPresence = cfg.presence || {};
-  currentConfigRevision = cfg.revision || "";
+  configPresence = cfg.presence;
+  currentConfigRevision = cfg.revision;
   if (adopted) {
     renderLxSourceList();
     renderLxSourceOrder();
@@ -3781,6 +3855,7 @@ function activateLxSource(idx) {
   const item = lxSourceList[idx];
   if (!item || item.active) return;
   item.active = true;
+  lxActivationEdits.add(item);
   lxSourceListDirty = true;
   syncLxSourceOrder();
   renderLxSourceList();
@@ -3793,6 +3868,7 @@ function deactivateLxSource(idx) {
   const item = lxSourceList[idx];
   if (!item || !item.active) return;
   item.active = false;
+  lxActivationEdits.add(item);
   lxSourceListDirty = true;
   renderLxSourceList();
   renderLxSourceOrder();

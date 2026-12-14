@@ -85,6 +85,7 @@ from proxy.env_merge import (  # noqa: E402
     env_file_lock,
     parse_env_file,
     parse_env_text,
+    quote_env_value,
     replace_env_value,
     write_env_atomic,
 )
@@ -1977,14 +1978,10 @@ async def _migrate_persisted_sources():
         logger.warning("历史数据检查与迁移异常: %s", exc)
 
 
-def _env_item_auto_disabled(item: dict, entries: list[dict]) -> bool:
-    """LX_SOURCE_LIST 的一项是否就是启动时自动改为未激活的源。
-
-    匹配规则与 WebUI 保存一致：稳定 ID → 导入 URL → 本地文件名等于 ID 或名称；
-    候选不唯一说明身份有歧义，不改动。
-    """
+def _env_auto_disabled_entry(item: dict, entries: list[dict]) -> dict | None:
+    """按稳定 ID、导入 URL 或本地文件名唯一匹配启动失败的源。"""
     sid = str(item.get("id") or "")
-    url = str(item.get("url") or "")
+    url = str(item.get("url") or "").strip()
     base = (urllib.parse.unquote(url).replace("\\", "/").rsplit("/", 1)[-1]
             if url.startswith("file://") else "")
     stem = base.removesuffix(".js")
@@ -1994,51 +1991,56 @@ def _env_item_auto_disabled(item: dict, entries: list[dict]) -> bool:
         [e for e in entries if base and (e["id"] in (base, stem) or e["name"] == stem)],
     ):
         if matches:
-            return len(matches) == 1
-    return False
+            return matches[0] if len(matches) == 1 else None
+    return None
 
 
 def _auto_disabled_env_update(text: str, entries: list[dict]) -> str | None:
-    """把自动改为未激活的源标进 .env 文本；没有要改的项时返回 None。
-
-    只动 LX_SOURCE_LIST 里对应项的 active 标记和 LX_SOURCE_URL 指针，其余行原样保留。
-    """
+    """只同步启动失败的激活项及受影响的兼容指针，其余配置原样保留。"""
     if not entries:
         return None
     values = dict(parse_env_text(text)[0])
     try:
-        items = json.loads(values.get("LX_SOURCE_LIST") or "")
+        items = json.loads(values.get("LX_SOURCE_LIST") or "[]")
     except (TypeError, ValueError):
         return None
     if not isinstance(items, list):
         return None
-    pointer = str(values.get("LX_SOURCE_URL") or "")
-    # 旧数据的整份列表没有 active 标记，激活与否由 LX_SOURCE_URL 指针决定。
-    legacy = not any(isinstance(i, dict) and "active" in i for i in items)
-    changed = False
+    pointer = str(values.get("LX_SOURCE_URL") or "").strip()
+    if not items and pointer:
+        # 很早的配置只有单源指针。清空之前把脚本保留在列表中，供用户重新激活。
+        entry = _env_auto_disabled_entry({"url": pointer}, entries)
+        if entry is None:
+            return None
+        items = [{"name": entry["name"], "url": pointer, "active": True}]
+        if entry["id"]:
+            items[0]["id"] = entry["id"]
+
+    # 旧列表整份没有 active 时，激活与否由指针决定。
+    legacy = not any(isinstance(item, dict) and "active" in item for item in items)
+    disabled_urls: set[str] = set()
     active_urls: list[str] = []
-    updated_items = []
-    for raw in items:
-        item = dict(raw) if isinstance(raw, dict) else raw
-        if isinstance(item, dict):
-            url = str(item.get("url") or "").strip()
-            active = url == pointer if legacy else bool(item.get("active"))
-            if active and url and _env_item_auto_disabled(item, entries):
-                active = False
-                changed = True
-            elif active and url:
-                active_urls.append(url)
-            item["active"] = active
-        updated_items.append(item)
-    if not changed:
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if legacy:
+            item["active"] = bool(pointer and url == pointer)
+        if item.get("active") is True and url and _env_auto_disabled_entry(item, entries) is not None:
+            item["active"] = False
+            disabled_urls.add(url)
+        elif item.get("active") is True and url:
+            active_urls.append(url)
+    if not disabled_urls:
         return None
-    updated, replaced = replace_env_value(
-        text, "LX_SOURCE_LIST", json.dumps(updated_items, ensure_ascii=False, separators=(",", ":")))
+    serialized = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
+    updated, replaced = replace_env_value(text, "LX_SOURCE_LIST", serialized)
     if not replaced:
-        return None
-    if pointer and pointer not in active_urls:
-        updated, _ = replace_env_value(
-            updated, "LX_SOURCE_URL", active_urls[0] if active_urls else "")
+        newline = "\r\n" if "\r\n" in text else "\n"
+        separator = "" if not text or text.endswith("\n") else newline
+        updated = f"{text}{separator}LX_SOURCE_LIST={quote_env_value(serialized)}{newline}"
+    if pointer in disabled_urls and pointer not in active_urls:
+        updated, _ = replace_env_value(updated, "LX_SOURCE_URL", active_urls[0] if active_urls else "")
     return updated
 
 
@@ -2048,7 +2050,8 @@ def _write_auto_disabled_env(entries: list[dict]) -> bool:
     if path is None:
         return False
     with env_file_lock(path, timeout=5):
-        updated = _auto_disabled_env_update(path.read_text(encoding="utf-8"), entries)
+        text = path.read_bytes().decode("utf-8")
+        updated = _auto_disabled_env_update(text, entries)
         if updated is None:
             return False
         write_env_atomic(path, updated)

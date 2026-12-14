@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import io
 import json
 import logging
@@ -65,6 +66,22 @@ from config_jobs import ConfigJobStore
 
 job_store = ConfigJobStore()
 _config_job_tasks: set[asyncio.Task] = set()
+_lx_auto_disable_guard_key = secrets.token_bytes(32)
+
+
+def _lx_auto_disable_guard(values: dict) -> str:
+    # 兼容视图会过滤无效列表项，此时浏览器无法验证完整的洛雪变更。
+    try:
+        items = json.loads(values.get("LX_SOURCE_LIST") or "[]")
+    except (TypeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        return ""
+    # values 下发时会隐藏部分原始设置；用进程内随机密钥比较其余 .env 内容，
+    # 不暴露可用于离线猜测密码的摘要。WebUI 重启后自然失效，保留常规冲突保护。
+    other = sorted((key, value) for key, value in values.items()
+                   if key not in ("LX_SOURCE_LIST", "LX_SOURCE_URL"))
+    return hmac.digest(_lx_auto_disable_guard_key, json.dumps(other).encode("utf-8"), "sha256").hex()
 
 
 def compute_config_revision(env_dict: dict | None = None) -> str:
@@ -1835,6 +1852,7 @@ async def api_status(request: Request):
 @app.get("/api/config")
 async def api_config():
     values = read_env()
+    lx_auto_disable_guard = _lx_auto_disable_guard(values)
     # 兼容升级：列表项缺 active 标记时按 LX_SOURCE_URL 推导（旧数据一次加载即升级）
     ref_url = str(values.get("LX_SOURCE_URL") or "").strip()
     if ref_url:
@@ -1859,6 +1877,7 @@ async def api_config():
         "webui_build": STATIC_BUILD_ID,
         "env_path": str(ENV_PATH),
         "revision": compute_config_revision(values),
+        "lx_auto_disable_guard": lx_auto_disable_guard,
         "scan_admin_password_configured": password_configured,
     }
 
@@ -2342,6 +2361,8 @@ async def _save_config(body: ConfigBody, request: Request, result: dict):
     restart_keys = [k for k in changed if SCHEMA.get(k, {}).get("reload") == "restart"]
     result.update(restart_keys=restart_keys, complete=not warnings and all(a["ok"] for a in actions),
                   new_revision=compute_config_revision(after),
+                  lx_auto_disable_guard=_lx_auto_disable_guard(after),
+                  presence=dict.fromkeys(after.keys(), True),
                   values={key: value for key, value in after.items() if key in SCHEMA
                           and SCHEMA[key].get("kind") != "secret"})
     return result
