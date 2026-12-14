@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -847,7 +848,7 @@ def test_migration_skips_remote_mounts_but_keeps_ref_repair(tmp_path):
     result = userstorage.migrate_user_dirs(
         str(library), str(cache), users,
         official=FailIfCalledOfficial(),
-        is_remote=lambda path: True,
+        is_remote=lambda path: path == str(legacy_a),
     )
 
     assert legacy_a.is_dir()
@@ -865,6 +866,58 @@ def test_migration_skips_remote_mounts_but_keeps_ref_repair(tmp_path):
         is_remote=lambda path: True,
     )
     assert only_named["skipped_remote"] == []
+
+
+@pytest.mark.parametrize("mode", ["local", "changed-ref", "remote-root", "remote-old", "remote-new", "unknown"])
+def test_ref_repair_probes_outside_lock_and_preserves_unsafe_or_changed_refs(tmp_path, monkeypatch, mode):
+    library = tmp_path.resolve() / "library"
+    users_dir = library / "users"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    digest = user_storage_key("user-a")
+    old = users_dir / digest
+    target = users_dir / f"张三.{digest[:8]}"
+    target.mkdir(parents=True)
+    ref = cache / f"u_{digest}__a.ref"
+    old_stem, new_stem = str(old / "song"), str(target / "song")
+    ref.write_text(old_stem, encoding="utf-8")
+    userstorage.set_user_dir_names({"user-a": target.name})
+    replacement = str(tmp_path / "new-writer" / "song")
+    locked = False
+    probed = []
+    lstat = os.lstat
+
+    def checked_lstat(path, *args, **kwargs):
+        if os.fspath(path) in (str(old), str(target)):
+            assert not locked
+            probed.append(os.fspath(path))
+        return lstat(path, *args, **kwargs)
+
+    def is_remote(path):
+        assert not locked
+        if mode == "unknown" and path == str(target):
+            raise OSError("mount status unavailable")
+        return path == {"remote-root": str(users_dir), "remote-old": str(old), "remote-new": str(target)}.get(mode)
+
+    @contextmanager
+    def library_lock():
+        nonlocal locked
+        if mode == "changed-ref":
+            ref.write_text(replacement, encoding="utf-8")
+        locked = True
+        try:
+            yield
+        finally:
+            locked = False
+
+    monkeypatch.setattr(userstorage.os, "lstat", checked_lstat)
+    repaired = userstorage.repair_user_refs(
+        str(cache), str(library), [{"guid": "user-a"}], is_remote=is_remote, file_lock=library_lock(),
+    )
+    assert repaired == int(mode == "local")
+    assert probed == ([str(old), str(target)] if mode in ("local", "changed-ref") else [])
+    expected = {"local": new_stem, "changed-ref": replacement}.get(mode, old_stem)
+    assert ref.read_text(encoding="utf-8") == expected
 
 
 def test_migration_skips_users_with_custom_directory(tmp_path):

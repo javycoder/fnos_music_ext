@@ -26,26 +26,28 @@ from starlette.background import BackgroundTask
 
 try:
     from . import transcode as tc
-    from .cache_gc import _ROLLING_AUDIO_RE, _ref_stem
+    from .cache_gc import _KNOWN_EXTS, _ROLLING_AUDIO_RE
     from .maintenance import (
         DANGEROUS,
         _absolute,
         _directory,
         _identity,
         _json,
+        _read,
         _regular,
         _stat,
         _within,
     )
 except ImportError:  # uvicorn --app-dir proxy / 直接 import app
     import transcode as tc  # type: ignore
-    from cache_gc import _ROLLING_AUDIO_RE, _ref_stem  # type: ignore
+    from cache_gc import _KNOWN_EXTS, _ROLLING_AUDIO_RE  # type: ignore
     from maintenance import (  # type: ignore
         DANGEROUS,
         _absolute,
         _directory,
         _identity,
         _json,
+        _read,
         _regular,
         _stat,
         _within,
@@ -57,6 +59,8 @@ GC_DIR = ".fnmusic-playback-gc"
 META_DIR = "meta"
 TRASH_DIR = "trash"
 RECORD_VERSION = 1
+# 旧版回收器必须视这类记录为未发布缓存，避免降级后绕过曲库复查。
+LEGACY_USE_VERSION = 2
 ROLLING = "rolling"
 HLS = "hls"
 TRASH_SUFFIX = ".manifest.json"
@@ -203,7 +207,7 @@ def _read_record(meta_dir: str, kind: str, rel: str):
         record = _json(path)
     except (OSError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("v") != RECORD_VERSION:
+    if not isinstance(record, dict) or record.get("v") not in (RECORD_VERSION, LEGACY_USE_VERSION):
         return None
     if record.get("kind") != kind or record.get("rel") != _key(rel):
         return None
@@ -216,11 +220,11 @@ def _read_record(meta_dir: str, kind: str, rel: str):
 
 
 def _write_record(meta_dir: str, kind: str, rel: str, identity, completed_ns: int,
-                  last_used_ns: int) -> None:
+                  last_used_ns: int, *, legacy: bool = False) -> None:
     _atomic_write_json(
         os.path.join(meta_dir, _record_name(kind, rel)),
         {
-            "v": RECORD_VERSION,
+            "v": LEGACY_USE_VERSION if legacy else RECORD_VERSION,
             "kind": kind,
             "rel": _key(rel),
             "identity": identity,
@@ -272,40 +276,35 @@ def _rolling_refs(root: str) -> tuple[set[str], bool]:
         if not name.endswith(".ref"):
             continue
         try:
-            stems.add(_ref_stem(os.path.join(root, name)))
-        except Exception:  # noqa: BLE001
+            stem = _read(os.path.join(root, name), limit=65536).decode("utf-8").strip()
+            if not stem or "\0" in stem:
+                raise ValueError("invalid .ref")
+            base, ext = os.path.splitext(stem)
+            if ext.lstrip(".").lower() in _KNOWN_EXTS:
+                stem = base
+            stems.add(os.path.normpath(os.path.join(root, stem)))
+        except (OSError, ValueError):
             uncertain = True
     return stems, uncertain
 
 
 def _rolling_candidate(root: str, name: str, st, meta_dir: str,
-                       refs: set[str], refs_uncertain: bool) -> _Candidate | None:
+                       refs: set[str], refs_uncertain: bool) -> _Candidate:
     rel = _key(name)
     path = os.path.join(root, name)
     record = _read_record(meta_dir, ROLLING, rel)
-    if record and _record_matches_rolling(record, st):
-        return _Candidate(
-            kind=ROLLING, path=path, rel=rel, size=st.st_size,
-            completed_ns=record["completed_ns"],
-            last_used_ns=record["last_used_ns"],
-            identity=[list(_identity(st))],
-            members=((name, _identity(st)),),
-        )
-    # 旧缓存：无法证明不在曲库/引用链中时保留。元数据存在但身份变化也按旧缓存处理。
-    if refs_uncertain or os.path.splitext(name)[0] in refs:
-        return _Candidate(
-            kind=ROLLING, path=path, rel=rel, size=st.st_size,
-            completed_ns=st.st_mtime_ns, last_used_ns=st.st_mtime_ns,
-            identity=[list(_identity(st))],
-            members=((name, _identity(st)),),
-            legacy=True, unsafe="referenced or unverifiable .ref",
-        )
+    # 元数据存在但身份变化也按旧缓存处理，不继承旧文件的使用时间。
+    if record and not _record_matches_rolling(record, st):
+        record = None
+    legacy = record is None or record["v"] == LEGACY_USE_VERSION
+    referenced = refs_uncertain or os.path.splitext(path)[0] in refs
+    identity = _identity(st)
     return _Candidate(
         kind=ROLLING, path=path, rel=rel, size=st.st_size,
-        completed_ns=st.st_mtime_ns, last_used_ns=st.st_mtime_ns,
-        identity=[list(_identity(st))],
-        members=((name, _identity(st)),),
-        legacy=True,
+        completed_ns=record["completed_ns"] if record else st.st_mtime_ns,
+        last_used_ns=record["last_used_ns"] if record else st.st_mtime_ns,
+        identity=[list(identity)], members=((name, identity),), legacy=legacy,
+        unsafe="referenced or unverifiable .ref" if legacy and referenced else "",
     )
 
 
@@ -329,8 +328,11 @@ def _hls_inventory(directory: str, root_dev: int):
     return tuple(sorted(members))
 
 
-def _hls_candidate(root: str, name: str, directory: str, st, meta_dir: str,
+def _hls_candidate(name: str, directory: str, meta_dir: str,
                    root_dev: int) -> _Candidate | None:
+    members = _hls_inventory(directory, root_dev)
+    if not members:
+        return None
     state = tc._usable_cache(directory)
     if not state:
         return None
@@ -340,9 +342,6 @@ def _hls_candidate(root: str, name: str, directory: str, st, meta_dir: str,
     safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", guid)
     if name != safe:
         return None
-    members = _hls_inventory(directory, root_dev)
-    if not members:
-        return None
     rel = _key(os.path.join("hls", name))
     record = _read_record(meta_dir, HLS, rel)
     if record and _record_matches_hls(record, members):
@@ -350,8 +349,8 @@ def _hls_candidate(root: str, name: str, directory: str, st, meta_dir: str,
             kind=HLS, path=directory, rel=rel, size=sum(m[1][4] for m in members),
             completed_ns=record["completed_ns"],
             last_used_ns=record["last_used_ns"],
-            identity={n: list(i) for n, i in members},
-            members=members,
+            identity={n: list(i) for n, i in members}, members=members,
+            legacy=record["v"] == LEGACY_USE_VERSION,
         )
     done_ts = state.get("done_ts")
     completed_ns = int(done_ts * 1_000_000_000) if isinstance(done_ts, (int, float)) and done_ts > 0 else 0
@@ -388,9 +387,7 @@ def _scan(root: str) -> list[_Candidate]:
             continue
         if (name != GC_DIR and _ROLLING_AUDIO_RE.fullmatch(name)
                 and _regular(st) and st.st_dev == root_dev):
-            candidate = _rolling_candidate(root, name, st, meta_dir, refs, refs_uncertain)
-            if candidate:
-                candidates.append(candidate)
+            candidates.append(_rolling_candidate(root, name, st, meta_dir, refs, refs_uncertain))
     hls_root = os.path.join(root, "hls")
     try:
         with _directory(hls_root) as parent:
@@ -403,7 +400,7 @@ def _scan(root: str) -> list[_Candidate]:
             st = _stat(directory)
             if not stat.S_ISDIR(st.st_mode) or st.st_dev != root_dev:
                 continue
-            candidate = _hls_candidate(root, name, directory, st, meta_dir, root_dev)
+            candidate = _hls_candidate(name, directory, meta_dir, root_dev)
         except (OSError, ValueError):
             continue
         if candidate:
@@ -463,29 +460,64 @@ def pin(rel: str):
 
 def record_use(root: str, rel: str) -> None:
     """首次实际读到媒体字节时刷新最近使用时间，不延长完成时间。"""
-    root = _absolute(root)
-    meta_dir = os.path.join(root, GC_DIR, META_DIR)
-    kind = HLS if _key(rel).startswith("hls/") else ROLLING
+    if re.fullmatch(r"hls/[a-zA-Z0-9_.-]+", rel) and _key(rel) == rel:
+        kind = HLS
+    elif "/" not in rel and "\\" not in rel and _ROLLING_AUDIO_RE.fullmatch(rel):
+        kind = ROLLING
+    else:
+        return
     try:
+        root = _absolute(root)
+        if root in DANGEROUS:
+            return
+        path = os.path.join(root, rel)
+        meta_dir = os.path.join(root, GC_DIR, META_DIR)
         with _META_LOCK:
+            root_stat = _stat(root)
+            if not stat.S_ISDIR(root_stat.st_mode):
+                return
             record = _read_record(meta_dir, kind, rel)
-            if not record:
+            if record is not None:
+                if kind == ROLLING:
+                    st = _stat(path)
+                    if not _regular(st) or not _record_matches_rolling(record, st):
+                        return
+                else:
+                    members = _hls_inventory(path, root_stat.st_dev)
+                    if not members or not _record_matches_hls(record, members):
+                        return
+                _write_record(
+                    meta_dir, kind, rel, record["identity"], record["completed_ns"],
+                    _now_ns(), legacy=record["v"] == LEGACY_USE_VERSION,
+                )
+                return
+
+            # 只接纳没有记录的旧缓存，不覆盖损坏记录或替换旧身份。
+            try:
+                _stat(os.path.join(meta_dir, _record_name(kind, rel)))
+            except FileNotFoundError:
+                pass
+            else:
                 return
             if kind == ROLLING:
-                st = _stat(os.path.join(root, rel))
-                if not _record_matches_rolling(record, st):
+                st = _stat(path)
+                if not _regular(st) or st.st_dev != root_stat.st_dev:
                     return
-                identity = record["identity"]
+                refs, uncertain = _rolling_refs(root)
+                candidate = _rolling_candidate(root, rel, st, meta_dir, refs, uncertain)
             else:
-                directory = os.path.join(root, rel)
-                members = _hls_inventory(directory, os.stat(directory).st_dev)
-                if not members or not _record_matches_hls(record, members):
+                candidate = _hls_candidate(os.path.basename(path), path, meta_dir, root_stat.st_dev)
+            if candidate is None or candidate.unsafe or candidate.completed_ns <= 0:
+                return
+            _, meta_dir, _ = _ensure_layout(root)
+            if kind == ROLLING:
+                if _identity(_stat(path)) != tuple(candidate.identity[0]):
                     return
-                identity = record["identity"]
-            _write_record(
-                meta_dir, kind, rel, identity,
-                record["completed_ns"], _now_ns(),
-            )
+            elif _hls_inventory(path, root_stat.st_dev) != candidate.members:
+                return
+            # 播放只能更新 LRU；旧缓存仍必须经过官方曲库和引用检查才可回收。
+            _write_record(meta_dir, kind, rel, candidate.identity, candidate.completed_ns,
+                          _now_ns(), legacy=True)
     except Exception:  # noqa: BLE001
         logger.debug("playback cache use mark failed: %s", rel, exc_info=True)
 
@@ -525,12 +557,13 @@ def publish_rolling(root: str, path: str) -> None:
         path = _absolute(path)
         if os.path.dirname(path) != root:
             return
-        _, meta_dir, _ = _ensure_layout(root)
-        st = _stat(path)
-        if not _regular(st):
-            return
-        now = _now_ns()
-        _write_record(meta_dir, ROLLING, os.path.basename(path), [list(_identity(st))], now, now)
+        with _META_LOCK:
+            _, meta_dir, _ = _ensure_layout(root)
+            st = _stat(path)
+            if not _regular(st):
+                return
+            now = _now_ns()
+            _write_record(meta_dir, ROLLING, os.path.basename(path), [list(_identity(st))], now, now)
     except Exception:  # noqa: BLE001
         logger.warning("playback cache rolling publish failed: %s", path, exc_info=True)
 
@@ -543,18 +576,19 @@ def publish_hls(root: str, directory: str) -> None:
         hls_root = os.path.join(root, "hls")
         if os.path.dirname(directory) != hls_root:
             return
-        _, meta_dir, _ = _ensure_layout(root)
-        members = _hls_inventory(directory, os.stat(directory).st_dev)
-        if not members:
-            return
-        state = tc._read_state(directory)
-        done_ts = state.get("done_ts")
-        completed_ns = int(done_ts * 1_000_000_000) if isinstance(done_ts, (int, float)) and done_ts > 0 else _now_ns()
-        _write_record(
-            meta_dir, HLS, os.path.join("hls", os.path.basename(directory)),
-            {name: list(identity) for name, identity in members},
-            completed_ns, completed_ns,
-        )
+        with _META_LOCK:
+            _, meta_dir, _ = _ensure_layout(root)
+            members = _hls_inventory(directory, os.stat(directory).st_dev)
+            if not members:
+                return
+            state = tc._read_state(directory)
+            done_ts = state.get("done_ts")
+            completed_ns = int(done_ts * 1_000_000_000) if isinstance(done_ts, (int, float)) and done_ts > 0 else _now_ns()
+            _write_record(
+                meta_dir, HLS, os.path.join("hls", os.path.basename(directory)),
+                {name: list(identity) for name, identity in members},
+                completed_ns, completed_ns,
+            )
     except Exception:  # noqa: BLE001
         logger.warning("playback cache hls publish failed: %s", directory, exc_info=True)
 
@@ -562,32 +596,34 @@ def publish_hls(root: str, directory: str) -> None:
 def _delete_rolling(root: str, meta_dir: str, candidate: _Candidate, root_id: tuple[int, int],
                     official_paths, library_lock, protected) -> tuple[str, int]:
     try:
-        with _directory(root) as parent:
-            if (os.fstat(parent).st_dev, os.fstat(parent).st_ino) != root_id:
-                return "unsafe", 0
-            st = os.stat(os.path.basename(candidate.path), dir_fd=parent, follow_symlinks=False)
-            if not _regular(st) or tuple(candidate.identity[0]) != _identity(st):
-                return "unsafe", 0
-            if protected and protected(candidate):
-                return "in_use", 0
-            refs, uncertain = _rolling_refs(root)
-            if uncertain or os.path.splitext(candidate.path)[0] in refs:
-                return "unsafe", 0
-            if official_paths is not None and candidate.path in official_paths:
-                return "unsafe", 0
-            if library_lock is not None and not library_lock.acquire(blocking=False):
-                return "in_use", 0
-            try:
-                # 扫描后可能已经开始播放，最后一次检查必须与删除使用同一把锁。
+        if protected and protected(candidate):
+            return "in_use", 0
+        if official_paths is not None and candidate.path in official_paths:
+            return "unsafe", 0
+        if library_lock is not None and not library_lock.acquire(blocking=False):
+            return "in_use", 0
+        try:
+            with _directory(root) as parent:
+                root_stat = os.fstat(parent)
+                if (root_stat.st_dev, root_stat.st_ino) != root_id:
+                    return "unsafe", 0
+                # 曲库写入可能已经换掉文件或新增 .ref；必须在取得曲库锁之后检查。
+                refs, uncertain = _rolling_refs(root)
+                if uncertain or os.path.splitext(candidate.path)[0] in refs:
+                    return "unsafe", 0
                 with _META_LOCK:
                     if is_protected(candidate.rel):
                         return "in_use", 0
-                    os.unlink(os.path.basename(candidate.path), dir_fd=parent)
-            finally:
-                if library_lock is not None:
-                    library_lock.release()
-        _remove_record(meta_dir, ROLLING, candidate.rel)
-        return "removed", st.st_size
+                    name = os.path.basename(candidate.path)
+                    st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    if not _regular(st) or tuple(candidate.identity[0]) != _identity(st):
+                        return "unsafe", 0
+                    os.unlink(name, dir_fd=parent)
+                    _remove_record(meta_dir, ROLLING, candidate.rel)
+                    return "removed", st.st_size
+        finally:
+            if library_lock is not None:
+                library_lock.release()
     except FileNotFoundError:
         return "unsafe", 0
     except OSError:
@@ -600,7 +636,7 @@ def _delete_hls(root: str, meta_dir: str, trash_dir: str, candidate: _Candidate,
         with _directory(root) as parent:
             if (os.fstat(parent).st_dev, os.fstat(parent).st_ino) != root_id:
                 return "unsafe", 0
-        members = _hls_inventory(candidate.path, os.stat(candidate.path).st_dev)
+        members = _hls_inventory(candidate.path, root_id[0])
         if not members or members != candidate.members:
             return "unsafe", 0
         if protected and protected(candidate):
@@ -622,7 +658,13 @@ def _delete_hls(root: str, meta_dir: str, trash_dir: str, candidate: _Candidate,
                 if is_protected(candidate.rel) or (protected and protected(candidate)):
                     os.unlink(sidecar)
                     return "in_use", 0
+                root_stat = _stat(root)
+                if ((root_stat.st_dev, root_stat.st_ino) != root_id
+                        or _hls_inventory(candidate.path, root_id[0]) != members):
+                    os.unlink(sidecar)
+                    return "unsafe", 0
                 os.rename(candidate.path, target)
+                _remove_record(meta_dir, HLS, candidate.rel)
         except OSError:
             try:
                 os.unlink(sidecar)
@@ -647,7 +689,6 @@ def _delete_hls(root: str, meta_dir: str, trash_dir: str, candidate: _Candidate,
                     removed_all = False
                     continue
                 removed_bytes += st.st_size
-        _remove_record(meta_dir, HLS, candidate.rel)
         if not removed_all:
             return "error", removed_bytes
         try:

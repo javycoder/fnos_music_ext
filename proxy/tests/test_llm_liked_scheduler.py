@@ -653,3 +653,64 @@ def test_maintenance_llm_test_reloads_latest_env_before_running(tmp_path, monkey
     assert status == 200
     assert payload["ok"] is True
     assert seen == {"timeout_s": 55.0, "model": "fresh-model"}
+
+
+def test_maintenance_llm_test_yields_while_library_lock_is_held(tmp_path, monkeypatch):
+    env = tmp_path / "settings.env"
+    env.write_text("FNMUSIC_LLM_MODEL=after-wait\n", encoding="utf-8")
+    monkeypatch.setenv("FNMUSIC_ENV_FILE", str(env))
+    monkeypatch.setenv("FNMUSIC_LLM_MODEL", "before-wait")
+
+    async def run():
+        held = asyncio.Event()
+        attempted = asyncio.Event()
+        release = threading.Event()
+        lock = threading.RLock()
+        loop = asyncio.get_running_loop()
+
+        class ObservedLibraryLock:
+            def acquire(self, blocking=True):
+                attempted.set()
+                return lock.acquire(blocking=blocking)
+
+            def release(self):
+                lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *_args):
+                self.release()
+
+        def hold_lock():
+            with lock:
+                loop.call_soon_threadsafe(held.set)
+                release.wait(5)
+
+        async def fake_test_llm_config(_client):
+            assert asyncio.get_running_loop() is loop
+            return {"ok": True, "model": rec.llm_model()}
+
+        monkeypatch.setattr(pa, "_LIBRARY_FILE_LOCK", ObservedLibraryLock())
+        monkeypatch.setattr(pa, "get_llm_client", lambda _app: object())
+        monkeypatch.setattr(rec, "test_llm_config", fake_test_llm_config)
+        worker = threading.Thread(target=hold_lock, daemon=True)
+        worker.start()
+        task = None
+        try:
+            await asyncio.wait_for(held.wait(), timeout=2)
+            task = asyncio.create_task(pa._maintenance_llm_test())
+            await asyncio.wait_for(attempted.wait(), timeout=2)
+            assert not task.done()
+            assert rec.llm_model() == "before-wait"
+            release.set()
+            assert await asyncio.wait_for(task, timeout=2) == (200, {"ok": True, "model": "after-wait"})
+        finally:
+            release.set()
+            await asyncio.to_thread(worker.join, 2)
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())

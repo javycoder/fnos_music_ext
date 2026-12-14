@@ -1129,7 +1129,10 @@ def _llm_endpoint(base: str) -> tuple[str, str]:
 
 
 _MAX_TOKEN_VALUE = 1_000_000_000
-_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
+_KNOWN_LLM_ERROR_CODES = frozenset({
+    "no_provider", "rate_limited", "rate_limit_exceeded", "insufficient_quota",
+    "invalid_api_key", "model_not_found", "context_length_exceeded", "invalid_request_error",
+})
 
 
 def _as_token_int(value: object) -> int | None:
@@ -1209,7 +1212,7 @@ def _llm_structure_ok(protocol: str, body: dict) -> bool:
 
 
 def _llm_error_code(body: object) -> str:
-    """从错误响应里提取上游错误码（安全字符白名单，取不到返回空串）。"""
+    """只保留已知上游错误码，不把形似错误码的任意字符串存入诊断。"""
     if not isinstance(body, dict):
         return ""
     error = body.get("error")
@@ -1218,9 +1221,8 @@ def _llm_error_code(body: object) -> str:
         candidates.extend([error.get("code"), error.get("type")])
     candidates.append(body.get("code"))
     for candidate in candidates:
-        code = str(candidate or "").strip()
-        if code and _ERROR_CODE_RE.fullmatch(code):
-            return code
+        if isinstance(candidate, str) and candidate.strip() in _KNOWN_LLM_ERROR_CODES:
+            return candidate.strip()
     return ""
 
 
@@ -1488,7 +1490,9 @@ async def _llm_complete_with_meta(
 
     elapsed_ms = _elapsed_ms(started)
     if resp.status_code >= 400:
-        snippet = _redact_text(resp.text, 300)
+        # 网关错误正文可回显合成 URL 的路径/查询参数（其中可能有令牌或
+        # 用户输入）。只解析正文中的结构化错误码和数字用量，正文永不进入
+        # 日志、用量账本或 LLMFailure 诊断回执。
         error_body: object = None
         try:
             error_body = resp.json()
@@ -1500,8 +1504,11 @@ async def _llm_complete_with_meta(
         usage = (_llm_usage(protocol, error_body) if isinstance(error_body, dict)
                  else {"prompt": 0, "completion": 0, "total": 0, "reasoning": 0, "unknown": True})
         is_unknown = bool(usage.get("unknown", False))
+        detail = f"上游返回 HTTP {resp.status_code}"
+        if code:
+            detail += f"（错误码 {code}）"
         llm_usage.record(
-            usage, f"http-{resp.status_code}", snippet, actual_request=True,
+            usage, f"http-{resp.status_code}", detail, actual_request=True,
             is_unknown_usage=is_unknown,
             unknown_cause="httpError" if is_unknown else None,
             failure_code=code,
@@ -1509,29 +1516,28 @@ async def _llm_complete_with_meta(
         if resp.status_code == 503 and code == "no_provider":
             _mark_no_provider(cooldown_key)
         logger.warning(
-            "[llm] http_error caller=%s status=%d code=%s elapsed_ms=%d model=%s usage=%s body=%s",
-            caller, resp.status_code, code or "-", elapsed_ms, model, usage, snippet or "-",
+            "[llm] http_error caller=%s status=%d code=%s elapsed_ms=%d model=%s usage=%s",
+            caller, resp.status_code, code or "-", elapsed_ms, model, usage,
         )
         raise LLMFailure(
-            f"http-{resp.status_code}", snippet, code=code,
+            f"http-{resp.status_code}", detail, code=code,
             stage="http", elapsed_ms=elapsed_ms, http_status=resp.status_code,
             usage=usage, timeout_s=timeout_s,
         )
     _clear_no_provider(cooldown_key)
     try:
         body = resp.json()
-    except ValueError as e:
-        preview = _redact_text(resp.text, 200)
+    except ValueError:
         llm_usage.record(None, "bad-response", "响应不是合法 JSON", actual_request=True,
                          unknown_cause="invalidResponse")
         logger.warning(
-            "[llm] bad_response caller=%s status=%d elapsed_ms=%d reason=invalid-json body=%s",
-            caller, resp.status_code, elapsed_ms, preview or "-",
+            "[llm] bad_response caller=%s status=%d elapsed_ms=%d reason=invalid-json",
+            caller, resp.status_code, elapsed_ms,
         )
         raise LLMFailure(
             "bad-response", "响应不是合法 JSON",
             stage="response", elapsed_ms=elapsed_ms, http_status=resp.status_code, timeout_s=timeout_s,
-        ) from e
+        ) from None
     if not isinstance(body, dict):
         llm_usage.record(None, "bad-response", "响应不是 JSON 对象", actual_request=True,
                          unknown_cause="invalidResponse")

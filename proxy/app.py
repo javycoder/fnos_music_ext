@@ -6636,12 +6636,19 @@ async def _maintenance_scan_admin_test() -> tuple[int, dict]:
 async def _maintenance_llm_test() -> tuple[int, dict]:
     """同步刷新一次 .env 最新配置后，使用已保存参数执行端到端大模型测试。"""
     env_path = _env_watch_path()
-    if env_path and os.path.isfile(env_path):
+    if env_path and await asyncio.to_thread(os.path.isfile, env_path):
+        # 热重载会取消/刷新 asyncio 任务，仍在事件循环执行；只异步等待文件锁，
+        # 不让整理曲库或下载落盘持锁时卡住其它请求。
+        while not _LIBRARY_FILE_LOCK.acquire(blocking=False):
+            await asyncio.sleep(0.05)
         try:
-            changes = apply_env_hot_reload(env_path)
+            try:
+                changes = apply_env_hot_reload(env_path)
+            finally:
+                _LIBRARY_FILE_LOCK.release()
             _refresh_recommend_config(changes)
         except Exception as exc:
-            logger.warning("[llm] manual_test_reload_failed: %s", redact(str(exc)))
+            logger.warning("[llm] manual_test_reload_failed: %s", type(exc).__name__)
     result = await dailyrec.test_llm_config(get_llm_client(app))
     return 200, result
 
@@ -8413,16 +8420,22 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
             # 扫描后 App 显示为未知歌手/未知曲目），暂以滚动缓存形态落 cache；
             # 重播时元数据可补齐则由 _promote_deferred_cache 转正进曲库。
             # find_cache_file 精确名可命中，缓存秒开不受影响。
-            dest = os.path.join(CONF["cache_dir"], f"{cache_safe_guid(guid)}.{ext}")
-            try:
-                os.makedirs(CONF["cache_dir"], exist_ok=True)
-                os.replace(part, dest)
-            except OSError:
-                tmp = f"{dest}.{uuid4().hex[:8]}.part"
-                shutil.copyfile(part, tmp)
-                os.replace(tmp, dest)
-                _remove_quiet(part)
-            remember_media_path(guid, dest)
+            # 回收器也持此锁：文件发布与 .ref 写入之间不能留下可回收窗口。
+            with _LIBRARY_FILE_LOCK:
+                cache_root = CONF["cache_dir"]
+                dest = os.path.join(cache_root, f"{cache_safe_guid(guid)}.{ext}")
+                try:
+                    os.makedirs(cache_root, exist_ok=True)
+                    os.replace(part, dest)
+                except OSError:
+                    tmp = f"{dest}.{uuid4().hex[:8]}.part"
+                    try:
+                        shutil.copyfile(part, tmp)
+                        os.replace(tmp, dest)
+                    finally:
+                        _remove_quiet(tmp)
+                    _remove_quiet(part)
+                remember_media_path(guid, dest)
             fn_diag(logger, "tee_saved", guid=guid, title=title or "?", artist=artist or "?",
                     ext=ext or "?", tee=True, deferred=1)
             logger.warning(
@@ -8453,10 +8466,12 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
             return None
     else:
         # 边听边存关闭：只写滚动缓存（cache_safe_guid 命名，find_cache_file 精确名可命中）
-        dest = os.path.join(CONF["cache_dir"], f"{cache_safe_guid(guid)}.{ext}")
-        os.replace(part, dest)
-        # 只有纯试听分支登记为可回收缓存；入库暂存、下载与收藏转存不登记。
-        pbc.publish_rolling(CONF["cache_dir"], dest)
+        with _LIBRARY_FILE_LOCK:
+            cache_root = CONF["cache_dir"]
+            dest = os.path.join(cache_root, f"{cache_safe_guid(guid)}.{ext}")
+            os.replace(part, dest)
+            # 只有纯试听分支登记为可回收缓存；入库暂存、下载与收藏转存不登记。
+            pbc.publish_rolling(cache_root, dest)
         request_playback_cache_sweep()
     logger.info("tee finalize done for %s: dest=%s", guid, dest)
     # issue #52 重复曲目/未知歌手-未知曲目：留档标题/歌手/格式，配合 missing metadata
@@ -11713,7 +11728,10 @@ async def stream_track(request: Request, subpath: str = ""):
         fn_diag(logger, "direct_bypassed", guid=guid, reason="cache_hit")
         if CONF.get("tee_save_by_user"):
             _ensure_user_saved(guid, copy_incoming_headers(request), gate_key="tee_save_enabled")
-        if CONF.get("tee_save_enabled") and _is_deferred_cache_file(guid, cached):
+        # find_cache_file 也命中 .ref 指向的曲库和旧缓存目录；它们不能以
+        # 同名文件冒充当前缓存，符号链接也不属于回收器管理的普通文件。
+        active_cache = _is_rolling_cache_stem(cached, guid) and not os.path.islink(cached)
+        if active_cache and CONF.get("tee_save_enabled") and _is_deferred_cache_file(guid, cached):
             # 元数据缺失暂存 cache 的曲目（issue #52）：重播时补齐元数据转正进曲库。
             # retained/headers 在请求上下文内先取好，重活放后台任务不阻塞出流。
             promote_headers = copy_incoming_headers(request)
@@ -11724,7 +11742,9 @@ async def stream_track(request: Request, subpath: str = ""):
         _ONLINE_PLAYBACK.pop(playback_key, None)
         response = serve_file_with_range(cached, range_header, media_type_for_ext(ext),
                                          delivery_kind="cached", delivery_guid=guid)
-        return pbc.protect_response(response, CONF["cache_dir"], os.path.basename(cached))
+        if active_cache:
+            response = pbc.protect_response(response, CONF["cache_dir"], os.path.basename(cached))
+        return response
     if online_playback is None and not policy_relay_range:
         direct = await _direct_redirect_response(request, guid)
         if direct is not None:

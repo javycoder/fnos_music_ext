@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import hashlib
 import json
 import os
+import stat
 import uuid
 
 
@@ -207,11 +208,8 @@ def _ref_owner(stem: str, users_dir: str) -> str:
     return name if separator else ""
 
 
-def _current_dir_name(owner: str, users: list[dict], users_dir: str) -> str:
-    """旧目录名 owner 属于哪个在用用户，返回该用户的当前目录名；判断不了返回空串。
-
-    当前目录必须真实存在：改名没有完成时，不能把引用指到不存在的路径。
-    """
+def _current_dir_name(owner: str, users: list[dict]) -> str:
+    """按旧目录名判断归属并返回期望名；不访问磁盘。"""
     tail = owner.rpartition(".")[2]
     for user in users or []:
         guid = str((user or {}).get("guid") or "")
@@ -224,63 +222,99 @@ def _current_dir_name(owner: str, users: list[dict], users_dir: str) -> str:
         except ValueError:
             continue
         if belongs:
-            target = os.path.join(users_dir, named)
-            return named if not os.path.islink(target) and os.path.isdir(target) else ""
+            return named
     return ""
 
 
-def repair_user_refs(cache_dir: str, global_root: str, users: list[dict]) -> int:
+def _remote_or_unverified(path: str, is_remote) -> bool:
+    try:
+        return is_remote is not None and bool(is_remote(path))
+    except (OSError, ValueError):
+        return True
+
+
+def _repair_target_name(owner: str, users_dir: str, users: list[dict], is_remote) -> str:
+    current = _current_dir_name(owner, users)
+    if not current:
+        return ""
+    old = os.path.join(users_dir, owner)
+    target = os.path.join(users_dir, current)
+    if _remote_or_unverified(old, is_remote) or _remote_or_unverified(target, is_remote):
+        return ""
+    # 旧目录仍在（或无法证明已消失）时，本次改名可能未发生或已回退。
+    try:
+        os.lstat(old)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return ""
+    else:
+        return ""
+    try:
+        return current if stat.S_ISDIR(os.lstat(target).st_mode) else ""
+    except OSError:
+        return ""
+
+
+def _read_user_ref(ref: str) -> str:
+    if not stat.S_ISREG(os.lstat(ref).st_mode):
+        return ""
+    with open(ref, encoding="utf-8") as handle:
+        return handle.read(16384).strip()
+
+
+def repair_user_refs(cache_dir: str, global_root: str, users: list[dict], *,
+                     is_remote=None, file_lock=None) -> int:
     """把指向用户旧目录的歌曲引用改写到该用户的当前目录，返回改写条数。
 
     引用文件内容是歌曲词干的绝对路径。目录改名后不改写，扩展会认为这首歌没保存过
     而重复下载。只改能证明归属的引用：内容以「users 容器/某目录名/」开头，且该目录名
-    属于一个在用用户。逐个原子写入并读回校验，单条失败只跳过该条，留到下次启动重试。
+    属于一个在用用户。跳过远程路径；只在锁内重读、原子改写未发生变化的引用。
     """
-    if not cache_dir or not os.path.isdir(cache_dir):
+    if not cache_dir or _remote_or_unverified(cache_dir, is_remote):
         return 0
     try:
         users_dir = os.path.join(_absolute_path(global_root, "下载目录"), "users")
-        if os.path.islink(users_dir):
+        if _remote_or_unverified(users_dir, is_remote) or os.path.islink(users_dir):
             return 0
         names = os.listdir(cache_dir)
     except (OSError, ValueError):
         return 0
+    lock_ctx = file_lock if file_lock is not None else nullcontext()
     rewritten = 0
-    # 同一旧目录名可能被大量 .ref 指向，缓存存在性探测以减少对网络挂载的重复 stat
-    owner_exists: dict[str, bool] = {}
+    # 同一旧目录名可能被大量 .ref 指向，旧/新目录的探测结果只取一次，且始终在锁外。
+    targets: dict[str, str] = {}
     for name in names:
         if not name.endswith(".ref"):
             continue
         ref = os.path.join(cache_dir, name)
         try:
-            with open(ref, encoding="utf-8") as handle:
-                stem = handle.read(16384).strip()
+            stem = _read_user_ref(ref)
         except (OSError, ValueError):
             continue
         owner = _ref_owner(stem, users_dir)
         if not owner:
             continue
-        if owner not in owner_exists:
-            owner_exists[owner] = os.path.lexists(os.path.join(users_dir, owner))
-        # 旧目录还在，说明改名没有发生或已回退；同名目标可能包含别的歌曲。
-        if owner_exists[owner]:
-            continue
-        current = _current_dir_name(owner, users, users_dir)
+        if owner not in targets:
+            targets[owner] = _repair_target_name(owner, users_dir, users, is_remote)
+        current = targets[owner]
         if not current:
             continue
         old_prefix = users_dir + os.sep + owner + os.sep
         new_stem = users_dir + os.sep + current + os.sep + stem[len(old_prefix):]
         temporary = f"{ref}.{uuid.uuid4().hex[:8]}.tmp"
-        try:
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write(new_stem)
-            os.replace(temporary, ref)
-            with open(ref, encoding="utf-8") as handle:
-                if handle.read(16384).strip() != new_stem:
+        with lock_ctx:
+            try:
+                if _read_user_ref(ref) != stem:
+                    continue
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    handle.write(new_stem)
+                os.replace(temporary, ref)
+                if _read_user_ref(ref) != new_stem:
                     raise OSError("read-back mismatch")
-            rewritten += 1
-        except (OSError, ValueError):
-            _remove_quiet(temporary)
+                rewritten += 1
+            except (OSError, ValueError):
+                _remove_quiet(temporary)
     return rewritten
 
 
@@ -331,7 +365,7 @@ def migrate_user_dirs(
         return result
     if os.path.islink(users_dir) or not os.path.isdir(users_dir):
         return result
-    root_is_remote = bool(is_remote(users_dir)) if is_remote is not None else False
+    root_is_remote = _remote_or_unverified(users_dir, is_remote)
     for user in users or []:
         try:
             guid = _guid(str((user or {}).get("guid") or ""))
@@ -350,10 +384,11 @@ def migrate_user_dirs(
             continue
         if not owned:
             continue
-        if root_is_remote or (is_remote is not None and any(is_remote(path) for path in owned)):
+        target = os.path.join(users_dir, target_name)
+        if (root_is_remote or _remote_or_unverified(target, is_remote)
+                or any(_remote_or_unverified(path, is_remote) for path in owned)):
             result["skipped_remote"].extend(owned)
             continue
-        target = os.path.join(users_dir, target_name)
         if len(owned) > 1 or os.path.lexists(target):
             result["conflicts"].extend(owned)
             continue
@@ -388,8 +423,9 @@ def migrate_user_dirs(
                 continue
         result["migrated"].append({"guid": guid, "from": owned[0], "to": target})
     # 引用修复独立于改名：上次中途退出时目录已是新名而引用还指旧路径，这里补齐
-    with lock_ctx:
-        result["rewritten_refs"] = repair_user_refs(cache_dir, global_root, users)
+    result["rewritten_refs"] = repair_user_refs(
+        cache_dir, global_root, users, is_remote=is_remote, file_lock=file_lock,
+    )
     return result
 
 

@@ -788,6 +788,40 @@ async def test_test_llm_config_success_and_sanitized_logs(monkeypatch, caplog, p
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("status, structured", [(502, False), (502, True), (200, False)])
+async def test_gateway_error_does_not_retain_echoed_url(monkeypatch, tmp_path, caplog, status, structured):
+    path_secret = "fixture-private-path-313"
+    query_secret = "fixture-private-query-927"
+    _configure_llm(monkeypatch, base=f"https://llm.invalid/{path_secret}?route={query_secret}")
+
+    def echo_gateway_url(request):
+        assert path_secret in request.url.path and query_secret in request.url.query.decode()
+        if structured:
+            return httpx.Response(status, json={
+                "error": {"message": str(request.url), "code": path_secret},
+                "usage": {"prompt_tokens": 13, "completion_tokens": 7, "total_tokens": 20},
+            })
+        return httpx.Response(status, text=f"<html>Unexpected gateway reply: {request.url}</html>")
+
+    caplog.set_level("INFO", logger="fnmusic_proxy.recommend")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(echo_gateway_url)) as client:
+        result = await dailyrec.test_llm_config(client)
+
+    expected_reason = "http-502" if status == 502 else "bad-response"
+    assert result["ok"] is False
+    assert result["reason"] == expected_reason and result["http_status"] == status
+    today = llm_usage.used_today()
+    assert today["requests"] == 1 and today["lastFailure"]["reason"] == expected_reason
+    if structured:
+        assert result["usage"]["total"] == today["total"] == 20
+        assert not result["code"]
+    ledger = (tmp_path / "llm_usage.json").read_text(encoding="utf-8")
+    logged = "\n".join(record.getMessage() for record in caplog.records)
+    for output in (json.dumps(result), json.dumps(today), ledger, logged):
+        assert path_secret not in output and query_secret not in output
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(("error_type", "expected_stage", "expected_label"), [
     (httpx.ConnectTimeout, "connect_timeout", "连接超时"),
     (httpx.ReadTimeout, "read_timeout", "读取响应超时"),

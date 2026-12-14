@@ -82,7 +82,7 @@ def _publish_rolling(root, name, size=1024, completed_ns=None, last_used_ns=None
 
 
 def _make_hls(root, name, segment_size=1024, completed_ns=None, last_used_ns=None,
-              guid="online:kuwo:1"):
+              guid="online:kuwo:1", *, published=True):
     directory = root / "hls" / name
     directory.mkdir(parents=True)
     state = {
@@ -107,7 +107,8 @@ def _make_hls(root, name, segment_size=1024, completed_ns=None, last_used_ns=Non
     )
     (directory / "init.mp4").write_bytes(b"i" * 16)
     (directory / "00000.m4s").write_bytes(b"m" * segment_size)
-    pc.publish_hls(str(root), str(directory))
+    if published:
+        pc.publish_hls(str(root), str(directory))
     if completed_ns is not None or last_used_ns is not None:
         rel = "hls/" + name
         record_path = pc._ensure_layout(str(root))[1] + "/" + pc._record_name(pc.HLS, rel)
@@ -280,6 +281,123 @@ async def test_sweep_keeps_legacy_rolling_in_official_library(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_use_of_legacy_rolling_updates_lru_but_not_retention(tmp_path, monkeypatch):
+    recent = tmp_path / "online_kuwo_legacy_replayed.mp3"
+    recent.write_bytes(b"a" * (600 * 1024))
+    os.utime(recent, ns=(1_000_000_000, 1_000_000_000))
+    other = _publish_rolling(tmp_path, "online_kuwo_legacy_unused.mp3", size=600 * 1024,
+                             completed_ns=2_000_000_000, last_used_ns=2_000_000_000)
+    used_ns = 3_000_000_000
+    monkeypatch.setattr(pc, "_now_ns", lambda: used_ns)
+    pc.record_use(str(tmp_path), recent.name)
+    used_ns = 4_000_000_000
+    pc.record_use(str(tmp_path), recent.name)
+    candidates = {candidate.path: candidate for candidate in pc._scan(str(tmp_path))}
+    replayed = candidates[str(recent)]
+    assert replayed.legacy
+    assert replayed.completed_ns == 1_000_000_000
+    assert replayed.last_used_ns == used_ns
+
+    result = await pc.sweep(str(tmp_path), _policy(max_mb=1, age=False),
+                            official_paths_provider=set)
+    assert result.removed_entries == 1
+    assert not other.exists() and recent.exists()
+
+    result = await pc.sweep(str(tmp_path), _policy(size=False, age_days=1),
+                            official_paths_provider=set,
+                            now_ns=1_000_000_000 + 86400 * 1_000_000_000)
+    assert result.removed_entries == 1
+    assert not recent.exists()
+
+
+@pytest.mark.anyio
+async def test_use_of_legacy_hls_keeps_original_done_time_and_official_check(tmp_path, monkeypatch):
+    hls = _make_hls(tmp_path, "online_kuwo_legacy_hls", guid="online:kuwo:legacy:hls",
+                    published=False)
+    monkeypatch.setattr(pc, "_now_ns", lambda: 3_000_000_000)
+    pc.record_use(str(tmp_path), f"hls/{hls.name}")
+    candidate, = pc._scan(str(tmp_path))
+    assert candidate.legacy
+    assert candidate.completed_ns == 2_000_000_000
+    assert candidate.last_used_ns == 3_000_000_000
+    result = await pc.sweep(str(tmp_path), None, manual=True)
+    assert result.skipped_unsafe == 1 and hls.exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("official_known", [False, True])
+async def test_use_does_not_authorize_deletion_of_unverified_legacy_rolling(tmp_path, official_known):
+    media = tmp_path / "online_kuwo_legacy_official.mp3"
+    media.write_bytes(b"official")
+    pc.record_use(str(tmp_path), media.name)
+    result = await pc.sweep(
+        str(tmp_path), None, manual=True,
+        official_paths_provider=(lambda: {str(media)}) if official_known else None,
+    )
+    assert result.skipped_unsafe == 1
+    assert media.read_bytes() == b"official"
+
+
+def test_use_leaves_existing_identity_untouched_after_replacement(tmp_path):
+    media = _publish_rolling(tmp_path, "online_kuwo_use_replaced.mp3")
+    record_path = tmp_path / pc.GC_DIR / pc.META_DIR / pc._record_name(pc.ROLLING, media.name)
+    original = record_path.read_bytes()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new bytes")
+    replacement.replace(media)
+    pc.record_use(str(tmp_path), media.name)
+    assert record_path.read_bytes() == original
+    candidate, = pc._scan(str(tmp_path))
+    assert candidate.legacy
+    assert candidate.last_used_ns == media.stat().st_mtime_ns
+
+
+def test_use_refuses_unrecognized_cache_artifacts(tmp_path):
+    media = tmp_path / "online_kuwo_legacy_referenced.mp3"
+    media.write_bytes(b"referenced")
+    (tmp_path / "saved.ref").write_text(str(media), encoding="utf-8")
+    hls = _make_hls(tmp_path, "online_kuwo_legacy_unknown", guid="online:kuwo:legacy:unknown",
+                    published=False)
+    (hls / "notes.txt").write_text("not a cache member", encoding="utf-8")
+    for rel in (media.name, f"hls/{hls.name}", "elsewhere/" + media.name):
+        pc.record_use(str(tmp_path), rel)
+    assert not (tmp_path / pc.GC_DIR).exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["replace", "ref", "unreadable_ref"])
+async def test_sweep_rechecks_identity_and_refs_after_acquiring_library_lock(tmp_path, change):
+    media = _publish_rolling(tmp_path, "online_kuwo_lock_recheck.mp3")
+    held = False
+
+    def acquire(*, blocking):
+        nonlocal held
+        assert blocking is False
+        if change == "replace":
+            replacement = tmp_path / "replacement"
+            replacement.write_bytes(b"new bytes")
+            replacement.replace(media)
+        elif change == "ref":
+            (tmp_path / "saved.ref").write_text(str(media), encoding="utf-8")
+        else:
+            (tmp_path / "broken.ref").write_bytes(b"\xff")
+        held = True
+        return True
+
+    def release():
+        nonlocal held
+        assert held
+        held = False
+
+    lock = SimpleNamespace(acquire=acquire, release=release)
+    result = await pc.sweep(str(tmp_path), None, manual=True, library_lock=lock)
+    assert result.skipped_unsafe == 1
+    assert result.reclaimed_bytes == 0
+    assert media.exists()
+    assert not held
+
+
+@pytest.mark.anyio
 async def test_sweep_hls_unknown_member_is_kept(tmp_path):
     root = tmp_path / "cache"
     root.mkdir()
@@ -430,6 +548,23 @@ async def test_hls_rename_aborted_when_manifest_write_fails(tmp_path, monkeypatc
     assert hls.exists()
     trash_dir = root / pc.GC_DIR / pc.TRASH_DIR
     assert not any(trash_dir.iterdir())
+
+
+@pytest.mark.anyio
+async def test_hls_inventory_change_before_move_preserves_session(tmp_path, monkeypatch):
+    hls = _make_hls(tmp_path, "online_kuwo_race_hls", guid="online:kuwo:race:hls")
+    write_manifest = pc._atomic_write_json
+
+    def add_unknown_member(path, data):
+        write_manifest(path, data)
+        (hls / "new.txt").write_text("do not move", encoding="utf-8")
+
+    monkeypatch.setattr(pc, "_atomic_write_json", add_unknown_member)
+    result = await pc.sweep(str(tmp_path), None, manual=True)
+    assert result.skipped_unsafe == 1
+    assert result.reclaimed_bytes == 0
+    assert (hls / "new.txt").read_text(encoding="utf-8") == "do not move"
+    assert not any((tmp_path / pc.GC_DIR / pc.TRASH_DIR).iterdir())
 
 
 @pytest.mark.anyio
