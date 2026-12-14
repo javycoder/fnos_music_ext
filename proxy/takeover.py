@@ -470,25 +470,116 @@ def wait_ready(state, seconds):
     raise Unsafe('readiness deadline exceeded: ' + reason)
 
 
-def environment(base):
+def parse_dotenv(text):
     # Parse the installer's shell-quoted dotenv as data; do not execute arbitrary shell.
     import shlex
+    env = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.startswith('export '):
+            line = line[7:]
+        key, sep, value = line.partition('=')
+        if not sep or not key.replace('_', 'a').isalnum():
+            raise Unsafe('invalid dotenv assignment')
+        words = shlex.split(value, comments=True)
+        if len(words) > 1:
+            raise Unsafe('dotenv value must be quoted')
+        env[key] = words[0] if words else ''
+    return env
+
+
+def usable_dotenv(text):
+    """Config text a service can start from: no NUL and at least one valid assignment."""
+    if '\x00' in text:
+        return False
+    try:
+        return bool(parse_dotenv(text))
+    except (Unsafe, ValueError):
+        # shlex raises ValueError for an unclosed quote.
+        return False
+
+
+def newest_env_backup(file):
+    """(text, path) of the newest backup that is usable dotenv, else (None, None).
+
+    .env.webui.bak is rewritten right before every WebUI save, so it is the newest
+    copy; .env.bak.<timestamp> are the installer's, newest name first.
+    """
+    candidates = [file.with_name(file.name + '.webui.bak')]
+    candidates += sorted(file.parent.glob(file.name + '.bak.*'), reverse=True)
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            text = candidate.read_text()
+        except OSError:
+            continue
+        if usable_dotenv(text):
+            return text, candidate
+    return None, None
+
+
+def restore_dotenv(file):
+    """Replace a NUL-damaged .env with its newest usable backup; keep the damaged copy."""
+    import importlib.util
+    kept = None
+    try:
+        # The supervisor never puts the app tree on sys.path: load the shared .env
+        # writer by path so the lock protocol and ownership handling stay identical.
+        spec = importlib.util.spec_from_file_location(
+            'env_merge', Path(__file__).resolve().with_name('env_merge.py'))
+        shared = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(shared)
+        with shared.env_file_lock(file, timeout=10):
+            # A writer that held the lock may have replaced the file since it was read.
+            current = file.read_text() if file.exists() else None
+            if current is None or '\x00' not in current:
+                return current
+            text, source = newest_env_backup(file)
+            if text is None:
+                raise Unsafe('.env contains NUL bytes (damaged, typically by power loss during a '
+                             'save) and no intact backup exists: .env.webui.bak, .env.bak.*')
+            # .env.bak.* already survives upgrades and is removed by restore.sh.
+            kept = file.with_name(file.name + '.bak.corrupt-' +
+                                  time.strftime('%Y%m%d%H%M%S', time.gmtime()))
+            shared.write_env_atomic(file, text)
+            try:
+                shared.write_env_atomic(kept, current, mode=0o600)
+            except OSError:
+                kept = None
+    except TimeoutError:
+        raise Unsafe('config file busy; damaged .env not repaired') from None
+    except OSError:
+        raise Unsafe('damaged .env could not be restored from its backup') from None
+    print('[takeover] note: .env contained NUL bytes (damaged by an unclean shutdown); restored '
+          'from ' + source.name + ('; damaged copy kept as ' + kept.name if kept else ''),
+          file=sys.stderr, flush=True)
+    return text
+
+
+def dotenv_text(file):
+    """Config text of <base>/.env, repaired from its newest backup when NUL-damaged.
+
+    NUL never occurs in a valid dotenv (it cannot even reach a child environment),
+    so it marks a file truncated by an unclean shutdown (#173). Unrepaired, every
+    start fails in environment() and systemd restart-loops the unit; WebUI saves
+    and installer merges keep the damaged lines, so neither of those heals it.
+    """
+    text = file.read_text()
+    if '\x00' not in text:
+        return text
+    return restore_dotenv(file)
+
+
+def environment(base):
     env = os.environ.copy()
     file = base / '.env'
     if file.exists():
-        for line in file.read_text().splitlines():
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-            if line.startswith('export '):
-                line = line[7:]
-            key, sep, value = line.partition('=')
-            if not sep or not key.replace('_', 'a').isalnum():
-                raise Unsafe('invalid dotenv assignment')
-            words = shlex.split(value, comments=True)
-            if len(words) > 1:
-                raise Unsafe('dotenv value must be quoted')
-            env[key] = words[0] if words else ''
+        text = dotenv_text(file)
+        if text:
+            env.update(parse_dotenv(text))
     env.update(FNMUSIC_HOME=str(base), PYTHONUNBUFFERED='1', PYTHONDONTWRITEBYTECODE='1',
                FNMUSIC_BACKGROUND_JOBS='1')
     return env

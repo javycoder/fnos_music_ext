@@ -1,4 +1,5 @@
 """版本号读取与 .env 安全合并（防覆盖/平滑升级）单元测试。"""
+import errno
 import os
 import re
 import stat
@@ -373,6 +374,122 @@ def test_write_env_atomic_nonroot_does_not_chown(tmp_path, monkeypatch):
     monkeypatch.setattr(env_merge.os, "fchown", unexpected)
     env_merge.write_env_atomic(out, "A='new'\n")
     assert out.read_text(encoding="utf-8") == "A='new'\n"
+
+
+def _text_through_fd(fd: int) -> str:
+    """经 fd 读出整个文件，读完把读写位置放回原处。"""
+    position = os.lseek(fd, 0, os.SEEK_CUR)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        chunks = bytearray()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.extend(chunk)
+    finally:
+        os.lseek(fd, position, os.SEEK_SET)
+    return bytes(chunks).decode("utf-8").replace("\r\n", "\n")
+
+
+def _recording_os(monkeypatch, fsync=None):
+    """env_merge 专用的 os 替身：记录 fsync / replace 的先后，其余沿用真实实现。"""
+    from types import SimpleNamespace
+
+    real_os = env_merge.os
+    events = []
+    fake_os = SimpleNamespace(**vars(real_os))
+
+    def sync(fd):
+        info = os.fstat(fd)
+        if stat.S_ISDIR(info.st_mode):
+            kind, events_now = "dir", [("fsync", "dir", (info.st_dev, info.st_ino))]
+        else:
+            kind, events_now = "file", [("fsync", "file", _text_through_fd(fd))]
+        events.extend(events_now)
+        if fsync is not None:
+            fsync(kind)
+        try:
+            real_os.fsync(fd)  # 真实落盘；所在文件系统不支持时用例在此暴露
+        except OSError as exc:
+            events[-1] = (events[-1][0], events[-1][1], f"real fsync failed: errno {exc.errno}")
+            raise
+
+    def replace(src, dst):
+        events.append(("replace", os.path.basename(os.fsdecode(src)),
+                       os.path.basename(os.fsdecode(dst))))
+        real_os.replace(src, dst)
+
+    fake_os.fsync = sync
+    fake_os.replace = replace
+    monkeypatch.setattr(env_merge, "os", fake_os)
+    return events
+
+
+def test_write_env_atomic_fsyncs_new_content_before_replace_then_syncs_directory(tmp_path, monkeypatch):
+    out = tmp_path / ".env"
+    out.write_text("A='old'\n", encoding="utf-8")
+    events = _recording_os(monkeypatch)
+    env_merge.write_env_atomic(out, "A='new'\nB='中文'\n")
+    assert out.read_text(encoding="utf-8") == "A='new'\nB='中文'\n"
+    assert not list(tmp_path.glob(".env.merge.*"))
+    # #173：fsync 必须在内容刷出之后、rename 之前，否则落盘的可能是空文件或旧内容。
+    assert events[0] == ("fsync", "file", "A='new'\nB='中文'\n")
+    assert events[1][0] == "replace" and events[1][1].startswith(".env.merge.")
+    assert events[1][2] == ".env"
+    # rename 本身也要落盘，否则断电后这次替换可能回退成旧文件。
+    if os.name == "posix":
+        here = tmp_path.stat()
+        assert events[2:] == [("fsync", "dir", (here.st_dev, here.st_ino))]
+    else:
+        assert events[2:] == []
+
+
+def test_write_env_atomic_fsync_failure_keeps_old_config(tmp_path, monkeypatch):
+    out = tmp_path / ".env"
+    out.write_text("A='old'\n", encoding="utf-8")
+
+    def fail(kind):
+        if kind == "file":
+            raise OSError(errno.EIO, "fsync")
+
+    events = _recording_os(monkeypatch, fsync=fail)
+    with pytest.raises(OSError):
+        env_merge.write_env_atomic(out, "A='new'\n")
+    assert out.read_text(encoding="utf-8") == "A='old'\n"
+    assert not [event for event in events if event[0] == "replace"]
+    assert not list(tmp_path.glob(".env.merge.*"))
+
+
+@pytest.mark.parametrize("code", sorted(env_merge._FSYNC_UNSUPPORTED))
+def test_write_env_atomic_unsupported_fsync_still_replaces(tmp_path, monkeypatch, code):
+    out = tmp_path / ".env"
+    out.write_text("A='old'\n", encoding="utf-8")
+
+    def refuse(kind):
+        if kind == "file":
+            raise OSError(code, "fsync unsupported")
+
+    _recording_os(monkeypatch, fsync=refuse)
+    env_merge.write_env_atomic(out, "A='new'\n")
+    assert out.read_text(encoding="utf-8") == "A='new'\n"
+    assert not list(tmp_path.glob(".env.merge.*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires directory fsync")
+def test_write_env_atomic_directory_fsync_failure_does_not_fail_save(tmp_path, monkeypatch):
+    out = tmp_path / ".env"
+    out.write_text("A='old'\n", encoding="utf-8")
+
+    def fail(kind):
+        if kind == "dir":
+            raise OSError(errno.EIO, "fsync")
+
+    events = _recording_os(monkeypatch, fsync=fail)
+    env_merge.write_env_atomic(out, "A='new'\n")
+    assert out.read_text(encoding="utf-8") == "A='new'\n"
+    assert [event[0] for event in events] == ["fsync", "replace", "fsync"]
+    assert not list(tmp_path.glob(".env.merge.*"))
 
 
 def test_read_installed_version(tmp_path):

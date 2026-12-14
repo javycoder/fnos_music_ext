@@ -17,6 +17,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -388,7 +389,33 @@ def preserve_user_comments(
     return out
 
 
+# fsync 返回这些 errno 表示该文件系统不支持落盘刷新，只能沿用旧行为；其余错误
+# （EIO 等）必须让写入在 replace 之前失败并保留旧配置。
+_FSYNC_UNSUPPORTED = frozenset(filter(None, (
+    errno.EINVAL, getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None),
+    getattr(errno, "ENOSYS", None))))
+
+
+def _fsync_directory(directory: Path) -> None:
+    """让目录项（rename）本身落盘。"""
+    if os.name != "posix":
+        return
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        # 新文件内容此时已经落盘；目录刷写失败只会让这次替换在断电后回退为旧的
+        # 完好配置，不能把已经生效的保存报告成失败。
+        pass
+    finally:
+        os.close(dir_fd)
+
+
 def write_env_atomic(path: str | Path, content: str, mode: int = 0o640) -> None:
+    """原子替换写入；临时文件落盘后才 rename，断电后不会留下半截或全 0 的文件。"""
     path = Path(path)
     try:
         existing = path.stat()
@@ -407,7 +434,17 @@ def write_env_atomic(path: str | Path, content: str, mode: int = 0o640) -> None:
                     os.fchown(f.fileno(), -1, existing.st_gid)
             if hasattr(os, "fchmod"):
                 os.fchmod(f.fileno(), mode)
+            # os.replace 只保证读到「旧文件或新文件」，不保证新内容已落盘：btrfs 等
+            # 文件系统上断电后 rename 可能先于数据持久化，留下大小不变、尾部全 0 的
+            # 文件（#173）。
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError as exc:
+                if exc.errno not in _FSYNC_UNSUPPORTED:
+                    raise
         os.replace(tmp_name, str(path))
+        _fsync_directory(path.parent)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
