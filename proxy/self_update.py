@@ -70,6 +70,10 @@ DATA_BACKUP_ITEMS = (
 )
 
 
+def _normalize_sha256(value: Any) -> str:
+    return value.lower() if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) else ""
+
+
 def _trusted_release_url(url: str, tag: str, name: str) -> bool:
     parsed = urllib.parse.urlsplit(url)
     return (
@@ -323,12 +327,12 @@ def resolve_target(
     if primary.get("sha256_url") and not _trusted_release_url(
             primary["sha256_url"], tag_str, asset_name + ".sha256"):
         raise UpdateTargetError("INVALID_METADATA", "安装包校验和地址无效")
-    sha256 = primary.get("sha256") or ""
-    if not re.fullmatch(r"[0-9a-fA-F]{64}", sha256) and not primary.get("sha256_url"):
+    sha256 = _normalize_sha256(primary.get("sha256"))
+    if not sha256 and not primary.get("sha256_url"):
         raise UpdateTargetError("CHECKSUM_UNAVAILABLE", "发行缺少有效的 SHA256 校验信息，未启动安装")
     if primary.get("size") is not None and not 0 < primary["size"] <= MAX_FPK_BYTES:
         raise UpdateTargetError("INVALID_METADATA", "安装包大小无效或超过更新限制")
-    candidates = [primary]
+    candidates = [dict(primary, sha256=sha256)]
 
     now = time.time()
     target_id = secrets.token_hex(16)
@@ -374,7 +378,7 @@ def _download_and_verify(
     hasher = hashlib.sha256()
     downloaded = 0
     expected_size = candidate.get("size")
-    expected_sha256 = candidate.get("sha256") or target.sha256
+    expected_sha256 = _normalize_sha256(candidate.get("sha256")) or _normalize_sha256(target.sha256)
 
     req = urllib.request.Request(
         url,
@@ -423,7 +427,7 @@ def _download_and_verify(
 
     computed_sha = hasher.hexdigest().lower()
 
-    # If sha256 is not known directly, try fetching companion .sha256 file
+    # A malformed direct digest is unavailable; a valid but mismatching one is not.
     sha256_url = candidate.get("sha256_url") or target.sha256_url
     if not expected_sha256 and sha256_url:
         try:
@@ -435,18 +439,20 @@ def _download_and_verify(
             )
             with _open_download(s_req, timeout=10.0) as s_resp:
                 if s_resp.status == 200:
-                    s_text = s_resp.read(4097).decode("utf-8").strip()
-                    m = re.fullmatch(r"([0-9a-fA-F]{64})(?:\s+\*?([^\s]+))?", s_text)
-                    if m and (not m.group(2) or m.group(2) == target.asset_name):
-                        expected_sha256 = m.group(1).lower()
+                    raw_sha256 = s_resp.read(4097)
+                    if len(raw_sha256) <= 4096:
+                        s_text = raw_sha256.decode("utf-8").strip()
+                        m = re.fullmatch(r"([0-9a-fA-F]{64})(?:\s+\*?([^\s]+))?", s_text)
+                        if m and (not m.group(2) or m.group(2) == target.asset_name):
+                            expected_sha256 = m.group(1).lower()
         except Exception:
             pass
 
-    if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha256 or ""):
+    if not expected_sha256:
         if part_path.exists():
             part_path.unlink()
         return False, "缺少有效的 SHA256 校验和"
-    if computed_sha != expected_sha256.lower():
+    if computed_sha != expected_sha256:
         if part_path.exists():
             part_path.unlink()
         return False, f"SHA256 校验和不匹配（计算值 {computed_sha}）"
@@ -735,6 +741,12 @@ def execute_job(job_dir: Path) -> int:
             except OSError:
                 pass
         return 0
+    except UpdateTargetError as exc:
+        job.status = "failed"
+        job.error_code = exc.error_code
+        job.message = exc.message
+        _save_job_state(job_dir, job)
+        return 5
     except Exception as exc:
         job.status = "failed"
         job.message = f"升级流程异常: {exc}"

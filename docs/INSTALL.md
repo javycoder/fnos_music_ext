@@ -69,15 +69,14 @@ sudo appcenter-cli start fnmusic-ext                    # 启动（恢复扩展�
 sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份后清理）
 ```
 
-> 升级请在应用中心内安装新版本 fpk；`install-fpk` 在已安装时不会自动升级。升级脚本会自动备份并恢复用户数据（.env、网易云登录、收藏、播放历史）。
->
+> **已安装用户请手动升级。** 扩展管理页可以检查更新，但目前不会自动安装。请从 [GitHub Releases](https://github.com/javycoder/fnos_music_ext/releases) 下载适合的 FPK，在 fnOS「应用中心 → 手动安装」选择新包原地升级，无需先卸载。命令行 `install-fpk` 不会升级已安装的应用。升级脚本会自动备份并恢复用户数据（.env、网易云登录、收藏、播放历史）。
 
 <a id="which-fpk"></a>
 ### 我该选择哪一个安装包？
 
 | 安装包 | 说明 |
 | :--- | :--- |
-| `fnmusic-ext-x.y.z.fpk` | 通用安装包，同时适配 ARM64 和 amd64；安装时在本机现场构建应用镜像并联网下载依赖（首次通常 2–3 分钟），也是自动更新与 moo 商店的默认选择。 |
+| `fnmusic-ext-x.y.z-N.fpk` | 通用安装包，同时适配 ARM64 和 amd64；安装时在本机现场构建应用镜像并联网下载依赖（首次通常 2–3 分钟），也是 moo 商店默认提供的包型。 |
 | `fnmusic-ext-<版本>-prebuilt-arm64.fpk`（例如 `fnmusic-ext-3.0.0-1-prebuilt-arm64.fpk`） | 适配 ARM64 CPU 的预构建安装包；安装时无需下载依赖。 |
 | `fnmusic-ext-<版本>-prebuilt-amd64.fpk`（例如 `fnmusic-ext-3.0.0-1-prebuilt-amd64.fpk`） | 适配 amd64 CPU 的预构建安装包；安装时无需下载依赖。 |
 
@@ -87,7 +86,7 @@ sudo appcenter-cli uninstall fnmusic-ext                # 卸载（自动备份�
 
 预构建包内的应用镜像归档是 xz 压缩的（`fnmusic-sources-image.tar.xz`），安装时需要系统有 `xz` 命令或 Python 的 `lzma` 模块（fnOS 两者都自带）。两者都没有时安装会明确提示：可安装 `xz-utils`，或设置 `FNMUSIC_IMAGE_BUNDLE=0` 改为现场构建。
 
-通用包的现场构建需要联网下载 FFmpeg 与 Node：FFmpeg 优先从国内 CDN 下载，Node 先从官网下载；下载源连不上或过慢（低于 100 KB/s 持续 20 秒）时自动换下一个源，FFmpeg 还支持断点续传。下载物留在本机 Docker 构建缓存里，之后的升级如果需要重新构建，不必再下载。FFmpeg 的下载源不可用时，可在 `.env` 设置 `FNMUSIC_FFMPEG_MIRRORS` 自行指定（空格分隔的发行目录地址，内容仍按 sha256 校验），下次升级时生效；全部下载源都失败时回退为发行版的 FFmpeg 包。
+通用包的现场构建需要启用 Docker BuildKit，并联网下载 FFmpeg 与 Node：FFmpeg 优先从国内 CDN 下载，Node 先从官网下载；下载源连不上或过慢（低于 100 KB/s 持续 20 秒）时自动换下一个源，FFmpeg 还支持断点续传。下载物留在本机 Docker 构建缓存里，之后的升级如果需要重新构建，不必再下载。FFmpeg 的下载源不可用时，可在 `.env` 设置 `FNMUSIC_FFMPEG_MIRRORS` 自行指定（空格分隔的发行目录地址，内容仍按 sha256 校验），下次升级时生效；全部下载源都失败时回退为发行版的 FFmpeg 包。
 
 > 曾用 git clone 脚本方式部署的用户：请先在原部署目录执行 `sudo ./restore.sh` 释放部署登记，再安装 fpk，否则安装会因部署冲突而中止（保护既有部署不被静默接管）。
 
