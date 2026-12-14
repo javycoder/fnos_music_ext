@@ -1,0 +1,202 @@
+"""SourceGateway：应用主体调用音乐源的唯一入口。
+
+职责：
+- 解析「当前启用的音源」——.env 的 FNMUSIC_SOURCE 为权威（单选）；未配置时
+  沿用三个旧开关（兼容存量部署与多开关并存的旧配置）。
+- 把音源 id 解析成后端：内置音源取应用主体启动时登记的进程内适配器；第三方
+  音乐源取注册表里的已安装清单，经 /source/v1 线协议访问插件槽位进程。
+- 统一失败形态：任何后端异常归一为 SourceError，日志只记能力、code 与耗时，
+  不记签名 URL / 凭据。
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Callable, Collection, Mapping
+
+import httpx
+from .backend import HttpSourceBackend, SourceBackend
+from .client import SourceClient
+from .errors import SourceError, UnsupportedCapability
+from .registry import KIND_PLUGIN, SourceRegistry
+from .spec import DEFAULT_PLUGIN_URL, canonical_source_id
+
+# 旧开关 → CONF 键（顺序即聚合扇出顺序：网易、musicdl、洛雪）
+LEGACY_CONF_KEYS = (
+    ("netease", "netease_enabled"),
+    ("musicdl", "musicdl_enabled"),
+    ("lxmusic", "lx_enabled"),
+)
+# 插件槽位身份校验失败的熔断窗口（秒）：避免每个请求都去撞错误进程
+_IDENTITY_TTL_S = 30.0
+_IDENTITY_DOWN_S = 5.0
+
+
+def enabled_ids(conf: Mapping[str, Any], known: Collection[str] | None = None) -> tuple[str, ...]:
+    """当前启用的音源 id：FNMUSIC_SOURCE（CONF["source"]）权威；否则取旧开关。
+
+    known 给出时（内置 + 已安装），权威键指向未知音源（拼写错误、插件被手工删除）
+    视同未配置，回退到旧开关——与安装器/管理页维护的一致状态保持一致。
+    """
+    selected = canonical_source_id(conf.get("source"))
+    if selected and (known is None or selected in known):
+        return (selected,)
+    return tuple(source_id for source_id, key in LEGACY_CONF_KEYS if conf.get(key))
+
+
+class SourceGateway:
+    def __init__(self, conf: Mapping[str, Any], *, registry: SourceRegistry | None = None,
+                 logger: logging.Logger | None = None,
+                 http_factory: Callable[[str], httpx.AsyncClient] | None = None) -> None:
+        self.conf = conf
+        self.registry = registry if registry is not None else SourceRegistry()
+        self.logger = logger or logging.getLogger("fnmusic_sources")
+        # 测试可注入（MockTransport）；生产用默认的 base_url 客户端
+        self._http_factory = http_factory
+        self._builtin: dict[str, SourceBackend] = {}
+        self._plugins: dict[str, tuple[str, str, HttpSourceBackend]] = {}
+        self._verified: dict[str, float] = {}
+        self._down: dict[str, float] = {}
+
+    # ---- 登记（应用主体启动时登记内置适配器）-----------------------------
+    def register_builtin(self, backend: SourceBackend) -> None:
+        self._builtin[backend.id] = backend
+
+    def known_ids(self) -> tuple[str, ...]:
+        """可被选中的音源：内置 + 清单合规的已安装插件（损坏的插件不算）。"""
+        return tuple(self._builtin) + tuple(
+            source_id for source_id, entry in self.registry.entries().items()
+            if entry.manifest is not None)
+
+    # ---- 启用判定 --------------------------------------------------------
+    def enabled_ids(self) -> tuple[str, ...]:
+        return enabled_ids(self.conf, set(self.known_ids()))
+
+    def primary_id(self) -> str:
+        ids = self.enabled_ids()
+        return ids[0] if ids else ""
+
+    def is_enabled(self, source_id: str) -> bool:
+        source_id = canonical_source_id(source_id)
+        return bool(source_id) and source_id in self.enabled_ids()
+
+    def any_enabled(self, capability: str) -> bool:
+        """任一启用中的音源声明了该能力。"""
+        return any(self.has(source_id, capability) for source_id in self.enabled_ids())
+
+    def has(self, source_id: str, capability: str, op: str | None = None) -> bool:
+        backend = self.backend(source_id)
+        return backend is not None and (
+            backend.implements(capability, op) if not backend.remote
+            else backend.has(capability))
+
+    def enabled_for(self, capability: str) -> list[SourceBackend]:
+        """启用中且声明了该能力的后端（单选语义下通常 0 或 1 个）。"""
+        found: list[SourceBackend] = []
+        for source_id in self.enabled_ids():
+            backend = self.backend(source_id)
+            if backend is not None and backend.has(capability):
+                found.append(backend)
+        return found
+
+    # ---- 后端解析 --------------------------------------------------------
+    @property
+    def plugin_url(self) -> str:
+        return str(self.conf.get("source_plugin_url") or DEFAULT_PLUGIN_URL).rstrip("/")
+
+    def backend(self, source_id: str) -> SourceBackend | None:
+        """启用中的音源 → 后端；未启用 / 未知 / 插件未安装返回 None。"""
+        source_id = canonical_source_id(source_id)
+        if not source_id or source_id not in self.enabled_ids():
+            return None
+        backend = self._builtin.get(source_id)
+        if backend is not None:
+            return backend
+        entry = self.registry.get(source_id)
+        if entry is None or entry.kind != KIND_PLUGIN or entry.manifest is None:
+            return None
+        url = self.plugin_url
+        cached = self._plugins.get(source_id)
+        fingerprint = f"{entry.manifest.version}:{entry.installed_at}"
+        if cached is not None and cached[0] == url and cached[1] == fingerprint:
+            return cached[2]
+        if cached is not None:
+            self._retire(source_id)
+        client = SourceClient(url, http=self._http_factory(url) if self._http_factory else None)
+        backend = HttpSourceBackend(entry.manifest, client)
+        self._plugins[source_id] = (url, fingerprint, backend)
+        return backend
+
+    def _retire(self, source_id: str) -> None:
+        self._plugins.pop(source_id, None)
+        self._verified.pop(source_id, None)
+        self._down.pop(source_id, None)
+
+    def forget_plugins(self) -> None:
+        for source_id in list(self._plugins):
+            self._retire(source_id)
+
+    def slot_occupied_by(self, source_id: str) -> bool:
+        """插件槽位上是否已有别的音源在跑（同一时刻只能运行一个第三方音源进程）。"""
+        return any(other != source_id for other in self._plugins)
+
+    async def aclose(self) -> None:
+        for _, _, backend in self._plugins.values():
+            await backend.client.aclose()
+        self.forget_plugins()
+
+    # ---- 调用 ------------------------------------------------------------
+    async def ensure_ready(self, backend: SourceBackend) -> None:
+        """第三方音源：确认插件槽位上跑的正是它（/source/v1/manifest 的 id 一致）。"""
+        if not backend.remote:
+            return
+        now = time.monotonic()
+        verified = self._verified.get(backend.id, 0.0)
+        if now - verified < _IDENTITY_TTL_S:
+            return
+        down_until = self._down.get(backend.id, 0.0)
+        if down_until > now:
+            raise SourceError("upstream_unavailable", "音乐源进程未就绪", status_code=503)
+        try:
+            reported = await backend.client.manifest()
+            reported_id = canonical_source_id(reported.get("id"))
+            if reported_id != backend.id:
+                raise SourceError(
+                    "upstream_unavailable",
+                    "音乐源进程尚未启动完毕或槽位被其他音源占用", status_code=503)
+            self._verified[backend.id] = now
+        except SourceError:
+            self._down[backend.id] = now + _IDENTITY_DOWN_S
+            raise
+
+    async def call(self, backend: SourceBackend, capability: str, op: str | None = None,
+                   /, **args: Any) -> Any:
+        """统一调用入口：身份校验 + 异常归一 + 脱敏诊断日志。"""
+        if not backend.has(capability):
+            raise UnsupportedCapability(capability, op)
+        await self.ensure_ready(backend)
+        started = time.monotonic()
+        try:
+            result = await backend.invoke(capability, op, **args)
+        except SourceError as exc:
+            self._diag("source_call", backend.id, capability, op, exc.code,
+                       ms=int((time.monotonic() - started) * 1000))
+            raise
+        except Exception as exc:  # noqa: BLE001 - 第三方进程的任何异常都不得击穿宿主
+            error = SourceError("upstream_unavailable", type(exc).__name__,
+                                capability=capability, op=op or "")
+            self._diag("source_call", backend.id, capability, op, error.code,
+                       ms=int((time.monotonic() - started) * 1000))
+            raise error from exc
+        self._diag("source_call", backend.id, capability, op, "ok",
+                   ms=int((time.monotonic() - started) * 1000))
+        return result
+
+    def _diag(self, event: str, source_id: str, capability: str, op: str | None,
+              code: str, **fields: Any) -> None:
+        self.logger.info("%s source=%s capability=%s op=%s code=%s %s", event, source_id,
+                         capability, op or "-", code,
+                         " ".join(f"{key}={value}" for key, value in fields.items()))
+
+
+__all__ = ["SourceGateway", "SourceError", "UnsupportedCapability", "enabled_ids", "LEGACY_CONF_KEYS"]

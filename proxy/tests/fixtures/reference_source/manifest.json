@@ -1,0 +1,21 @@
+{
+  "specVersion": 1,
+  "id": "reference",
+  "name": "参考音乐源（测试夹具）",
+  "version": "0.1.0",
+  "description": "宿主一致性测试用的最小实现：覆盖 storable 两种取值、直链与中继两种交付模型、统一错误码。",
+  "runtime": {"kind": "python", "entry": "reference_source.app:app"},
+  "capabilities": ["search", "track", "stream", "lyric", "catalog", "platforms"],
+  "qualities": [
+    {"quality": "standard", "storable": true},
+    {"quality": "higher", "storable": true},
+    {"quality": "exhigh", "storable": true},
+    {"quality": "lossless", "storable": true},
+    {"quality": "hires", "storable": false}
+  ],
+  "streamModes": ["url", "relay"],
+  "pagination": true,
+  "settings": [
+    {"key": "PLUGIN_REFERENCE_HINT", "kind": "str", "default": "", "label": "示例设置", "reload": "process"}
+  ]
+}
