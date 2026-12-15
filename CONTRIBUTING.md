@@ -17,7 +17,8 @@
 每次 push 前本地跑一遍全量检查（与 CI `.github/workflows/ci.yml` 一致）：
 
 ```bash
-python3 -m py_compile proxy/app.py proxy/recommend.py proxy/env_merge.py
+python3 -m py_compile proxy/app.py proxy/recommend.py proxy/env_merge.py proxy/source_plugins.py \
+  proxy/music_source/*.py proxy/music_source/builtin/*.py container/run_source_plugin.py
 while IFS= read -r -d '' script; do bash -n "$script"; done < <(git ls-files -z '*.sh')
 python3 -m pytest   # 单条命令跑全部测试（proxy + 各音源服务），见 pytest.ini
 ```
@@ -39,3 +40,16 @@ python3 tests/integration/source_smoke.py --base-url http://127.0.0.1:8773 --key
 该命令逐源低频搜索并解析一条结果，输出带时间戳的脱敏报告，不打印直链、不上传配置，也不把有限探活当作完整播放证明。公共第三方故障不进入确定性 PR 门禁。完整时长、解码和实际音质仍需使用获得授权的音频做独立验收。
 
 Default music source is [musicdl](https://github.com/CharlesPikachu/musicdl) wrapped by `musicdl-service/`.
+
+## 音乐源插件
+
+第三方音乐源遵循 [音乐源实现规范 v1](docs/MUSIC_SOURCE_SPEC.md)（常量对照在 `proxy/music_source/spec.py`），
+经 `sourcectl.sh install` 安装到 `sources-data/music-sources/<id>/`，以独立进程通过 loopback `/source/v1`
+线协议与宿主通信，宿主不导入插件代码。实现示例见
+[javycoder/fnmusic-qqmusic-source](https://github.com/javycoder/fnmusic-qqmusic-source)（仅供演示）。
+
+- 内置三源（`proxy/music_source/builtin/`）是进程内适配器，只封装既有服务，不重写上游逻辑；
+- 代理侧只经 `SourceGateway`（`proxy/music_source/gateway.py`）调用音源能力，不新增按音源 id 的分支；
+- 清单档位与每条取流结果都要如实申报 `storable`（是否支持储存）；落盘决策全部在应用主体；
+- 提交前用一致性检查脚本核对运行中的音乐源：
+  `python3 tools/check_source_contract.py --base-url <地址> --manifest <manifest.json>`。

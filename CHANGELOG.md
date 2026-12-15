@@ -5,6 +5,14 @@
 
 ## [Unreleased]
 
+### 新增
+- 音乐源改为插件化：新增[音乐源实现规范 v1](docs/MUSIC_SOURCE_SPEC.md)，约定 `manifest.json` 清单、`/source/v1` 线协议（`search` / `track` / `stream` / `lyric` / `catalog` / `account` 等能力）、统一错误码与安装位置；应用主体只经抽象层调用音乐源，内置的 musicdl、网易云、洛雪作为内置插件遵循同一规范，原有行为不变。
+- 音乐源接口新增「是否支持储存」（`storable`）：原厂加密格式等不可存的流照常播放，但不会边听边存、写入播放缓存或登记曲库；APP 下载与收藏自动下载只在可存档位中选择，歌词/封面自动下载随音频跳过。内置三源原有可存行为不变。
+- 支持安装第三方音乐源插件：`sudo ./sourcectl.sh install <zip | 目录 | URL>`、`uninstall <id> [--purge]`、`list`、`info <id>`（原生部署加 `--native`）。安装不自动启用，装后在管理页「音乐源（单选）」出现对应卡片，卸载后自动隐藏，无需重启；卸载当前音源时自动停用，内置三源不可卸载。
+- 管理页「音乐源」改由注册表动态生成，插件可声明自己的设置项（`PLUGIN_*` 写入 `.env`）；文案「音乐源（三选一）」改为「音乐源（单选）」。
+- 新增 `FNMUSIC_SOURCE` 作为当前音乐源（单选）的权威配置键，三个旧开关继续可读兼容；新增第三方音乐源插件槽位 `127.0.0.1:8776`（容器内 8006）。
+- 新增第三方音乐源示例仓库 [javycoder/fnmusic-qqmusic-source](https://github.com/javycoder/fnmusic-qqmusic-source)（QQ 音乐，基于 qqmusic-api-python；仅供演示，只提供明文档位，权益跟随登录账号，不请求也不解密任何加密格式）。
+
 ## [3.4.1] - 2026-12-17
 
 本版本为正式版本。
@@ -32,6 +40,7 @@
 - 大模型请求超时覆盖整次调用；网关报错时不再把可能含凭据的响应正文写入日志或带回测试结果。
 
 ### 安装与维护
+- 第三方音乐源的安装、卸载与扫码登录说明见 [安装指南](docs/INSTALL.md#third-party-source)。
 - 三种安装包的区别见 [我该选择哪一个安装包？](https://github.com/javycoder/fnos_music_ext/blob/main/docs/INSTALL.md#which-fpk)。
 - 通用安装包的现场构建提速：静态 FFmpeg 优先从国内 CDN 下载，支持慢源切换和断点续传；续传校验失败会从头重试该镜像，全部源失败仍可回退发行版 FFmpeg。FFmpeg 和 Node 的下载物通过校验后可复用 Docker 构建缓存。也可通过 `FNMUSIC_FFMPEG_MIRRORS` 自行指定 FFmpeg 镜像。
 - 管理页仍可检查更新并提供下载入口；未验证自动安装能力时，请下载对应 FPK，回飞牛应用中心手动升级。
