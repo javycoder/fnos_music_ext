@@ -298,6 +298,10 @@ COPY --chown=appuser:appuser webui-service/static/ /srv/webui-service/static/
 # webui/lxmusic/musicbox 复用 proxy 模块（.env 安全合并 + 统一日志 fnlog），必须随镜像分发
 COPY --chown=appuser:appuser proxy/__init__.py proxy/direct_play.py proxy/env_merge.py proxy/fnlog.py proxy/llm_usage.py proxy/media_url.py proxy/netease_legacy.py proxy/playback_cache_policy.py proxy/publicplaylists.py proxy/quality_policy.py proxy/userstorage.py proxy/version.py /srv/proxy/
 COPY --chown=appuser:appuser VERSION RELEASE_CHANNEL /srv/
+# 音乐源抽象层（服务与 WebUI 共用）+ 插件安装命令 + 插件槽位启动器
+COPY --chown=appuser:appuser proxy/music_source/ /srv/proxy/music_source/
+COPY --chown=appuser:appuser proxy/source_plugins.py /srv/proxy/
+COPY --chown=appuser:appuser container/run_source_plugin.py /srv/container/
 RUN chmod 0644 /srv/VERSION /srv/RELEASE_CHANNEL \
     && find /srv -type f \( -name "*.py" -o -name "*.cjs" \) -exec chmod 0644 {} + \
     && mkdir -p /repo \
@@ -311,7 +315,7 @@ RUN chmod 0755 /usr/local/bin/env_flag.sh /usr/local/bin/entrypoint.sh /usr/loca
     && chmod 0644 /etc/supervisor/supervisord.conf
 
 USER appuser
-EXPOSE 8001 8002 8003 8004
+EXPOSE 8001 8002 8003 8004 8006
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
     CMD ["/usr/local/bin/healthcheck.sh"]

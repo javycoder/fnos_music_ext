@@ -81,36 +81,52 @@ check_lx_http() {
     return 0
 }
 
-check musicdl FNMUSIC_MUSICDL_ENABLED
-check netease FNMUSIC_NETEASE_ENABLED
-# 网易云歌单常驻（issue #38）：musicbox 非当前音源但常驻开启时应常驻运行。
-# 只捕捉崩溃循环（FATAL/BACKOFF）；webui 对账的主动停止（如未登录回收）属
-# 正常态，不算失败——避免 cookie 失效期间容器长期 unhealthy。
-if [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" != "true" ] \
-   && [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \
-   && [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ]; then
+# 当前音源为已安装的第三方插件：检查插件槽位进程与 /healthz（其余内置音源不要求运行）
+PLUGIN_SOURCE_ID="$(grep -E "^[[:space:]]*(export[[:space:]]+)?FNMUSIC_SOURCE=" "$ENV_FILE" 2>/dev/null \n    | tail -n1 | cut -d= -f2- | sed -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
+PLUGIN_ACTIVE="false"
+case "$PLUGIN_SOURCE_ID" in
+    ""|musicdl|netease|musicbox|lxmusic|lx) ;;
+    *) [ -d "${SOURCES_DATA_DIR:-/data}/music-sources/${PLUGIN_SOURCE_ID}" ] && PLUGIN_ACTIVE="true" ;;
+esac
+if [ "$PLUGIN_ACTIVE" = "true" ]; then
     checked=$((checked + 1))
-    _mb_state="$(supervisorctl -c "$SUP_CONF" status netease 2>/dev/null || supervisorctl -c "$SUP_CONF" status musicbox 2>/dev/null || true)"
-    case "$_mb_state" in
-        *FATAL*|*BACKOFF*)
-            echo "[healthcheck] netease 常驻进程崩溃循环（FATAL/BACKOFF）" >&2
-            fail=1
-            ;;
-    esac
-fi
-if [ "$(env_flag FNMUSIC_LX_ENABLED)" = "true" ]; then
-    checked=$((checked + 1))
-    if ! running lxserver; then
-        echo "[healthcheck] lxserver 应运行但状态异常" >&2
+    if ! running source-plugin; then
+        echo "[healthcheck] source-plugin 应运行但状态异常" >&2
         fail=1
-    elif ! check_lx_http lxserver "$LX_SERVER_HEALTH_URL"; then
+    elif ! check_lx_http source-plugin "${FNMUSIC_PLUGIN_HEALTH_URL:-http://127.0.0.1:8006/healthz}"; then
         fail=1
     fi
-    if ! running lxmusic; then
-        echo "[healthcheck] lxmusic 应运行但状态异常" >&2
-        fail=1
-    elif ! check_lx_http lxmusic "$LX_MUSIC_HEALTH_URL"; then
-        fail=1
+fi
+if [ "$PLUGIN_ACTIVE" != "true" ]; then
+    check musicdl FNMUSIC_MUSICDL_ENABLED
+    check netease FNMUSIC_NETEASE_ENABLED
+    # 网易云歌单常驻（issue #38）：musicbox 非当前音源但常驻开启时应常驻运行。
+    # 只捕捉崩溃循环（FATAL/BACKOFF）；webui 对账的主动停止（如未登录回收）属
+    # 正常态，不算失败——避免 cookie 失效期间容器长期 unhealthy。
+    if [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" != "true" ] \n       && [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \n       && [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ]; then
+        checked=$((checked + 1))
+        _mb_state="$(supervisorctl -c "$SUP_CONF" status netease 2>/dev/null || supervisorctl -c "$SUP_CONF" status musicbox 2>/dev/null || true)"
+        case "$_mb_state" in
+            *FATAL*|*BACKOFF*)
+                echo "[healthcheck] netease 常驻进程崩溃循环（FATAL/BACKOFF）" >&2
+                fail=1
+                ;;
+        esac
+    fi
+    if [ "$(env_flag FNMUSIC_LX_ENABLED)" = "true" ]; then
+        checked=$((checked + 1))
+        if ! running lxserver; then
+            echo "[healthcheck] lxserver 应运行但状态异常" >&2
+            fail=1
+        elif ! check_lx_http lxserver "$LX_SERVER_HEALTH_URL"; then
+            fail=1
+        fi
+        if ! running lxmusic; then
+            echo "[healthcheck] lxmusic 应运行但状态异常" >&2
+            fail=1
+        elif ! check_lx_http lxmusic "$LX_MUSIC_HEALTH_URL"; then
+            fail=1
+        fi
     fi
 fi
 check webui FNMUSIC_WEBUI_ENABLED

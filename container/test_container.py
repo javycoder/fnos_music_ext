@@ -28,7 +28,8 @@ def supervisord_conf():
 def test_supervisord_programs_all_autostart_false(supervisord_conf):
     programs = sorted(s for s in supervisord_conf.sections() if s.startswith("program:"))
     assert programs == [
-        "program:lxmusic", "program:lxserver", "program:musicdl", "program:netease", "program:webui",
+        "program:lxmusic", "program:lxserver", "program:musicdl", "program:netease",
+        "program:source-plugin", "program:webui",
     ]
     for section in programs:
         assert supervisord_conf.get(section, "autostart") == "false"
@@ -52,6 +53,7 @@ def test_supervisord_ports_and_directories(supervisord_conf):
         "musicdl": ("8001", "/srv/musicdl-service"),
         "lxmusic": ("8003", "/srv/lxmusic-service"),
         "webui": ("8004", "/srv/webui-service"),
+        "source-plugin": ("8006", "/srv/container"),
     }
     for prog, (port, directory) in expected.items():
         section = f"program:{prog}"
@@ -257,6 +259,78 @@ def test_entrypoint_starts_selected_programs(entrypoint_env, env_text, expected)
     assert entrypoint_env(env_text) == expected
 
 
+def _entrypoint_with_env(tmp_path, env_text, extra_env):
+    log = tmp_path / "ctl.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir(exist_ok=True)
+    FakeSupervisor(fake_bin, log)
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_text, encoding="utf-8")
+    log.write_text("", encoding="utf-8")
+    return _run_entrypoint(fake_bin, env_file, log, tmp_path, extra_env=extra_env)
+
+
+def test_entrypoint_plugin_source_starts_slot(tmp_path):
+    """权威键指向已安装的第三方音源：只拉起插件槽位，内置音源进程不启动。"""
+    data = tmp_path / "data"
+    (data / "music-sources" / "qqmusic").mkdir(parents=True)
+    calls = _entrypoint_with_env(
+        tmp_path,
+        "FNMUSIC_SOURCE=qqmusic\nFNMUSIC_MUSICDL_ENABLED=true\nFNMUSIC_WEBUI_ENABLED=false\n",
+        {"SOURCES_DATA_DIR": str(data)})
+    assert calls == ["start source-plugin"]
+
+
+def test_entrypoint_authoritative_source_beats_legacy_flags(tmp_path):
+    calls = _entrypoint_with_env(
+        tmp_path, "FNMUSIC_SOURCE=netease\nFNMUSIC_MUSICDL_ENABLED=true\nFNMUSIC_WEBUI_ENABLED=false\n", {})
+    assert calls == ["start netease"]
+
+
+def test_entrypoint_unknown_plugin_source_starts_nothing(tmp_path):
+    calls = _entrypoint_with_env(
+        tmp_path, "FNMUSIC_SOURCE=ghost\nFNMUSIC_WEBUI_ENABLED=false\n",
+        {"SOURCES_DATA_DIR": str(tmp_path / "data")})
+    assert calls == []
+
+
+def test_healthcheck_plugin_source_requires_slot(tmp_path):
+    """第三方音源启用时：健康检查看 source-plugin 进程与 8006 健康端点，旧内置开关不要求。"""
+    log = tmp_path / "ctl.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    ctl = fake_bin / "supervisorctl"
+    ctl.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{log}"\n'
+        'case "$1" in pid) exit 0 ;; esac\n'
+        'case " $* " in *" status source-plugin "*) echo "source-plugin RUNNING pid 1" ;; esac\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ctl.chmod(0o755)
+    data = tmp_path / "data"
+    (data / "music-sources" / "qqmusic").mkdir(parents=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text("FNMUSIC_SOURCE=qqmusic\nFNMUSIC_LX_ENABLED=true\n", encoding="utf-8")
+    curl = fake_bin / "curl"
+    curl.write_text("#!/bin/sh\nprintf 200\n", encoding="utf-8")
+    curl.chmod(0o755)
+    env = {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "ENV_FLAG_LIB": str(CONTAINER_DIR / "env_flag.sh"),
+        "SUPERVISOR_CONF": "/nonexistent/supervisord.conf",
+        "FNMUSIC_ENV_FILE": str(env_file),
+        "SOURCES_DATA_DIR": str(data),
+    }
+    proc = subprocess.run(["sh", str(CONTAINER_DIR / "healthcheck.sh")],
+                          capture_output=True, text=True, timeout=30, env=env)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    calls = log.read_text(encoding="utf-8")
+    assert "status source-plugin" in calls
+    assert "status lxmusic" not in calls
+
+
 # ---------------------------------------------------------------- 网易云歌单常驻
 
 def _seed_musicbox_cookie(tmp_path) -> None:
@@ -352,6 +426,7 @@ def test_compose_single_service_layout():
         "127.0.0.1:8770:8002",
         "127.0.0.1:8772:8003",
         "127.0.0.1:8774:8004",
+        "127.0.0.1:8776:8006",
     ])
     raw = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     assert "0.0.0.0:8770" not in raw
@@ -713,10 +788,16 @@ def test_dockerfile_copies_proxy_modules_imported_by_services():
                 pending.add(dependency)
 
     for module_name in sorted(required):
-        module = f"proxy/{module_name}.py"
         origin = origins.get(module_name, "Dockerfile COPY")
-        assert module in copied, f"{origin} 依赖 {module}，Dockerfile 需 COPY 进镜像"
-        assert f"!{module}" in ignore, f"{origin} 依赖 {module}，.dockerignore 需放行构建上下文"
+        if (REPO_ROOT / "proxy" / f"{module_name}.py").is_file():
+            module = f"proxy/{module_name}.py"
+            assert module in copied, f"{origin} 依赖 {module}，Dockerfile 需 COPY 进镜像"
+            assert f"!{module}" in ignore, f"{origin} 依赖 {module}，.dockerignore 需放行构建上下文"
+            continue
+        # 子包按目录放行（proxy/<pkg>/ 与 proxy/<pkg>/** 都放行才算完整）
+        package = f"proxy/{module_name}/"
+        assert package in copied, f"{origin} 依赖子包 {package}，Dockerfile 需 COPY 进镜像"
+        assert f"!{package}" in ignore and f"!{package}**" in ignore,             f"{origin} 依赖子包 {package}，.dockerignore 需放行目录与其中文件"
 
 
 def test_entrypoint_creates_log_root_before_supervisord(tmp_path):

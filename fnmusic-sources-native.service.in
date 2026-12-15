@@ -20,6 +20,7 @@ Environment="FNMUSIC_ENV_FILE=@REPO@/.env"
 Environment="DATA_PATH=@DATA@/lxserver"
 Environment="LXSERVER_META_DATA_DIR=@DATA@/lxserver-meta"
 Environment="LX_DATA_DIR=@DATA@/lxmusic"
+Environment="SOURCES_DATA_DIR=@DATA@"
 Environment="FNMUSIC_LOG_DIR=@REPO@/logs"
 ExecStart=/bin/bash "@REPO@/container/entrypoint.sh"
 TimeoutStartSec=75
