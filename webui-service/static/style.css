@@ -382,6 +382,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 
 /* -------------------------------------------------- 音乐源选择 */
 .provider-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.provider-cards-extra { display: contents; }
 .provider-card {
   position: relative; display: block; background: var(--card);
   border: 1.5px solid var(--line); border-radius: var(--radius);
