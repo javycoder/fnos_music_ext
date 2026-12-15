@@ -6,6 +6,8 @@ validate_manifest 校验（builtin=True 仅放行保留 id 与 runtime.kind=buil
 """
 from __future__ import annotations
 
+from typing import Any
+
 from ..manifest import Manifest, validate_manifest
 
 # 内置三源今天交付的每一条流都是明文音频，全部如实申报为可存储（storable=true）：
@@ -73,6 +75,13 @@ _LXMUSIC = {
 
 _CACHE: dict[str, Manifest] | None = None
 
+# 清单 runtime.entry 指向的适配器类；测试经 adapter_entry() 逐条核对两者一致
+_ADAPTERS = {
+    "musicdl": "proxy.music_source.builtin.musicdl:MusicdlBackend",
+    "netease": "proxy.music_source.builtin.netease:NeteaseBackend",
+    "lxmusic": "proxy.music_source.builtin.lxmusic:LxmusicBackend",
+}
+
 
 def builtin_manifests() -> dict[str, Manifest]:
     """id → 清单（已校验）。导入期即校验：内置清单不合规属于构建错误。"""
@@ -83,4 +92,23 @@ def builtin_manifests() -> dict[str, Manifest]:
     return dict(_CACHE)
 
 
-__all__ = ["builtin_manifests"]
+def builtin_backends(host: Any) -> list[Any]:
+    """按清单实例化三个内置适配器（顺序同 builtin_manifests）。host 是应用主体的
+    晚绑定通道：适配器经它调用既有的取数函数。"""
+    from .lxmusic import LxmusicBackend
+    from .musicdl import MusicdlBackend
+    from .netease import NeteaseBackend
+
+    classes: dict[str, type] = {
+        "musicdl": MusicdlBackend, "netease": NeteaseBackend, "lxmusic": LxmusicBackend,
+    }
+    return [classes[source_id](manifest, host)
+            for source_id, manifest in builtin_manifests().items()]
+
+
+def adapter_entry(source_id: str) -> str:
+    """适配器实际的限定名（测试据此核对清单 runtime.entry 没有写偏）。"""
+    return _ADAPTERS[source_id]
+
+
+__all__ = ["builtin_manifests", "builtin_backends", "adapter_entry"]

@@ -17,11 +17,15 @@ from .client import SourceClient
 from .errors import ManifestError, SourceError, UnsupportedCapability
 from .gateway import SourceGateway, enabled_ids
 from .manifest import Manifest, load_manifest, validate_manifest
-from .models import Lyrics, SearchPage, StreamLocator, StreamResult, item_from_wire, track_to_wire
+from .models import (
+    Lyrics, SearchPage, StreamLocator, StreamResult, item_from_wire, merge_track, stub_info,
+    track_to_wire,
+)
 from .registry import (
     KIND_BUILTIN, KIND_PLUGIN, SourceEntry, SourceRegistry, data_dir, plugin_dir, plugin_root,
     plugin_state_dir,
 )
+from .stream import is_storable
 
 __version__ = "1"
 
@@ -29,7 +33,8 @@ __all__ = [
     "HttpSourceBackend", "SourceBackend", "SourceClient", "ManifestError", "SourceError",
     "UnsupportedCapability", "SourceGateway", "enabled_ids", "Manifest", "load_manifest",
     "validate_manifest", "Lyrics", "SearchPage", "StreamLocator", "StreamResult",
-    "item_from_wire", "track_to_wire", "KIND_BUILTIN", "KIND_PLUGIN", "SourceEntry",
+    "item_from_wire", "merge_track", "stub_info", "track_to_wire", "is_storable",
+    "KIND_BUILTIN", "KIND_PLUGIN", "SourceEntry",
     "SourceRegistry", "data_dir", "plugin_dir", "plugin_root", "plugin_state_dir",
     "builtin_manifests",
 ]
