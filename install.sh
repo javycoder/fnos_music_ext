@@ -1345,6 +1345,16 @@ ENV_DESIRED="$(mktemp)"
     echo "FNMUSIC_RECOMMEND_DIR='$(dotenv_escape "${BASE_DIR}/recommend_cache")'"
     echo "FNMUSIC_MUSICDL_ENABLED='${MUSICDL_FLAG}'"
     echo "FNMUSIC_NETEASE_ENABLED='${MUSICBOX_FLAG}'"
+    if [ "${ENABLE_MUSICDL}" -eq 1 ]; then
+        FNMUSIC_SOURCE_NEW="musicdl"
+    elif [ "${ENABLE_MUSICBOX}" -eq 1 ]; then
+        FNMUSIC_SOURCE_NEW="netease"
+    elif [ "${ENABLE_LX}" -eq 1 ]; then
+        FNMUSIC_SOURCE_NEW="lxmusic"
+    else
+        FNMUSIC_SOURCE_NEW=""
+    fi
+    echo "FNMUSIC_SOURCE='${FNMUSIC_SOURCE_NEW}'"
     echo "FNMUSIC_NETEASE_DIRECT_PLAY='false'"
     echo "FNMUSIC_MUSICDL_DIRECT_PLAY='false'"
     echo "FNMUSIC_LX_DIRECT_PLAY='false'"
@@ -1406,9 +1416,17 @@ ENV_DESIRED="$(mktemp)"
 # 例外：覆盖安装且存量 .env 已有音源配置（KEEP_SOURCES_FROM_ENV=1）时，三开关不进
 # explicit——env 合并按"非 explicit 键保留已有值"处理，音源选择以用户存量为准，
 # 向导默认值只影响全新安装。
-ENV_EXPLICIT="FNMUSIC_MUSICDL_ENABLED,FNMUSIC_NETEASE_ENABLED,FNMUSIC_LX_ENABLED,FNMUSIC_WEBUI_ENABLED,FNMUSIC_VERSION,FNMUSIC_DEPLOY_MODE,FNMUSIC_SEARCH_PROBE"
+ENV_EXPLICIT="FNMUSIC_MUSICDL_ENABLED,FNMUSIC_NETEASE_ENABLED,FNMUSIC_LX_ENABLED,FNMUSIC_SOURCE,FNMUSIC_WEBUI_ENABLED,FNMUSIC_VERSION,FNMUSIC_DEPLOY_MODE,FNMUSIC_SEARCH_PROBE"
 if [ "${KEEP_SOURCES_FROM_ENV:-0}" -eq 1 ]; then
     ENV_EXPLICIT="FNMUSIC_WEBUI_ENABLED,FNMUSIC_VERSION,FNMUSIC_DEPLOY_MODE,FNMUSIC_SEARCH_PROBE"
+fi
+# 存量可能是第三方音乐源（FNMUSIC_SOURCE=<已安装插件 id>，三个旧开关全 false）：
+# 升级/重装时新生成的空值不覆盖已有权威键（env_merge 对非 explicit 键保留旧值），
+# 以免装一次就把当前第三方音源静默停用。
+if [ -z "${FNMUSIC_SOURCE_NEW}" ]; then
+    case ",${ENV_EXPLICIT}," in
+        *,FNMUSIC_SOURCE,*) ENV_EXPLICIT="$(printf '%s' "${ENV_EXPLICIT}" | sed -e 's/^FNMUSIC_SOURCE,//' -e 's/,FNMUSIC_SOURCE,/,/' -e 's/,FNMUSIC_SOURCE$//' -e 's/^FNMUSIC_SOURCE$//')" ;;
+    esac
 fi
 if [ "${INTERNAL_TOKEN_GENERATED}" -eq 1 ]; then
     ENV_EXPLICIT="${ENV_EXPLICIT},FNMUSIC_INTERNAL_TOKEN"
