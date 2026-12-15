@@ -89,6 +89,13 @@ try:
     from .fnlog import env_snapshot_lines, purge_stale, redact, setup_logging, write_env_snapshot
     from .fscheck import probe_dir_writable as _probe_dir_writable
     from .version import get_version
+    from .music_source import UnsupportedCapability
+    from .music_source import builtin as source_builtin
+    from .music_source.errors import SourceError
+    from .music_source.gateway import SourceGateway
+    from .music_source.models import SearchPage, stub_info
+    from .music_source.spec import canonical_source_id
+    from .music_source.stream import StreamRequest, is_storable, open_stream
 except ImportError:  # uvicorn --app-dir proxy
     import recommend as dailyrec  # type: ignore
     from direct_play import DirectMediaTarget, DirectTargetBindings, FileTargetBindings  # type: ignore
@@ -121,6 +128,13 @@ except ImportError:  # uvicorn --app-dir proxy
     from fnlog import env_snapshot_lines, purge_stale, redact, setup_logging, write_env_snapshot  # type: ignore
     from fscheck import probe_dir_writable as _probe_dir_writable  # type: ignore
     from version import get_version  # type: ignore
+    from music_source import UnsupportedCapability  # type: ignore
+    from music_source import builtin as source_builtin  # type: ignore
+    from music_source.errors import SourceError  # type: ignore
+    from music_source.gateway import SourceGateway  # type: ignore
+    from music_source.models import SearchPage, stub_info  # type: ignore
+    from music_source.spec import canonical_source_id  # type: ignore
+    from music_source.stream import StreamRequest, is_storable, open_stream  # type: ignore
 
 logger = logging.getLogger("fnmusic_proxy")
 _SEARCH_DIAG_ID: ContextVar[str] = ContextVar("search_diagnostic_id", default="-")
@@ -259,6 +273,11 @@ CONF = {
     "musicdl_enabled": os.environ.get("FNMUSIC_MUSICDL_ENABLED", "false").strip().lower() in ("true", "1", "yes"),
     "netease_enabled": os.environ.get("FNMUSIC_NETEASE_ENABLED", "false").strip().lower() in ("true", "1", "yes"),
     "lx_enabled": os.environ.get("FNMUSIC_LX_ENABLED", "false").strip().lower() in ("true", "1", "yes"),
+    # 当前启用的音乐源（单选，权威键）：内置三源或已安装的第三方音乐源 id。
+    # 未配置时沿用上面三个旧开关（存量部署兼容），管理页保存时两者保持一致。
+    "source": canonical_source_id(os.environ.get("FNMUSIC_SOURCE")) or "",
+    # 第三方音乐源进程（插件槽位）的地址；仅宿主回环可达
+    "source_plugin_url": os.environ.get("FNMUSIC_SOURCE_PLUGIN_URL", "http://127.0.0.1:8776"),
     "netease_direct_play": os.environ.get("FNMUSIC_NETEASE_DIRECT_PLAY", "false").strip().lower() in ("true", "1", "yes", "on"),
     "musicdl_direct_play": os.environ.get("FNMUSIC_MUSICDL_DIRECT_PLAY", "false").strip().lower() in ("true", "1", "yes", "on"),
     # 实验开关：新版 musicdl 官方聚合搜索。代理只按它清搜索缓存，不改请求目标。
@@ -721,6 +740,8 @@ def _set_search_cache(keyword: str, entry: dict) -> None:
 # 新选音源立即生效。储存目录两键（FNMUSIC_TEE_SAVE_DIR/FNMUSIC_CACHE_DIR）
 # 已白名单化热重载；其余路径/端口类配置不在白名单，仍需重启。
 _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
+    "FNMUSIC_SOURCE": ("source", "source"),
+    "FNMUSIC_SOURCE_PLUGIN_URL": ("source_plugin_url", "str"),
     "FNMUSIC_MUSICDL_ENABLED": ("musicdl_enabled", "bool"),
     "FNMUSIC_NETEASE_ENABLED": ("netease_enabled", "bool"),
     "FNMUSIC_LX_ENABLED": ("lx_enabled", "bool"),
@@ -826,6 +847,13 @@ def _env_watch_parse(raw: str, kind: str):
     if kind == "netease_playlist_guids":
         return _netease_recipient_guids_from_config(raw)
     raw = str(raw or "").strip()
+    if kind == "source":
+        # 空 = 清除权威键（回退旧开关）；写得不合法（拼写错误、没安装的第三方音源）
+        # 保留上一有效值
+        if not raw:
+            return ""
+        selected = canonical_source_id(raw)
+        return selected if selected in SOURCE_GATEWAY.known_ids() else None
     if kind == "direct_bool":
         return raw.lower() in ("true", "1", "yes", "on")
     if kind == "strict_bool_default_true":
@@ -1049,6 +1077,13 @@ def _apply_env_hot_reload(env_path: "str | None" = None) -> list[str]:
             # API keys and runtime budgets are not stored in CONF. They still
             # need to reach the reload handler, even in an otherwise unchanged save.
             changed.append(env_key)
+    if {"source", "netease_enabled", "musicdl_enabled", "lx_enabled"} & set(changed):
+        # 换源后三个旧开关跟随权威键（手改旧开关也不例外：权威键在，它说了算）；
+        # 它们的变化同样要传到下面的失效处理
+        changed += [key for key in SOURCE_GATEWAY.sync_legacy_flags() if key not in changed]
+    if {"source", "source_plugin_url"} & set(changed):
+        # 已缓存的第三方后端全部作废（音源可能已换、槽位地址可能已变）
+        SOURCE_GATEWAY.forget_plugins()
     try:
         playback_policy = pbc_policy.parse_playback_cache_policy(kv)
     except ValueError as exc:
@@ -1117,10 +1152,10 @@ def _env_watch_stat(path: "str | None" = None):
 # 音源集合相关的 CONF 键：任一变化意味着推荐缓存里的旧源曲目可能不可播（issue #22）
 # issue #75：洛雪解析身份相关配置（音质/音源/开关）。任一变化都让在途解析与钉链
 # 失效，避免旧音质配置的解析结果写回新配置下的首播。
-_LX_CONFIG_KEYS = {"lx_enabled", "lx_quality", "play_quality", "quality_mode", "lx_sources", "lx_source_url", "lx_source_list"}
+_LX_CONFIG_KEYS = {"lx_enabled", "source", "lx_quality", "play_quality", "quality_mode", "lx_sources", "lx_source_url", "lx_source_list"}
 _DL_CONFIG_KEYS = {
     "play_quality", "download_quality", "quality_mode", "dl_quality",
-    "netease_quality", "lx_quality", "lx_enabled", "netease_enabled", "musicdl_enabled",
+    "netease_quality", "lx_quality", "lx_enabled", "netease_enabled", "musicdl_enabled", "source",
     "online_sources", "lx_sources", "lx_source_url", "lx_source_list",
 }
 
@@ -1159,7 +1194,7 @@ def effective_download_quality_conf() -> str:
     }
     return qp.effective_download_quality(values)
 _SOURCE_CONF_KEYS = {
-    "musicdl_enabled", "netease_enabled", "lx_enabled", "online_sources", "lx_sources",
+    "musicdl_enabled", "netease_enabled", "lx_enabled", "source", "online_sources", "lx_sources",
     "lx_source_url", "lx_source_list",
 }
 _DIRECT_PLAY_CONF_KEYS = {
@@ -1495,7 +1530,9 @@ async def _env_watch_loop() -> None:
 
 
 def _source_config() -> dict:
-    return {k: v for k, v in CONF.items() if k.endswith(("_enabled", "_url", "_limit", "_quality", "_sources")) or k == "online_sources"}
+    return {k: v for k, v in CONF.items()
+            if k.endswith(("_enabled", "_url", "_limit", "_quality", "_sources"))
+            or k in ("online_sources", "source")}
 
 
 def _search_scope(request: Request) -> str:
@@ -1516,23 +1553,10 @@ def _netease_runtime_usable() -> bool:
 
 
 def _source_enabled(guid: str) -> bool:
+    """这条在线 GUID 的音源此刻是否可用：开关、子平台白名单、常驻模式都由音源自己判定。"""
     source = source_from_online_guid(guid)
-    if source == "netease":
-        if not _netease_runtime_usable():
-            return False
-    elif not CONF.get({"lx": "lx_enabled"}.get(source, "musicdl_enabled")):
-        return False
-    if source == "lx":
-        # lx 平台白名单（online:lx:<platform>:<id>）；未配置 = 跟随 lx 服务全部已启用平台
-        selected = CONF.get("lx_sources") or []
-        if selected:
-            parts = guid.split(":")
-            return len(parts) >= 4 and parts[2] in selected
-        return True
-    if source != "netease" and CONF.get("online_sources"):
-        selected = {name.strip().lower().removesuffix("musicclient") for name in str(CONF["online_sources"]).split(",")}
-        return source.lower() in selected
-    return True
+    backend = SOURCE_GATEWAY.backend_for_source(source)
+    return backend is not None and backend.accepts(guid, CONF, source)
 
 
 ONLINE_TRIAL_MARKERS = (
@@ -3554,38 +3578,31 @@ async def cache_lyrics_from_musicdl(musicdl_client: httpx.AsyncClient, guid: str
 
 
 async def resolve_online_lyric(request: Request, guid: str) -> str:
-    """本地 .lrc 优先；没有再向源站要，拿到就落盘。"""
+    """本地 .lrc 优先；没有再向音乐源要，拿到就落盘。
+
+    有独立取词实现的音源问一次即定；其余音源（洛雪、musicdl）取详情接口里
+    内嵌的歌词。"""
     cached = read_lyric_cache(guid)
     if cached:
         return cached
 
     if not _source_enabled(guid):
         return ""
-    src = source_from_online_guid(guid)
-    if src == "netease":
-        netease_client = get_netease_client(request.app)
-        raw_song_id = song_id_from_online_guid(guid)
-        song_id = raw_song_id.split(":")[-1]
-        try:
-            r = await netease_client.get(f"/api/v1/song/{song_id}/lyric", timeout=10.0)
-            if r.status_code == 200:
-                res_data = r.json()
-                if isinstance(res_data, dict) and res_data.get("ok") is not False:
-                    l_data = res_data.get("data")
-                    if isinstance(l_data, dict):
-                        lyric_text = str(l_data.get("lyric") or "").strip()
-                        if lyric_text:
-                            info = await _online_info(request, guid)
-                            await asyncio.to_thread(write_lyric_cache,
-                                guid,
-                                lyric_text,
-                                title=str((info or {}).get("title") or ""),
-                                artist=str((info or {}).get("artist") or ""),
-                            )
-                            return lyric_text
-        except Exception as e:
-            logger.warning("netease lyric fetch failed for %s: %s", guid, e)
+    backend = SOURCE_GATEWAY.backend_for_source(source_from_online_guid(guid))
+    if backend is None:
         return ""
+    if backend.implements("lyric"):
+        item, _ = _retained_track(request, guid)
+        text = await SOURCE_GATEWAY.lyric(backend, request, item or _stub_track(backend, guid))
+        if text:
+            info = await _online_info(request, guid, include_lyric=False)
+            await asyncio.to_thread(write_lyric_cache,
+                guid,
+                text,
+                title=str((info or {}).get("title") or ""),
+                artist=str((info or {}).get("artist") or ""),
+            )
+        return text
 
     data = await _online_info(request, guid)
     text = str((data or {}).get("lyric") or "").strip()
@@ -5918,19 +5935,20 @@ def build_lyric_list_payload(guid: str, lyric_text: str) -> dict:
 
 
 def stub_online_info(guid: str) -> dict:
+    return stub_info(source_from_online_guid(guid), song_id_from_online_guid(guid))
+
+
+def _backend_track_id(backend, guid: str) -> str:
+    """音乐源后端眼中的曲目 id：在线 GUID 去掉 online:<源>: 前缀。洛雪等源段的
+    条目 id 自带一层源前缀（lx:kg:…），对第三方音源要再去掉。"""
     song_id = song_id_from_online_guid(guid)
-    return {
-        "id": song_id,
-        "source": source_from_online_guid(guid),
-        "title": "",
-        "artist": "",
-        "album": "",
-        "duration_s": 0,
-        "ext": "mp3",
-        "file_size": 0,
-        "cover_url": "",
-        "lyric": "",
-    }
+    prefix = f"{backend.id}:"
+    return song_id[len(prefix):] if song_id.startswith(prefix) else song_id
+
+
+def _stub_track(backend, guid: str) -> dict:
+    """宿主没持有这条曲目的条目时给音乐源的空壳条目（只有 id 靠得住）。"""
+    return {**stub_online_info(guid), "id": _backend_track_id(backend, guid), "source": backend.id}
 
 
 def build_metadata_payload(guid: str, data: dict | None) -> dict:
@@ -7248,6 +7266,26 @@ async def lifespan(fastapi_app: FastAPI):
 app = FastAPI(title="fnmusic-ext", lifespan=lifespan)
 
 
+class _SourceHost:
+    """内置音源适配器访问宿主既有取数函数的唯一通道：调用时按名解析，测试猴补丁照常生效。"""
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return globals()[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+# 应用主体调用音乐源的唯一入口：内置三源在进程内登记，第三方按安装位置自动发现
+_SOURCE_HOST = _SourceHost()
+SOURCE_GATEWAY = SourceGateway(CONF)
+for _backend in source_builtin.builtin_backends(_SOURCE_HOST):
+    SOURCE_GATEWAY.register_builtin(_backend)
+del _backend
+# 启动即对齐：权威键指向已登记音源时，三个旧开关与它保持一致
+SOURCE_GATEWAY.sync_legacy_flags()
+
+
 async def _proxy_diagnostic_status() -> dict:
     """只通过私有维护 socket 提供；核对实际官方入口，而非仅看进程存活。"""
     async def target():
@@ -7592,6 +7630,12 @@ async def search_track(request: Request):
     return JSONResponse(content=disguise_client_json(merged), status_code=upstream_resp.status_code, headers=resp_headers)
 
 
+async def _search_source(backend: Any, request: Request, keyword: str) -> Any:
+    """向一个音乐源后端取搜索首页。返回 SearchPage；被同用户新词取代时返回哨兵。"""
+    return await SOURCE_GATEWAY.call(backend, "search", request=request, query=keyword,
+                                     limit=CONF["online_limit"])
+
+
 async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None:
     scope = entry.get("credentials") or _credential_scope(request)
     if _user_search_stale(entry, scope):
@@ -7606,19 +7650,10 @@ async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None
         entry["ts"] = 0
         return
     token = _FETCH_SCOPE.set(scope)
-    factories = []
-    factory_names = {}
-    if CONF.get("netease_enabled"):
-        factories.append(lambda: fetch_netease_search(get_netease_client(request.app), keyword, CONF["netease_search_limit"]))
-        factory_names[factories[-1]] = "netease"
-    if CONF.get("musicdl_enabled"):
-        factories.append(lambda: fetch_musicdl_search(get_musicdl_client(request.app), keyword, CONF["online_limit"]))
-        factory_names[factories[-1]] = "musicdl"
-    if CONF.get("lx_enabled"):
-        factories.append(lambda: fetch_lx_search(get_lx_client(request.app), keyword, CONF["lx_search_limit"]))
-        factory_names[factories[-1]] = "lxmusic"
-    tasks = [asyncio.create_task(factory()) for factory in factories]
-    task_factory = dict(zip(tasks, factories))
+    # 扇出对象是「启用中且声明 search 能力」的音乐源后端；应用主体不出现具体音源
+    backends = SOURCE_GATEWAY.enabled_for("search")
+    tasks = [asyncio.create_task(_search_source(backend, request, keyword)) for backend in backends]
+    task_backend = dict(zip(tasks, backends))
     task_started = {task: time.monotonic() for task in tasks}
     pending = set(tasks)
     partial = False
@@ -7645,13 +7680,14 @@ async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None
                     entry["items"] = []
                     results[task] = []
                     continue
-                hard_failure = data is None or bool(getattr(data, "partial", False)) or (isinstance(data, dict) and bool(data.get("errors") or data.get("ok") is False))
+                # 空页且非部分失败 = 确实没有；partial（含整源失败）不可当完整结果
+                items = list(data.items) if isinstance(data, SearchPage) else []
+                hard_failure = not isinstance(data, SearchPage) or data.partial
                 partial |= hard_failure
                 if hard_failure:
-                    failed.append(task_factory[task])
-                items = data.get("items", []) if isinstance(data, dict) else (data or [])
+                    failed.append(task_backend[task])
                 fn_diag(logger, "search_source", id=_SEARCH_DIAG_ID.get(),
-                        source=factory_names[task_factory[task]], count=len(items),
+                        source=task_backend[task].id, count=len(items),
                         partial=hard_failure, retry=retries,
                         ms=int((time.monotonic() - task_started[task]) * 1000))
                 results[task] = items
@@ -7669,8 +7705,8 @@ async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None
                     await asyncio.sleep(delay)
                     if _user_search_stale(entry, scope) or entry.get("abandoned"):
                         break
-                    new_tasks = [asyncio.create_task(factory()) for factory in failed]
-                    task_factory.update(zip(new_tasks, failed))
+                    new_tasks = [asyncio.create_task(_search_source(backend, request, keyword)) for backend in failed]
+                    task_backend.update(zip(new_tasks, failed))
                     task_started.update((task, time.monotonic()) for task in new_tasks)
                     tasks.extend(new_tasks)
                     pending = set(new_tasks)
@@ -7724,14 +7760,12 @@ def _online_window(entry: dict, page: int, size: int, local_total: int) -> list[
 
 
 def _deep_sources_available(entry: dict) -> bool:
-    """深分页是否还有可取的源：启用且未取尽，且未达 max_pages 封顶。"""
+    """深分页是否还有可取的源：声明了分页、启用且未取尽，且未达 max_pages 封顶。"""
     if int(entry.get("deep_round") or 1) >= max(1, int(CONF.get("search_deep_max_pages") or 10)):
         return False
     exhausted = entry.get("exhausted") or set()
-    for name in ("netease", "lx"):
-        if CONF.get(f"{name}_enabled") and name not in exhausted:
-            return True
-    return False
+    return any(backend.manifest.pagination and backend.id not in exhausted
+               for backend in SOURCE_GATEWAY.enabled_for("search"))
 
 
 async def _extend_search(request: Request, keyword: str, entry: dict) -> None:
@@ -7746,37 +7780,40 @@ async def _extend_search(request: Request, keyword: str, entry: dict) -> None:
     round_no = int(entry.get("deep_round") or 1)
     if _user_search_stale(entry, scope):
         return
+    paginated = [backend for backend in SOURCE_GATEWAY.enabled_for("search")
+                 if backend.manifest.pagination]
     if round_no >= max(1, int(CONF.get("search_deep_max_pages") or 10)):
-        entry.setdefault("exhausted", set()).update({"netease", "lx"})
+        entry.setdefault("exhausted", set()).update(backend.id for backend in paginated)
         return
     token = _FETCH_SCOPE.set(scope)
     try:
-        fetches: list[tuple[str, Any]] = []
+        fetches: list[tuple[Any, Any]] = []
         exhausted = entry.setdefault("exhausted", set())
         cursors = entry.setdefault("deep_cursors", {})
         seen_ids = entry.setdefault("source_seen_ids", {})
 
-        if CONF.get("netease_enabled") and "netease" not in exhausted:
-            limit = int(CONF["netease_search_limit"])
-            n_cursor = cursors.get("netease", 1)
-            fetches.append(("netease", _netease_search_request(
-                get_netease_client(request.app), keyword, limit, offset=n_cursor * limit)))
-        if CONF.get("lx_enabled") and "lx" not in exhausted:
-            lx_cursor = cursors.get("lx", 1)
-            fetches.append(("lx", _lx_search_request(
-                get_lx_client(request.app), keyword, CONF["lx_search_limit"], None, scope, page=lx_cursor + 1)))
+        for backend in paginated:
+            if backend.id in exhausted:
+                continue
+            # 每个音源一个独立游标：已成功取到第 cursor 页，下一页 = cursor + 1
+            page = int(cursors.get(backend.id, 1)) + 1
+            limit = int(CONF["online_limit"])
+            offset = {"offset": (page - 1) * limit} if backend.remote else {}
+            fetches.append((backend, SOURCE_GATEWAY.call(
+                backend, "search", request=request, query=keyword, limit=limit, page=page, **offset)))
         if not fetches:
             return
         results = await asyncio.gather(*[coro for _, coro in fetches], return_exceptions=True)
         if _user_search_stale(entry, scope):
             return
         merged = list(entry["items"])
-        for (name, _), result in zip(fetches, results):
+        for (backend, _), result in zip(fetches, results):
+            name = backend.id
             if isinstance(result, BaseException) or result is None:
                 # 瞬时失败不判取尽，下一轮重试当前游标
                 logger.warning("deep page fetch %s failed: %s", name, result)
                 continue
-            items = result if isinstance(result, list) else []
+            items = list(result.items) if isinstance(result, SearchPage) else []
             if not items:
                 exhausted.add(name)
                 continue
@@ -7791,11 +7828,14 @@ async def _extend_search(request: Request, keyword: str, entry: dict) -> None:
 
             # 该源成功获取新数据，推进该源的独立游标
             cursors[name] = cursors.get(name, 1) + 1
+            # 音源明确告知没有下一页：不必再翻
+            if result.has_more is False:
+                exhausted.add(name)
 
             merged = deduplicate_online_items(merged + items)[:2000]
 
         if len(merged) >= 2000:
-            exhausted.update({"netease", "lx"})
+            exhausted.update(backend.id for backend in paginated)
         entry["items"] = merged
         entry["deep_round"] = round_no + 1
         entry["accessed"] = time.time()
@@ -9179,7 +9219,9 @@ def stream_tee_response(
             tee_enabled = bool(CONF.get("tee_save_enabled"))
             if tee_enabled and CONF.get("tee_save_by_user"):
                 user_task = asyncio.create_task(_resolve_storage_user(trigger_headers))
-            if full_resource:
+            # 音乐源申报不可存的流（原厂加密格式：可播不可存）不落任何盘：不写边听
+            # 边存的暂存件，也就没有滚动缓存、入库转正、续传交接与歌词封面自动下载
+            if full_resource and is_storable(resp):
                 try:
                     directory = ((staged_dir() if (use_staged_save() or CONF.get("tee_save_by_user"))
                                   else tee_save_dir())
@@ -9372,27 +9414,26 @@ async def _recover_source(request: Request, guid: str, entry: dict | None) -> bo
         return False
     entry[recovery_key] = time.monotonic()
     keyword = entry.get("keyword", "")
+    backend = SOURCE_GATEWAY.backend_for_source(source)
+    if backend is None:
+        return False
+    parts = guid.split(":")
+    # 按目标 GUID 的平台段精确重搜，对齐 musicdl 按引擎重搜的行为；条目以平台名
+    # 为源段的音源（musicdl）取源段本身
+    platforms = ([parts[2]] if len(parts) >= 4
+                 else ([source] if backend.wildcard_sources else None))
     token = _FETCH_SCOPE.set(_credential_scope(request) + ":play")
     try:
-        if source == "netease":
-            coro = fetch_netease_search(get_netease_client(request.app), keyword, CONF["netease_search_limit"])
-        elif source == "lx":
-            # 按目标 GUID 的平台精确重搜（GUID 第 3 段），对齐 musicdl 分支按引擎重搜的行为
-            parts = guid.split(":")
-            coro = fetch_lx_search(get_lx_client(request.app), keyword, CONF["lx_search_limit"],
-                                   sources=[parts[2]] if len(parts) >= 4 else None)
-        else:
-            selected = [name.strip() for name in str(CONF.get("online_sources") or "").split(",")
-                        if name.strip().lower().removesuffix("musicclient") == source.lower()]
-            coro = fetch_musicdl_search(get_musicdl_client(request.app), keyword, CONF["online_limit"],
-                                       ",".join(selected) or source)
         try:
-            result = await asyncio.wait_for(coro, timeout=3.0)
+            result = await asyncio.wait_for(
+                SOURCE_GATEWAY.call(backend, "search", request=request, query=keyword,
+                                    limit=CONF["online_limit"], platforms=platforms),
+                timeout=3.0)
         except Exception:
             return False
         if result is _SUPERSEDED or not result:
             return False
-        items = result.get("items", []) if isinstance(result, dict) else result
+        items = list(result.items) if isinstance(result, SearchPage) else result
         if not isinstance(items, list):
             return False
         return any(online_guid_from_item(item) == guid for item in items)
@@ -9404,222 +9445,44 @@ class DeadOnlineMedia(RuntimeError):
     """A resolved LX URL returned a definite unusable HTTP body."""
 
 
+# 要落盘的后台保存（整轨下载、续传）取流前置 True：取流只在可存储档位里选。
+# 经上下文传递而不是加参数，是为了保持 _open_online_stream 的调用形状不变
+_REQUIRE_STORABLE: ContextVar[bool] = ContextVar("fnmusic_require_storable", default=False)
+
+
 async def _open_online_stream(request: Request, guid: str, range_header: str | None,
                               force_mp3: bool = False, fresh_url: bool = False, refresh: bool = False,
                               quality_override: str | None = None, purpose: str = "playback",
                               generation: int | None = None, include_quality: bool = False):
     """Resolve and read first bytes before committing HTTP headers to the client.
 
+    解析、钉链失效与死链信号都在音乐源后端里（proxy/music_source），这里只准备
+    请求上下文并保持历史的返回形状。与改造前一致：不在这里判可用性，调用方先过
+    _source_enabled。
     fresh_url：lx 直链解析旁路 lxmusic 成功缓存强制刷新（仅重试路径使用）。
-    refresh：网易钉住直链弃钉强制重解析（仅重试路径使用）。"""
-    source = source_from_online_guid(guid)
+    refresh：网易钉住直链弃钉强制重解析（仅重试路径使用）。
+    这条流是否允许落盘随响应带出（is_storable(resp)）；下载用途与带
+    _REQUIRE_STORABLE 的后台保存只在可存储档位里取，没有可存档位返回 None。"""
+    backend = SOURCE_GATEWAY.backend_for_source(source_from_online_guid(guid))
+    if backend is None:
+        return None
     info, _ = _retained_track(request, guid)
-    if source == "netease" and info is None:
-        info = _online_meta_get(guid)
     headers = {"Accept-Encoding": "identity"}
     if range_header:
         headers["Range"] = range_header
-    via_musicdl = False
-    owned = None
-    resp = None
-    ext = None
-    actual_quality = "unknown"
-    netease_download_quality = None
-    netease_download_generation = None
-    lx_pin_key = None
     try:
-        if source in ("netease", "lx"):
-            # issue #55：元数据快路径与取链解析并行发起（此前解析完再串行等
-            # 0.75s），成功路径省一整段 info 快路径耗时；解析失败则取消不悬挂
-            info_task = asyncio.ensure_future(_fetch_online_info(request, guid, include_lyric=False)) if info is None else None
-            try:
-                if source == "netease":
-                    song_id = song_id_from_online_guid(guid).split(":")[-1]
-                    max_q = "exhigh" if ((force_mp3 or _lossless_is_blacklisted(guid)) and not range_header) else None
-                    if purpose == "download":
-                        netease_download_quality = qp.normalize_quality(
-                            quality_override or effective_play_quality_conf(), default=None)
-                        netease_download_generation = (
-                            _DL_CONFIG_GENERATION if generation is None else int(generation))
-                        selected = await _resolve_netease_download_media(
-                            get_netease_client(request.app), song_id,
-                            netease_download_quality,
-                            purpose=purpose, generation=netease_download_generation,
-                        )
-                        if not selected:
-                            return None
-                        url = selected["url"]
-                        ext = selected.get("ext")
-                        actual_quality = selected.get("actual_quality") or "unknown"
-                    else:
-                        if max_q:
-                            fn_diag(logger, "lossless_downgrade", guid=guid, path="stream_open", tier="mp3")
-                        url = await resolve_netease_url(get_netease_client(request.app), song_id,
-                                                        refresh=refresh or bool(max_q), max_quality=max_q)
-                    if not url:
-                        return None
-                    headers["User-Agent"] = _MEDIA_UA_PC
-                else:
-                    song_id = song_id_from_online_guid(guid)
-                    if purpose != "download" and _lx_fresh_cooldown_active(song_id) and not _lx_url_pin_valid(song_id):
-                        return None
-                    max_q = "high" if (purpose != "download" and (force_mp3 or _lossless_is_blacklisted(guid)) and not range_header) else None
-                    target = _lx_target_quality(
-                        max_q, quality_override if purpose == "download" else None)
-                    lx_pin_key = _lx_url_cache_key(
-                        song_id, target, purpose,
-                        generation if purpose == "download" else None, max_q)
-                    if max_q:
-                        fn_diag(logger, "lossless_downgrade", guid=guid, path="stream_open", tier="mp3")
-                    resolved = await resolve_lx_url_shared(
-                        get_lx_client(request.app), song_id, fresh=fresh_url,
-                        meta=_online_meta_for_request(request, guid), max_quality=max_q,
-                        quality_override=quality_override if purpose == "download" else None,
-                        purpose=purpose, generation=generation if purpose == "download" else None,
-                    )
-                    if not resolved:
-                        return None
-                    url = resolved["url"]
-                    ext = resolved.get("ext")
-                    actual_quality = _netease_quality_evidence(resolved)
-                    headers.update(_lx_media_headers(resolved))
-                if info_task is not None:
-                    if source == "netease":
-                        if info_task.done() and not info_task.cancelled():
-                            try:
-                                info = info_task.result()
-                            except Exception as exc:
-                                logger.info("online info unavailable for %s: %s", guid, type(exc).__name__)
-                    else:
-                        try:
-                            info = await asyncio.wait_for(info_task, timeout=0.75)
-                        except Exception as exc:
-                            logger.info("online info fast-path missed for %s: %s", guid, type(exc).__name__)
-            finally:
-                if info_task is not None and not info_task.done():
-                    info_task.cancel()
-            if source == "netease" and purpose != "download":
-                # 下载已携带独立解析的格式，不能被同曲播放钉链的另一表示覆盖。
-                # issue IKS5FW：扩展名以取链钉链携带的实际交付格式（type/level）
-                # 为准；目录启发式（info.ext 按 has_sq/has_hr 推 flac）只作兜底
-                # ——无损无权限降档交付 mp3 时，按目录命名 .flac 同样是错标。
-                resolve_ext = str(_netease_pin_media(song_id).get("ext") or "").lower()
-                ext = resolve_ext or ext
-            ext = ext or (info or {}).get("ext")
-            # Read timeout must tolerate CDN throttling mid-file: a flat 10s
-            # timeout kills long pauses between chunks and surfaces as playback
-            # stuck at ~70-80% of the track.
-            owned = httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0),
-                follow_redirects=True,
-            )
-            client = owned
-            req = client.build_request("GET", url, headers=headers)
-        else:
-            client = get_musicdl_client(request.app)
-            via_musicdl = True
-            params = {"id": song_id_from_online_guid(guid), "proxy": "true"}
-            # musicdl 只声明 mp3 强制降档能力；七档低目标再由本地真实编码率处理。
-            target_q = qp.normalize_quality(quality_override) if quality_override else None
-            if purpose == "download" and target_q in ("standard", "higher", "exhigh"):
-                params["quality"] = "mp3"
-                actual_quality = _netease_quality_evidence(info or {})
-            # 损坏无损流的播放回退仍只影响当前播放请求。
-            elif purpose != "download" and (force_mp3 or _lossless_is_blacklisted(guid)) and not range_header:
-                params["quality"] = "mp3"
-            req = client.build_request("GET", "/stream", params=params, headers=headers)
-        try:
-            resp = await client.send(req, stream=True)
-            if source == "netease":
-                fn_diag(logger, "netease_cdn", guid=guid, status=resp.status_code, refresh=refresh)
-                if resp.status_code >= 500 or resp.status_code in (408, 429):
-                    resp.raise_for_status()
-            content_type = resp.headers.get("content-type", "").lower()
-            if (resp.status_code not in (200, 206)
-                    or any(x in content_type for x in ("text/", "json"))
-                    or resp.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity")):
-                # Reject servers ignoring identity: decoded bytes cannot use encoded
-                # Content-Length/Range offsets, and must not enter the audio cache.
-                if source == "netease":
-                    # 只清理触发失败的用途，下载请求不得失效播放钉链。
-                    if purpose == "download" and netease_download_quality is not None:
-                        _netease_download_cache_drop(
-                            song_id, netease_download_quality, purpose,
-                            netease_download_generation or 0, "cdn_unavailable")
-                    else:
-                        _netease_url_pin_drop(
-                            song_id, reason=f"cdn_status_{resp.status_code}_or_non_audio")
-                elif source == "lx":
-                    _lx_url_pin_drop(lx_pin_key or song_id, reason=f"cdn_status_{resp.status_code}_or_non_audio")
-                    # issue #54：fresh 强刷出的直链也打不开，冷却窗内不再重复重解析
-                    if fresh_url:
-                        _lx_fresh_cooldown_mark(lx_pin_key or song_id)
-                    if purpose == "playback" and (resp.status_code in (401, 403, 404, 410)
-                            or any(x in content_type for x in ("text/", "json"))):
-                        raise DeadOnlineMedia("cdn_unavailable")
-                return None
-            chunks = resp.aiter_bytes()
-            first = await anext(chunks, b"")
-        except Exception as exc:
-            # 网易超时/临时服务错误保留钉链；显式无效 HTTP 响应与空流在下方定向清理。
-            if source == "lx" and not isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException)):
-                _lx_url_pin_drop(lx_pin_key or song_id, reason="cdn_error")
-                if fresh_url:
-                    _lx_fresh_cooldown_mark(lx_pin_key or song_id)
-            raise
-        if not first:
-            if source == "netease":
-                if purpose == "download" and netease_download_quality is not None:
-                    _netease_download_cache_drop(
-                        song_id, netease_download_quality, purpose,
-                        netease_download_generation or 0, "empty_stream")
-                else:
-                    _netease_url_pin_drop(song_id, reason="empty_stream")
-            elif source == "lx":
-                _lx_url_pin_drop(lx_pin_key or song_id, reason="empty_stream")
-                if fresh_url:
-                    _lx_fresh_cooldown_mark(lx_pin_key or song_id)
-                if purpose == "playback":
-                    raise DeadOnlineMedia("empty_stream")
-            return None
-        detected_ext = None
-        if source in ("netease", "lx") and not _nonzero_range(range_header):
-            # 字节零处的音频签名优先于取链格式和 CDN Content-Type。
-            # 非零 Range 的中间帧不能用于推断整个文件的容器。
-            detected_ext = _sniff_audio_ext(first)
-            ext = detected_ext or ext
-            if source == "lx" and ext and lx_pin_key in _LX_URL_PIN:
-                pin, expiry = _LX_URL_PIN[lx_pin_key]
-                _LX_URL_PIN[lx_pin_key] = ({**pin, "ext": ext}, expiry)
-            elif source == "netease" and purpose != "download" and song_id in _NETEASE_URL_PIN:
-                pin = _NETEASE_URL_PIN[song_id]
-                _NETEASE_URL_PIN[song_id] = (pin[0], pin[1], {**_netease_pin_media(song_id), "ext": ext})
-        # 仅 musicdl 通道会服务端透明降级（坏无损流→官方 mp3 档）：以实际
-        # content-type 为准修正扩展名，避免 mp3 字节按 .flac 命名入库。
-        # 网易/洛雪直链相反——上游会错报 audio/mpeg，扩展名以解析结果为准。
-        downgraded = purpose != "download" and (force_mp3 or _lossless_is_blacklisted(guid)) and not range_header
-        if ((via_musicdl or downgraded) and not detected_ext
-                and "audio/mpeg" in content_type and (not ext or ext in _LOSSLESS_EXTS)):
-            ext = "mp3"
-        elif downgraded and not detected_ext and (not ext or ext in _LOSSLESS_EXTS):
-            # NetEase returns a URL, not LX's resolved dict. The capped resolver
-            # has selected a lossy tier even if CDN headers retain stale metadata.
-            ext = (resolved.get("ext") or "mp3") if source == "lx" else "mp3"
-        ext = ext or ext_from_content_type(content_type)
-        if purpose == "download":
-            response_quality = resp.headers.get("x-actual-quality") or resp.headers.get("x-audio-quality")
-            if response_quality:
-                actual_quality = _netease_quality_evidence({"actual_quality": response_quality})
-        result = (resp, owned, ext, info, chunks, first)
-        if include_quality:
-            result = (*result, actual_quality or "unknown")
-        resp = owned = None  # transfer ownership to response iterator
-        return result
-    finally:
-        if resp:
-            await resp.aclose()
-        if owned:
-            await owned.aclose()
+        opened = await open_stream(backend, StreamRequest(
+            request=request, guid=guid, track_id=_backend_track_id(backend, guid), range_header=range_header,
+            force_mp3=force_mp3, fresh_url=fresh_url, refresh=refresh,
+            quality_override=quality_override, purpose=purpose, generation=generation,
+            info=info, host=_SOURCE_HOST, require_storable=_REQUIRE_STORABLE.get(), headers=headers))
+    except SourceError as exc:
+        # 音乐源给出的明确失败（无权益、档位不可用、进程未就绪…）：日志只记 code
+        fn_diag(logger, "source_stream", source=backend.id, code=exc.code)
+        return None
+    if opened is not None and not opened.storable:
+        fn_diag(logger, "stream_unstorable", source=backend.id, purpose=purpose)
+    return opened.as_tuple(include_quality=include_quality) if opened is not None else None
 
 
 _FULL_FETCH_COOLDOWN_S = 1800.0
@@ -9970,9 +9833,19 @@ def _direct_error(status: int, reason: str) -> JSONResponse:
     )
 
 
+def _plugin_backend(source: str):
+    """在线 GUID 的源段对应的第三方音源后端；内置音源或未登记的源段返回 None。"""
+    backend = SOURCE_GATEWAY.backend_for_source(source)
+    return backend if backend is not None and backend.remote else None
+
+
 async def _direct_redirect_response(request: Request, guid: str) -> Response | None:
     source = source_from_online_guid(guid)
     if not is_online_guid(guid) or not source:
+        return None
+    if _plugin_backend(source) is not None:
+        # 第三方音源不走直连：直连目标按内置音源各自的取链接口解析，第三方统一由代理中转
+        fn_diag(logger, "direct_bypassed", guid=guid, reason="plugin_source")
         return None
     provider = {"netease": "netease", "lx": "lx"}.get(source, "musicdl")
     scope = _direct_scope(request)
@@ -10204,11 +10077,18 @@ async def _full_fetch_download(guid: str, cred_headers: dict, force_mp3: bool = 
         if direct_target is not None:
             opened = await _open_direct_save(fake_request, guid, direct_target)
         else:
-            opened = await _open_online_stream(fake_request, guid, None, force_mp3=force_mp3,
-                                               fresh_url=fresh_url or force_mp3)
+            storable_token = _REQUIRE_STORABLE.set(True)
+            try:
+                opened = await _open_online_stream(fake_request, guid, None, force_mp3=force_mp3,
+                                                   fresh_url=fresh_url or force_mp3)
+            finally:
+                _REQUIRE_STORABLE.reset(storable_token)
         if not opened:
             raise RuntimeError("open failed")
         resp, owned, ext, info, chunks, first = opened
+        if not is_storable(resp):
+            # 不可存的流（原厂加密格式）绝不落盘：按失败处理，走既有冷却，不反复重试
+            raise RuntimeError("unstorable stream")
         expected = None
         length = resp.headers.get("content-length", "")
         if length.isdigit():
@@ -10509,10 +10389,21 @@ async def _resume_part_download(guid: str, part: str, written: int, expected: in
                                 user_guid: str = "", task_scope: str = "") -> bool:
     """Range 断点续拉剩余字节追加进 part；不可续传返回 False（调用方回退整轨重下）。"""
     fake_request = _synth_request(cred_headers)
-    opened = await _open_online_stream(fake_request, guid, f"bytes={written}-")
+    storable_token = _REQUIRE_STORABLE.set(True)
+    try:
+        opened = await _open_online_stream(fake_request, guid, f"bytes={written}-")
+    finally:
+        _REQUIRE_STORABLE.reset(storable_token)
     if not opened:
         return False
     resp, owned, stream_ext, info, chunks, first = opened
+    if not is_storable(resp):
+        # 续拉到的流不可存：part 不得再增长，交调用方按整轨重下处理
+        with anyio.CancelScope(shield=True):
+            await resp.aclose()
+            if owned:
+                await owned.aclose()
+        return False
     try:
         if resp.status_code != 206:
             # 源忽略 Range 返回 200：无法续传
@@ -11823,19 +11714,23 @@ async def stream_track(request: Request, subpath: str = ""):
     online_playback = (
         _active_online_playback(playback_key) if range_header is not None or request.method == "HEAD" else None
     )
+    # 第三方音源不走直连：直连绑定、续传身份校验与 302 都只属于内置音源
+    direct_play = _plugin_backend(source_from_online_guid(guid)) is None
     # 被「允许 HTTP」改走 NAS 中转的续传按「直连关闭」处理：不查直链绑定，也不因缺少
     # 续传记录返回 409，长时间暂停后的拖动进度与直连关闭时一致。
     policy_relay_range = (
         online_playback is None and _nonzero_range(range_header)
         and request.query_params.get("_ext_hls_stub") != "1"
         and _direct_policy_relayed(_direct_scope(request), guid))
-    if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+    if (direct_play and online_playback is None and _nonzero_range(range_header)
+            and request.query_params.get("_ext_hls_stub") != "1"
             and not policy_relay_range
             and _DIRECT_TARGET_BINDINGS.known(_direct_scope(request), guid)):
         return await _direct_redirect_response(request, guid)
     source = source_from_online_guid(guid)
     provider = source if source in ("netease", "lx") else "musicdl"
-    if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+    if (direct_play and online_playback is None and _nonzero_range(range_header)
+            and request.query_params.get("_ext_hls_stub") != "1"
             and not policy_relay_range
             and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
             and not _DIRECT_FILE_BINDINGS.matches(_direct_scope(request), guid)):
@@ -12001,8 +11896,10 @@ async def stream_track(request: Request, subpath: str = ""):
                     _remember_online_playback(playback_key, resp)
                 # Cache the selected source's bytes under its own GUID, never
                 # splice a failed stream or alias different encodings for seeks.
-                if not should_cache(range_header) and not _stream_cache_eligibility(resp)[0]:
+                if (not should_cache(range_header) and not _stream_cache_eligibility(resp)[0]
+                        and is_storable(resp)):
                     # 定长窗口客户端且当前响应非整轨：本响应过不了 tee 写盘门，注册后台整轨下载兜底
+                    # （不可存的流没有可兜底的东西）
                     _register_full_fetch(request, candidate)
                 localmatch.clear_served(guid)
                 return stream_tee_response(resp, candidate, range_header,
@@ -12029,6 +11926,31 @@ async def stream_track(request: Request, subpath: str = ""):
     return JSONResponse(content={"code": 404, "msg": "online source unavailable", "data": None}, status_code=404)
 
 
+async def _plugin_transcode_source(request: Request, guid: str, backend) -> "tuple[str | None, dict | None]":
+    """第三方音源的转码输入：与播放同一套取流解析得到的地址（音乐源的直链，或
+    音乐源服务上的中继路径）及它要求的请求头。不可存的流不转码——转码分片要
+    写盘，调用方回退原始文件。"""
+    item, _ = _retained_track(request, guid)
+    try:
+        prepared = await backend.prepare_stream(StreamRequest(
+            request=request, guid=guid, track_id=_backend_track_id(backend, guid),
+            info=item, host=_SOURCE_HOST))
+    except SourceError as exc:
+        fn_diag(logger, "source_stream", source=backend.id, code=exc.code)
+        return None, None
+    if prepared is None:
+        return None, None
+    if prepared.owned:
+        # 解析直链时建了专用客户端；这里只要地址，不拉字节
+        await prepared.client.aclose()
+    if not prepared.storable:
+        return None, None
+    # ffmpeg 自己协商压缩与分段；这里只要它带上音乐源要求的 Referer / UA / Cookie
+    headers = {key: value for key, value in prepared.request.headers.items()
+               if key.lower() not in ("accept-encoding", "range", "host")}
+    return str(prepared.request.url), headers or None
+
+
 async def _transcode_source(request: Request, guid: str) -> "tuple[str | None, dict | None]":
     """转码输入源：已落库/已缓存文件优先（源关了也能转），其次在线直链。"""
     cached = find_cache_file(guid, playback=True)
@@ -12037,6 +11959,9 @@ async def _transcode_source(request: Request, guid: str) -> "tuple[str | None, d
     if not _source_enabled(guid):
         return None, None
     source = source_from_online_guid(guid)
+    plugin = _plugin_backend(source)
+    if plugin is not None:
+        return await _plugin_transcode_source(request, guid, plugin)
     try:
         if source == "netease":
             max_q = "exhigh" if _lossless_is_blacklisted(guid) else None
@@ -12560,6 +12485,12 @@ async def _dl_produce(task: dict, cred_headers: dict) -> None:
             return
         if not _source_enabled(guid):
             raise RuntimeError("online source unavailable")
+        backend = SOURCE_GATEWAY.backend_for_source(source_from_online_guid(guid))
+        if backend is not None and not backend.manifest.storable_qualities:
+            # 这个音源没有任何可存储的档位（全部是原厂加密格式）：可播不可存，
+            # 下载明确失败，不去取流
+            fn_diag(logger, "download_unstorable", source=backend.id, quality=target_q)
+            raise RuntimeError("online source unavailable")
 
         # 任务独立路径不与播放 GUID 缓存共享；每个 prepare 也有固定文件身份。
         opened = await _open_online_stream(
@@ -12569,6 +12500,10 @@ async def _dl_produce(task: dict, cred_headers: dict) -> None:
         if not opened:
             raise RuntimeError("online source unavailable")
         resp, owned, ext, info, chunks, first, source_quality = opened
+        if not is_storable(resp):
+            # 下载用途只在可存储档位里取；拿到仍不可存的流说明音源自相矛盾，不落盘
+            fn_diag(logger, "download_unstorable", source=backend.id if backend else "-", quality=target_q)
+            raise RuntimeError("online source unavailable")
         source_quality = str(source_quality or "unknown")
         try:
             source_quality = qp.normalize_quality(source_quality, default=None)
@@ -12819,150 +12754,16 @@ async def _online_info(request: Request, guid: str, include_lyric: bool = True) 
 
 
 async def _fetch_online_info(request: Request, guid: str, include_lyric: bool = True) -> dict | None:
-    src = source_from_online_guid(guid)
-    if src == "netease":
-        netease_client = get_netease_client(request.app)
-        musicbox_client = netease_client
-        raw_song_id = song_id_from_online_guid(guid)
-        song_id = raw_song_id.split(":")[-1]
-        try:
-            r = await netease_client.get(f"/api/v1/song/{song_id}/info", timeout=10.0)
-            if r.status_code == 200:
-                res_data = r.json()
-                if isinstance(res_data, dict) and res_data.get("ok") is not False:
-                    data = res_data.get("data")
-                    if isinstance(data, dict):
-                        name = str(data.get("name") or "")
-                        ar = data.get("ar") or []
-                        ar_names = []
-                        if isinstance(ar, list):
-                            for x in ar:
-                                if isinstance(x, dict) and x.get("name"):
-                                    ar_names.append(str(x["name"]))
-                                elif isinstance(x, str):
-                                    ar_names.append(x)
-                        artist = " / ".join(ar_names)
-                        al = data.get("al") or {}
-                        album_name = str(al.get("name") or "") if isinstance(al, dict) else ""
-                        cover_url = str(al.get("picUrl") or "") if isinstance(al, dict) else ""
-                        dt = data.get("dt") or 0
-                        duration_s = float(dt) / 1000.0 if dt else 0.0
-                        # issue #116：格式与大小必须来自同一份「本次会下载的表示」，
-                        # 此前「有无损就报 flac」却优先取 sq 的字节数，下载档为
-                        # 有损时两者都对不上。
-                        privilege = data.get("privilege")
-                        try:
-                            maxbr = (int((privilege or {}).get("maxbr") or 0)
-                                     if isinstance(privilege, dict) else 0)
-                        except (TypeError, ValueError, OverflowError):
-                            maxbr = 0
-                        qualities = _netease_raw_qualities(data)
-                        delivery = _netease_catalog_delivery({
-                            "qualities": qualities,
-                            "maxbr": maxbr,
-                        })
-                        if delivery is not None:
-                            ext, file_size = delivery
-                        elif qualities:
-                            # 声明档位均不可用时，不用 SQ/HR 标记重新推断格式。
-                            ext, file_size = "", 0
-                        else:
-                            # 详情没有档位对象（旧形态）：退回「有无损即 flac」，大小未知
-                            ext = "flac" if (data.get("sq") or data.get("hr")) else "mp3"
-                            file_size = 0
+    """向这条曲目所属的音乐源取在线详情。
 
-                        lyric_text = ""
-                        if include_lyric:
-                            try:
-                                lr = await netease_client.get(f"/api/v1/song/{song_id}/lyric", timeout=10.0)
-                                if lr.status_code == 200:
-                                    l_res = lr.json()
-                                    if isinstance(l_res, dict) and l_res.get("ok") is not False:
-                                        l_data = l_res.get("data")
-                                        if isinstance(l_data, dict):
-                                            lyric_text = str(l_data.get("lyric") or "").strip()
-                            except Exception as l_err:
-                                logger.warning("netease lyric fetch in _online_info failed for %s: %s", guid, l_err)
-
-                        return {
-                            "id": f"netease:{song_id}",
-                            "source": "netease",
-                            "title": name,
-                            "artist": artist,
-                            "album": album_name,
-                            "cover_url": cover_url,
-                            "duration_s": duration_s,
-                            "ext": ext,
-                            "file_size": file_size,
-                            "lyric": lyric_text,
-                        }
-        except Exception as e:
-            logger.warning("musicbox /info failed for %s: %s", guid, e)
+    归一化在音源一侧（proxy/music_source：内置适配器沿用各自既有的详情接口，
+    第三方音源由 track / lyric 能力拼出）；进程外音源的身份校验与异常归一在网关里。
+    """
+    backend = SOURCE_GATEWAY.backend_for_source(source_from_online_guid(guid))
+    if backend is None:
         return None
-
-    if src == "lx":
-        lx_client = get_lx_client(request.app)
-        song_id = song_id_from_online_guid(guid)
-        try:
-            r = await lx_client.get("/api/v1/track/info", params={"id": song_id}, timeout=10.0)
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, dict) and data.get("ok") is not False:
-                    inner = data.get("data")
-                    if isinstance(inner, dict):
-                        lyric_text = str(inner.get("lyric") or "").strip()
-                        if not lyric_text and include_lyric:
-                            try:
-                                lr = await lx_client.get(
-                                    "/api/v1/track/lyric", params={"id": song_id}, timeout=10.0
-                                )
-                                if lr.status_code == 200:
-                                    l_res = lr.json()
-                                    if isinstance(l_res, dict) and l_res.get("ok") is not False:
-                                        lyric_text = str((l_res.get("data") or {}).get("lyric") or "").strip()
-                            except Exception as l_err:
-                                logger.warning("lxmusic lyric fetch failed for %s: %s", guid, l_err)
-                        info = {
-                            "id": song_id,
-                            "source": "lx",
-                            "lx_source": str(inner.get("lx_source") or ""),
-                            "title": str(inner.get("title") or ""),
-                            "artist": str(inner.get("artist") or ""),
-                            "album": str(inner.get("album") or ""),
-                            "cover_url": str(inner.get("cover_url") or ""),
-                            "duration_s": float(inner.get("duration_s") or 0),
-                            "ext": str(inner.get("ext") or "mp3") or "mp3",
-                            "file_size": int(inner.get("file_size") or 0),
-                            "lyric": lyric_text,
-                        }
-                        # issue #49：lxmusic 反查全冷返回"未知曲目"时用下发 LRU 兜底，
-                        # 播放中详情与边听边存落盘不再以未知命名
-                        info_title = str(info.get("title") or "").strip()
-                        if not info_title or info_title in _ONLINE_META_UNKNOWN_TITLES:
-                            meta = _online_meta_get(guid)
-                            if meta:
-                                info["title"] = meta["title"] or info_title
-                                for k in ("artist", "album"):
-                                    if not str(info.get(k) or "").strip() and meta.get(k):
-                                        info[k] = meta[k]
-                                if not str(info.get("cover_url") or "").strip() and meta.get("cover_url"):
-                                    info["cover_url"] = meta["cover_url"]
-                        return info
-        except Exception as e:
-            logger.warning("lxmusic /info failed for %s: %s", guid, e)
-        return None
-
-    musicdl_client = get_musicdl_client(request.app)
-    song_id = song_id_from_online_guid(guid)
-    try:
-        r = await musicdl_client.get("/info", params={"id": song_id}, timeout=10.0)
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, dict) and data.get("ok") is not False:
-                return data
-    except Exception as e:
-        logger.warning("musicdl /info failed for %s: %s", guid, e)
-    return None
+    return await SOURCE_GATEWAY.online_info(
+        backend, request, guid, _backend_track_id(backend, guid), include_lyric=include_lyric)
 
 
 @app.get("/music/api/v1/lyric/list")
