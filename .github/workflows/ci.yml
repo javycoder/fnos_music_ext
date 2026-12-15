@@ -51,6 +51,13 @@ jobs:
         run: >
           python -m py_compile proxy/app.py proxy/recommend.py proxy/publicplaylists.py proxy/env_merge.py proxy/version.py
           proxy/netease_legacy.py
+          proxy/music_source/__init__.py proxy/music_source/spec.py proxy/music_source/errors.py
+          proxy/music_source/manifest.py proxy/music_source/models.py proxy/music_source/registry.py
+          proxy/music_source/client.py proxy/music_source/backend.py proxy/music_source/gateway.py
+          proxy/music_source/stream.py
+          proxy/music_source/builtin/__init__.py proxy/music_source/builtin/base.py
+          proxy/music_source/builtin/netease.py proxy/music_source/builtin/lxmusic.py
+          proxy/music_source/builtin/musicdl.py
           lxmusic-service/app.py lxmusic-service/lxserver_client.py lxmusic-service/verify_source.py
           musicdl-service/app.py musicdl-service/hardening.py
           webui-service/app.py

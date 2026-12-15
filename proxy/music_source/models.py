@@ -222,3 +222,32 @@ class SearchPage:
         return cls(items=items, partial=partial,
                    has_more=bool(has_more) if isinstance(has_more, bool) else None,
                    total=_int(total) or None)
+
+
+_BLANK = ("", [], 0, 0.0)
+
+
+def stub_info(source: str, track_id: str) -> dict[str, Any]:
+    """在线详情的空壳（宿主 info 形态）：字段齐全但都是空值，各读取点不必判缺键。"""
+    return {
+        "id": track_id,
+        "source": source,
+        "title": "",
+        "artist": "",
+        "album": "",
+        "duration_s": 0,
+        "ext": "mp3",
+        "file_size": 0,
+        "cover_url": "",
+        "lyric": "",
+    }
+
+
+def merge_track(item: Mapping[str, Any], fresh: Mapping[str, Any]) -> dict[str, Any]:
+    """曲目补全：以音乐源回填的为准，它没给（空值）的字段沿用宿主持有的旧值
+    （标题、封面等不因一次补全而丢）。"""
+    merged = {**item, **fresh}
+    for key, value in fresh.items():
+        if key != "id" and value in _BLANK and item.get(key) not in (None, *_BLANK):
+            merged[key] = item[key]
+    return merged

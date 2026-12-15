@@ -5,6 +5,8 @@
 
 - 查询词含 ``encrypted``：结果的流申报 ``storable=false``（模拟原厂加密格式）；
   含 ``relay``：以中继交付（``/relay/<id>``），否则直链（``/audio/<id>``）。
+- ``REFERENCE_ENCRYPTED_TIERS=lossless,hires``：列出的档位申报 ``storable=false``
+  （高档位只有加密格式、低档位明文的常见形态）。
 - ``REFERENCE_DENY=1``：取流一律返回 ``no_permission``；``REFERENCE_NOT_READY=1``：
   健康检查返回 503（模拟依赖未就绪）。
 """
@@ -83,8 +85,12 @@ def _op_track(body: dict, scope: dict) -> _Resp:
         return _fail("invalid_request", "track.id 不能为空")
     if not track_id.startswith("ref-"):
         return _fail("not_found", status=404)
+    # meta 是音乐源的私有字段：宿主原样回传；宿主没带（只剩曲目 id，如重启后的收藏）
+    # 时也能重建——真实音源的 id 里带着它自己的键
+    meta = (track or {}).get("meta") or {
+        "token": "tok-1", "encrypted": "encrypted" in track_id, "relay": "relay" in track_id}
     return _ok(track={**_track("补全", 1), "id": track_id, "cover_url": f"{_base(scope)}/cover/{track_id}.jpg",
-                       "meta": dict((track or {}).get("meta") or {})})
+                       "meta": meta})
 
 
 def _op_stream(body: dict, scope: dict) -> _Resp:
@@ -96,7 +102,9 @@ def _op_stream(body: dict, scope: dict) -> _Resp:
     if not track_id or quality not in TIERS:
         return _fail("quality_unavailable", f"档位不可用：{quality}", 409)
     meta = track.get("meta") or {}
-    storable = meta.get("encrypted") is not True
+    encrypted_tiers = {tier.strip() for tier in os.environ.get("REFERENCE_ENCRYPTED_TIERS", "").split(",")
+                       if tier.strip()}
+    storable = meta.get("encrypted") is not True and quality not in encrypted_tiers
     # 路径段必须百分号编码：曲目 id 可能含中文
     safe_id = quote(track_id, safe="")
     if meta.get("relay") is True:

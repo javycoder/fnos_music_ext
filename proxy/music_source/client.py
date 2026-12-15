@@ -71,6 +71,11 @@ class SourceClient:
         if self._http is not None and not self._http.is_closed:
             await self._http.aclose()
 
+    @property
+    def http(self) -> httpx.AsyncClient:
+        """底层 HTTP 客户端（中继流需要以 stream=True 直接 send）。"""
+        return self._client()
+
     def build_request(self, method: str, path: str, **kwargs: Any) -> httpx.Request:
         """构造发往音乐源服务的请求（中继流用；path 由规范限定为其自身绝对路径）。"""
         return self._client().build_request(method, path, **kwargs)

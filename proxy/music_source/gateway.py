@@ -64,13 +64,27 @@ class SourceGateway:
 
     def known_ids(self) -> tuple[str, ...]:
         """可被选中的音源：内置 + 清单合规的已安装插件（损坏的插件不算）。"""
-        return tuple(self._builtin) + tuple(
-            source_id for source_id, entry in self.registry.entries().items()
-            if entry.manifest is not None)
+        installed = tuple(source_id for source_id, entry in self.registry.entries().items()
+                          if entry.manifest is not None)
+        return tuple(dict.fromkeys(tuple(self._builtin) + installed))
 
     # ---- 启用判定 --------------------------------------------------------
     def enabled_ids(self) -> tuple[str, ...]:
         return enabled_ids(self.conf, set(self.known_ids()))
+
+    def sync_legacy_flags(self) -> list[str]:
+        """把三个旧开关写成与权威键一致：仍直接读旧开关的模块与管理页看到同一份
+        状态。权威键未配置或指向未知音源时不改动（此时旧开关就是权威）。
+        返回被改动的 CONF 键，调用方据此做缓存失效。"""
+        selected = canonical_source_id(self.conf.get("source"))
+        if not selected or selected not in self.known_ids():
+            return []
+        changed: list[str] = []
+        for source_id, key in LEGACY_CONF_KEYS:
+            if self.conf.get(key) is not (source_id == selected):
+                self.conf[key] = source_id == selected
+                changed.append(key)
+        return changed
 
     def primary_id(self) -> str:
         ids = self.enabled_ids()
@@ -86,9 +100,7 @@ class SourceGateway:
 
     def has(self, source_id: str, capability: str, op: str | None = None) -> bool:
         backend = self.backend(source_id)
-        return backend is not None and (
-            backend.implements(capability, op) if not backend.remote
-            else backend.has(capability))
+        return backend is not None and backend.implements(capability, op)
 
     def enabled_for(self, capability: str) -> list[SourceBackend]:
         """启用中且声明了该能力的后端（单选语义下通常 0 或 1 个）。"""
@@ -109,6 +121,13 @@ class SourceGateway:
         source_id = canonical_source_id(source_id)
         if not source_id or source_id not in self.enabled_ids():
             return None
+        return self.any_backend(source_id)
+
+    def any_backend(self, source_id: str) -> SourceBackend | None:
+        """已登记的音源 → 后端，不看启用状态（可用性由调用方经 accepts 判定）。"""
+        source_id = canonical_source_id(source_id)
+        if not source_id:
+            return None
         backend = self._builtin.get(source_id)
         if backend is not None:
             return backend
@@ -126,6 +145,25 @@ class SourceGateway:
         backend = HttpSourceBackend(entry.manifest, client)
         self._plugins[source_id] = (url, fingerprint, backend)
         return backend
+
+    def backend_for_source(self, source_id: str, *, enabled_only: bool = False) -> SourceBackend | None:
+        """在线 GUID 的源段 → 后端。精确命中优先；未命中时回落到声明了通配源段的
+        已登记音源（musicdl 的条目以平台名为源段，online:kuwo:…）。
+
+        默认不看启用状态——与改造前一致，可用性由调用方经 _source_enabled 判定。
+        """
+        raw = str(source_id or "").strip()
+        normalized = canonical_source_id(raw) or raw.lower()
+        if not normalized:
+            return None
+        resolve = self.backend if enabled_only else self.any_backend
+        backend = resolve(normalized)
+        if backend is not None:
+            return backend
+        for candidate in self._builtin.values():
+            if candidate.wildcard_sources and resolve(candidate.id) is not None:
+                return candidate
+        return None
 
     def _retire(self, source_id: str) -> None:
         self._plugins.pop(source_id, None)
@@ -170,14 +208,18 @@ class SourceGateway:
             raise
 
     async def call(self, backend: SourceBackend, capability: str, op: str | None = None,
-                   /, **args: Any) -> Any:
-        """统一调用入口：身份校验 + 异常归一 + 脱敏诊断日志。"""
+                   /, request: Any = None, **args: Any) -> Any:
+        """统一调用入口：身份校验 + 异常归一 + 脱敏诊断日志。
+
+        request 是宿主的请求对象：内置适配器据此取各自的 HTTP 客户端，进程外
+        音源用不到（不会上线协议）。
+        """
         if not backend.has(capability):
             raise UnsupportedCapability(capability, op)
         await self.ensure_ready(backend)
         started = time.monotonic()
         try:
-            result = await backend.invoke(capability, op, **args)
+            result = await backend.invoke(capability, op, request, **args)
         except SourceError as exc:
             self._diag("source_call", backend.id, capability, op, exc.code,
                        ms=int((time.monotonic() - started) * 1000))
@@ -191,6 +233,25 @@ class SourceGateway:
         self._diag("source_call", backend.id, capability, op, "ok",
                    ms=int((time.monotonic() - started) * 1000))
         return result
+
+    # ---- 类型化入口（应用主体按需取用，都经由 call / ensure_ready）------------
+    async def online_info(self, backend: SourceBackend, request: Any, guid: str, track_id: str,
+                          include_lyric: bool = True) -> dict[str, Any] | None:
+        """在线详情（宿主 info 形态）。音源的明确失败与进程未就绪都按「取不到」处理。"""
+        try:
+            await self.ensure_ready(backend)
+            return await backend.online_info(request, guid, track_id, include_lyric=include_lyric)
+        except SourceError as exc:
+            self._diag("source_info", backend.id, "track", None, exc.code)
+            return None
+
+    async def lyric(self, backend: SourceBackend, request: Any, item: dict[str, Any]) -> str:
+        """歌词正文（已 strip）。取词是尽力而为：取不到一律空串，不击穿播放。"""
+        try:
+            lyrics = await self.call(backend, "lyric", request=request, track=item)
+        except SourceError:
+            return ""
+        return str(getattr(lyrics, "lyric", "") or "").strip()
 
     def _diag(self, event: str, source_id: str, capability: str, op: str | None,
               code: str, **fields: Any) -> None:

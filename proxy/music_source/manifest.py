@@ -129,7 +129,7 @@ class Manifest:
 
     @property
     def selectable(self) -> bool:
-        """具备被选为主音源的最低要求（search + track + stream）。"""
+        """具备被选为主音源的最低要求（search + stream）。"""
         return all(name in self.capabilities for name in MAIN_SOURCE_CAPABILITIES)
 
     def has(self, capability: str, op: str | None = None) -> bool:

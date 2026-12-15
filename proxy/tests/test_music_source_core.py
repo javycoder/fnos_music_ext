@@ -313,7 +313,7 @@ def test_http_backend_typed_methods(reference):
 
 def test_backend_dispatch_rejects_undeclared_or_unimplemented_capabilities(reference):
     class Partial(SourceBackend):
-        async def cap_search(self, **kwargs):
+        async def cap_search(self, request, **kwargs):
             return SearchPage([])
 
     manifest = validate_manifest({"specVersion": 1, "id": "partial", "name": "p", "version": "1",
@@ -396,7 +396,7 @@ def test_enabled_ids_prefers_authoritative_key_over_legacy_flags():
 
 def test_gateway_resolves_builtin_plugin_and_disabled_sources(tmp_path, reference, slot):
     class FakeBuiltin(SourceBackend):
-        async def cap_search(self, **kwargs):
+        async def cap_search(self, request, **kwargs):
             return SearchPage([])
 
     gateway = _gateway(tmp_path, musicdl_enabled=True)
@@ -466,7 +466,7 @@ def test_gateway_verifies_plugin_slot_identity_and_opens_circuit(tmp_path, refer
 
 def test_gateway_normalizes_backend_crashes_and_leaks_no_secrets_in_logs(tmp_path, caplog):
     class Exploding(SourceBackend):
-        async def cap_search(self, **kwargs):
+        async def cap_search(self, request, **kwargs):
             raise RuntimeError("cookie=SECRET; url=https://cdn/x?sign=abc")
 
     gateway = _gateway(tmp_path, source="musicdl")

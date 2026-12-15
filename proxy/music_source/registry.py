@@ -61,7 +61,7 @@ class SourceEntry:
 
     @property
     def selectable(self) -> bool:
-        """可被选为主音源：清单合规且具备 search + track + stream。"""
+        """可被选为主音源：清单合规且具备 search + stream。"""
         return not self.error and self.manifest is not None and self.manifest.selectable
 
     def describe(self) -> dict[str, Any]:
