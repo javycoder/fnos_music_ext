@@ -111,11 +111,11 @@
       <section class="page" id="page-source">
         <div class="page-head">
           <div>
-            <h2><span>音乐源（三选一）</span><button class="help-btn" type="button" data-help="providers" aria-label="音乐源帮助">?</button></h2>
+            <h2><span>音乐源（单选）</span><button class="help-btn" type="button" data-help="providers" aria-label="音乐源帮助">?</button></h2>
             <p class="page-sub">主音源决定搜索与在线播放走哪个渠道。选好后点底部「保存并生效」，系统会自动切换对应服务进程。</p>
           </div>
         </div>
-        <div class="provider-grid">
+        <div class="provider-grid" id="provider-grid">
           <label class="provider-card" data-provider="musicbox">
             <input type="radio" name="provider" value="musicbox">
             <div class="provider-head">网易云音乐</div>
@@ -131,6 +131,7 @@
             <div class="provider-head">洛雪自定义源</div>
             <div class="provider-desc">导入洛雪 (LX Music) 音源脚本，支持多源自动接力</div>
           </label>
+          <div id="plugin-cards" class="provider-cards-extra"></div>
         </div>
 
         <!-- musicbox：扫码登录 -->
@@ -257,6 +258,7 @@
             </details>
           </div>
         </div>
+        <div id="plugin-panels"></div>
       </section>
 
       <!-- 播放与推荐 -->
@@ -809,7 +811,7 @@
     <p><b>服务连通性检查</b>会实际访问各组件的健康接口。若某项显示不可达，先看卡片里的原因，再检查对应音源是否配置正确。</p>
   </template>
   <template data-help-id="providers">
-    <p><b>一句话：</b>主音源三选一，决定平时搜歌、听歌走哪个渠道。切换后点底部「保存并生效」，系统会自动切换对应进程。</p>
+    <p><b>一句话：</b>主音源单选，决定平时搜歌、听歌走哪个渠道。切换后点底部「保存并生效」，系统会自动切换对应进程。通过 <code>sourcectl.sh</code> 安装的第三方音乐源会自动出现在这里，卸载后自动隐藏。</p>
     <p><b>怎么选？</b><br>· <b>网易云音乐</b>：有网易账号/会员，想同步歌单与每日推荐。<br>· <b>多平台聚合 (musicdl)</b>：不想登录，一次搜酷我、酷狗、QQ 等多个平台。<br>· <b>洛雪自定义源</b>：手里有洛雪 <code>.js</code> 音源脚本的进阶玩家。</p>
   </template>
   <template data-help-id="netease-login">

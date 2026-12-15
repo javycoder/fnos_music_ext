@@ -19,8 +19,12 @@ const APP_BASE = "/app/fnmusic-ext";
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
-const PROVIDER_LABEL = { musicdl: "musicdl 聚合音源", netease: "网易云音乐", musicbox: "网易云音乐", lxmusic: "洛雪自定义源", none: "未配置" };
-const PROC_LABEL = { musicdl: "musicdl", netease: "netease", musicbox: "musicbox", lxserver: "lxserver", lxmusic: "lxmusic", webui: "WebUI" };
+const PROVIDER_LABEL = { musicdl: "musicdl 聚合音源", netease: "网易云音乐", musicbox: "网易云音乐", lxmusic: "洛雪自定义源", "source-plugin": "第三方音乐源", none: "未配置" };
+const PROC_LABEL = { musicdl: "musicdl", netease: "netease", musicbox: "musicbox", lxserver: "lxserver", lxmusic: "lxmusic", "source-plugin": "第三方音乐源", webui: "WebUI" };
+
+let providerSources = [];   // GET /api/config 的 sources（内置 + 已安装第三方音乐源）
+let sourcesRevision = "";   // 已安装音源清单修订指纹：变化时自动重绘卡片
+let pluginSettingDefs = []; // 第三方音乐源 manifest 声明的 PLUGIN_* 设置项
 
 let configValues = {};   // GET /api/config 的 values
 let configPresence = {}; // .env 显式存在的键（区分默认空与管理员清空）
@@ -726,6 +730,11 @@ async function loadStatus(timeoutMs = 0, { notify = true } = {}) {
   let autoDisabledNotice = [];
   try {
     const st = await api("/api/status", undefined, timeoutMs);
+    if (st.sources_revision && st.sources_revision !== sourcesRevision) {
+      sourcesRevision = st.sources_revision;
+      // 安装/卸载第三方音乐源后自动重绘卡片与设置面板，不覆盖尚未保存的编辑
+      await loadSources(3000);
+    }
     publicProcessSnapshot = { at: Date.now(), processes: st.processes || {} };
     for (const item of publicSelection) {
       if (item._detail_status === "stopped"
@@ -820,6 +829,8 @@ async function loadConfig(timeoutMs = 0) {
   currentConfigRevision = cfg.revision || "";
   lxAutoDisableGuard = cfg.lx_auto_disable_guard || "";
   configSchema = cfg.schema || {};
+  sourcesRevision = cfg.sources_revision || sourcesRevision;
+  if (Array.isArray(cfg.sources)) renderProviderCards(cfg.sources);
   scanAdminPasswordConfigured = Boolean(cfg.scan_admin_password_configured);
   const expectedBuild = typeof window !== "undefined" ? window.FNMUSIC_WEBUI_BUILD || "" : "";
   const apiBuild = cfg.webui_build || "";
@@ -834,12 +845,101 @@ async function loadConfig(timeoutMs = 0) {
   try { await loadUserStorage(); } catch (err) { console.warn("加载用户目录异常", err); }
 }
 
-function applyConfigToForm() {
-  const v = configValues;
-  const provider = v.FNMUSIC_NETEASE_ENABLED === "true" ? "musicbox"
+function providerFromValues(v) {
+  const raw = String((v || {}).FNMUSIC_SOURCE || "").trim();
+  if (raw) return raw === "netease" ? "musicbox" : raw;
+  return v.FNMUSIC_NETEASE_ENABLED === "true" ? "musicbox"
     : v.FNMUSIC_MUSICDL_ENABLED === "true" ? "musicdl"
     : v.FNMUSIC_LX_ENABLED === "true" ? "lxmusic" : "";
+}
+
+function renderProviderCards(sources) {
+  providerSources = sources;
+  for (const item of sources) {
+    if (item && item.id && item.name) PROVIDER_LABEL[item.id] = item.name;
+  }
+  const plugins = sources.filter((item) => item && item.id && !item.builtin);
+  const cards = $("#plugin-cards");
+  if (cards) {
+    cards.innerHTML = plugins.map((item) => {
+      const disabled = item.selectable === false || Boolean(item.error);
+      const desc = item.error ? `不可用：${item.error}`
+        : (item.description || `第三方音乐源 v${item.version || "-"}`);
+      const id = escapeHtml(item.id);
+      return `<label class="provider-card" data-provider="${id}" data-plugin="1">` +
+        `<input type="radio" name="provider" value="${id}" data-plugin-provider="${id}"${disabled ? " disabled" : ""}>` +
+        `<div class="provider-head">${escapeHtml(item.name || item.id)}</div>` +
+        `<div class="provider-desc">${escapeHtml(desc)}</div></label>`;
+    }).join("");
+  }
+  const panels = $("#plugin-panels");
+  pluginSettingDefs = [];
+  if (panels) {
+    panels.innerHTML = plugins.map((item) => {
+      const settings = Array.isArray(item.settings) ? item.settings : [];
+      const fields = settings.map((spec) => {
+        if (!spec || !spec.key) return "";
+        pluginSettingDefs.push({ ...spec, provider: item.id });
+        const fieldId = `plugin-setting-${spec.key}`;
+        const label = escapeHtml(spec.label || spec.key);
+        const help = spec.help ? `<p class="hint">${escapeHtml(spec.help)}</p>` : "";
+        if (spec.kind === "bool") {
+          return `<label class="switch-row"><span>${label}</span><input type="checkbox" id="${fieldId}" data-plugin-setting="${spec.key}"></label>${help}`;
+        }
+        if (spec.kind === "enum") {
+          const options = (spec.values || []).map((value) =>
+            `<option value="${escapeHtml(value)}">${escapeHtml(value)}</option>`).join("");
+          return `<label class="field"><span>${label}</span><select class="input" id="${fieldId}" data-plugin-setting="${spec.key}">${options}</select></label>${help}`;
+        }
+        return `<label class="field"><span>${label}</span><input class="input" id="${fieldId}" data-plugin-setting="${spec.key}"></label>${help}`;
+      }).join("");
+      const id = escapeHtml(item.id);
+      return `<div class="subpanel plugin-panel" data-provider="${id}" id="panel-plugin-${id}" hidden>` +
+        `<div class="card"><div class="card-title"><span>${escapeHtml(item.name || item.id)} 设置</span></div>` +
+        `${fields || '<p class="hint">该音乐源没有额外设置项。</p>'}</div></div>`;
+    }).join("");
+  }
+  applyPluginSettingsToForm();
+}
+
+// 重新读取已安装音乐源清单（装/卸后出现或隐藏）；只重绘卡片与插件设置，不清脏标记
+async function loadSources(timeoutMs = 3000) {
+  try {
+    const data = await api("/api/sources", undefined, timeoutMs);
+    sourcesRevision = data.revision || sourcesRevision;
+    if (data.schema && typeof data.schema === "object") {
+      configSchema = { ...configSchema, ...data.schema };
+    }
+    if (Array.isArray(data.sources)) {
+      renderProviderCards(data.sources);
+      const provider = providerFromValues(configValues);
+      $$("input[name=provider]").forEach((el) => { el.checked = el.value === provider; });
+      syncProviderPanels(provider);
+      applyPluginSettingsToForm();
+    }
+  } catch (_) { /* 清单刷新失败保留当前卡片 */ }
+}
+
+function applyPluginSettingsToForm() {
+  for (const spec of pluginSettingDefs) {
+    const el = $(`#plugin-setting-${spec.key}`);
+    if (!el) continue;
+    const raw = configValues[spec.key] !== undefined ? configValues[spec.key] : (spec.default || "");
+    if (spec.kind === "bool") {
+      el.checked = ["true", "1", "yes", "on"].includes(String(raw).trim().toLowerCase());
+    } else if (spec.kind === "secret") {
+      el.value = "";
+    } else {
+      el.value = String(raw);
+    }
+  }
+}
+
+function applyConfigToForm() {
+  const v = configValues;
+  const provider = providerFromValues(v);
   $$("input[name=provider]").forEach((el) => { el.checked = el.value === provider; });
+  applyPluginSettingsToForm();
   syncProviderPanels(provider);
   if (provider === "musicbox") syncNeteaseAccount();
   const hasAutoSwitch = Boolean(configSchema.FNMUSIC_LX_AUTO_SWITCH);
@@ -1022,10 +1122,30 @@ function applyConfigToForm() {
 
 function collectConfig() {
   const provider = ($$("input[name=provider]").find((el) => el.checked) || {}).value || "";
+  const pluginValues = {};
+  for (const spec of pluginSettingDefs) {
+    if (!configSchema[spec.key]) continue;
+    const el = $(`#plugin-setting-${spec.key}`);
+    if (!el) continue;
+    if (spec.kind === "bool") {
+      pluginValues[spec.key] = el.checked;
+    } else if (spec.kind === "int" || spec.kind === "float") {
+      const text = String(el.value).trim();
+      if (text === "") continue;
+      const num = spec.kind === "int" ? parseInt(text, 10) : parseFloat(text);
+      if (Number.isFinite(num)) pluginValues[spec.key] = num;
+    } else {
+      const text = String(el.value).trim();
+      if (spec.kind === "secret" && !text) continue; // 留空保持已保存密钥
+      pluginValues[spec.key] = text;
+    }
+  }
   const values = {
+    ...(provider ? { FNMUSIC_SOURCE: provider === "musicbox" ? "netease" : provider } : {}),
     FNMUSIC_MUSICDL_ENABLED: provider === "musicdl",
     FNMUSIC_NETEASE_ENABLED: provider === "musicbox",
     FNMUSIC_LX_ENABLED: provider === "lxmusic",
+    ...pluginValues,
     ...(configSchema.FNMUSIC_NETEASE_DIRECT_PLAY ? { FNMUSIC_NETEASE_DIRECT_PLAY: $("#direct-netease").checked } : {}),
     ...(configSchema.FNMUSIC_MUSICDL_DIRECT_PLAY ? { FNMUSIC_MUSICDL_DIRECT_PLAY: $("#direct-musicdl").checked } : {}),
     ...(configSchema.FNMUSIC_LX_DIRECT_PLAY ? { FNMUSIC_LX_DIRECT_PLAY: $("#direct-lx").checked } : {}),
@@ -1254,6 +1374,7 @@ async function saveConfig() {
       }, remaining());
     }
     if (result.new_revision) currentConfigRevision = result.new_revision;
+    if (result.sources_revision) sourcesRevision = result.sources_revision;
     const failed = (result.actions || []).filter((a) => !a.ok && !a.auto_disabled);
     const warnings = result.warnings || [];
     const parts = [];
@@ -1337,10 +1458,7 @@ $("#save-btn").addEventListener("click", saveConfig);
 
 /* -------------------------------------------------------------- 音源选择 */
 function savedProvider() {
-  const v = configValues;
-  return v.FNMUSIC_NETEASE_ENABLED === "true" ? "musicbox"
-    : v.FNMUSIC_MUSICDL_ENABLED === "true" ? "musicdl"
-    : v.FNMUSIC_LX_ENABLED === "true" ? "lxmusic" : "";
+  return providerFromValues(configValues);
 }
 
 // 点选未启用的音源：临时拉起其进程供预览（不写配置；5 分钟内未保存自动停止）
@@ -1352,7 +1470,7 @@ async function startPreview(provider) {
       body: JSON.stringify({ provider }),
     });
     if (r.preview) {
-      const message = `已临时启动 ${PROVIDER_LABEL[provider]}（预览）：5 分钟内未保存将自动停止`;
+      const message = `已临时启动 ${PROVIDER_LABEL[provider] || provider}（预览）：5 分钟内未保存将自动停止`;
       // 临时启动洛雪可能刚把启动失败的源自动改为未激活：并进同一条提示。
       const notice = provider === "lxmusic"
         ? await loadStatus(3000, { notify: false }).catch(() => []) : [];
@@ -1361,7 +1479,7 @@ async function startPreview(provider) {
     }
     return true;
   } catch (exc) {
-    toast(`临时启动 ${PROVIDER_LABEL[provider]} 失败：${exc.message}`, "fail");
+    toast(`临时启动 ${PROVIDER_LABEL[provider] || provider} 失败：${exc.message}`, "fail");
     return false;
   }
 }
@@ -1371,17 +1489,26 @@ function syncProviderPanels(provider) {
   $("#panel-musicbox").hidden = provider !== "musicbox";
   $("#panel-musicdl").hidden = provider !== "musicdl";
   $("#panel-lxmusic").hidden = provider !== "lxmusic";
+  $$(".plugin-panel").forEach((el) => { el.hidden = el.dataset.provider !== provider; });
   renderNeteaseRecipients(provider);
 }
+async function handleProviderRadioChange(value) {
+  syncProviderPanels(value);
+  if (value === "musicbox") syncNeteaseAccount();
+  markDirty("音源切换需保存后生效");
+  if (value && value !== savedProvider() && await startPreview(value)) {
+    if (value === "musicdl") await loadPlatforms(false);
+  }
+}
 $$("input[name=provider]").forEach((el) =>
-  el.addEventListener("change", async () => {
-    syncProviderPanels(el.value);
-    if (el.value === "musicbox") syncNeteaseAccount();
-    markDirty("音源切换需保存后生效");
-    if (el.value && el.value !== savedProvider() && await startPreview(el.value)) {
-      if (el.value === "musicdl") await loadPlatforms(false);
-    }
-  }));
+  el.addEventListener("change", () => handleProviderRadioChange(el.value)));
+$("#plugin-cards")?.addEventListener("change", (ev) => {
+  const target = ev && ev.target;
+  const value = target && target.dataset && target.dataset.pluginProvider;
+  if (value) handleProviderRadioChange(value);
+});
+$("#plugin-panels")?.addEventListener("input", () => markDirty("音乐源设置需保存后生效"));
+$("#plugin-panels")?.addEventListener("change", () => markDirty("音乐源设置需保存后生效"));
 
 /* -------------------------------------------------------------- musicdl 平台 */
 function setPlatformFallback() {

@@ -358,7 +358,7 @@ def test_put_rejects_multi_provider(env_file):
     with authed_client() as client:
         r = client.put("/api/config", json={"values": {"FNMUSIC_LX_ENABLED": "true"}})
         assert r.status_code == 400
-        assert "三选一" in r.json()["error"]
+        assert "单选" in r.json()["error"]
 
 
 def test_put_rejects_zero_provider(env_file):
@@ -4070,3 +4070,183 @@ def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeyp
     with authed_client() as client:
         fallback = client.post("/api/maintenance/llm-test", json={})
         assert fallback.status_code == 501
+
+
+
+# ------------------------------------------------------------------ 注册表驱动 / 第三方音乐源 ---
+
+PLUGIN_ID = "qqmusic"
+
+
+def _install_fake_plugin(tmp_path, source_id=PLUGIN_ID, *, name="QQ 音乐", version="0.1.0",
+                         settings=None, capabilities=None):
+    """在隔离数据卷写入一个合规的第三方音乐源清单，返回数据卷目录。"""
+    root = tmp_path / "sources-data"
+    plugin_dir = root / "music-sources" / source_id
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "specVersion": 1,
+        "id": source_id,
+        "name": name,
+        "version": version,
+        "runtime": {"kind": "python", "entry": "fake_source.app:app"},
+        "capabilities": capabilities or ["search", "track", "stream", "lyric"],
+        "qualities": [{"quality": "standard", "storable": True},
+                      {"quality": "lossless", "storable": True}],
+        "streamModes": ["url"],
+        "settings": settings or [],
+    }
+    (plugin_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+def _use_data_root(tmp_path, monkeypatch):
+    root = tmp_path / "sources-data"
+    monkeypatch.setitem(webui.CONF, "sources_data_dir", str(root))
+    monkeypatch.setattr(webui, "_SOURCE_REGISTRY", None)
+    return root
+
+
+def test_sources_endpoint_lists_builtins_and_installed_plugins(env_file, tmp_path, monkeypatch):
+    _use_data_root(tmp_path, monkeypatch)
+    with authed_client() as client:
+        r = client.get("/api/sources")
+        assert r.status_code == 200
+        data = r.json()
+        assert [s["id"] for s in data["sources"]] == ["lxmusic", "musicdl", "netease"]
+        assert all(s["builtin"] for s in data["sources"])
+        assert not any(s["id"] == PLUGIN_ID for s in data["sources"])
+        assert data["current"] in ("netease", "musicbox")
+        before = data["revision"]
+
+        root = _install_fake_plugin(tmp_path, settings=[{
+            "key": "PLUGIN_QQ_CACHE_DIR", "kind": "str", "label": "缓存目录", "default": "",
+        }])
+        data2 = client.get("/api/sources").json()
+        ids = [s["id"] for s in data2["sources"]]
+        assert PLUGIN_ID in ids
+        assert data2["revision"] != before
+        plugin = next(s for s in data2["sources"] if s["id"] == PLUGIN_ID)
+        assert plugin["builtin"] is False and plugin["name"] == "QQ 音乐"
+        assert plugin["enabled"] is False and plugin["selectable"] is True
+        assert plugin["settings"][0]["key"] == "PLUGIN_QQ_CACHE_DIR"
+        assert "PLUGIN_QQ_CACHE_DIR" in data2["schema"]
+        cfg = client.get("/api/config").json()
+        assert "PLUGIN_QQ_CACHE_DIR" in cfg["schema"]
+        assert cfg["sources_revision"] == data2["revision"]
+
+        # 卸载（删除目录）后自动隐藏
+        import shutil
+        shutil.rmtree(root / "music-sources" / PLUGIN_ID)
+        data3 = client.get("/api/sources").json()
+        assert PLUGIN_ID not in [s["id"] for s in data3["sources"]]
+        assert data3["revision"] == before
+
+
+def test_put_switches_to_plugin_source_with_authoritative_key_and_slot(tmp_path, monkeypatch):
+    root = _use_data_root(tmp_path, monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text(BASE_ENV, encoding="utf-8")
+    monkeypatch.setattr(webui, "ENV_PATH", env)
+    _install_fake_plugin(tmp_path)
+
+    calls = []
+
+    def fake(*args, timeout=20.0):
+        calls.append(tuple(args))
+        return 0, "ok"
+
+    monkeypatch.setattr(webui, "supervisorctl", fake)
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {"FNMUSIC_SOURCE": PLUGIN_ID}})
+        assert r.status_code == 200, r.text
+        values = webui.read_env()
+        assert values["FNMUSIC_SOURCE"] == PLUGIN_ID
+        assert values["FNMUSIC_NETEASE_ENABLED"] == "false"
+        assert values["FNMUSIC_MUSICDL_ENABLED"] == "false"
+        assert values["FNMUSIC_LX_ENABLED"] == "false"
+        assert (("stop", "netease") in calls or ("stop", "musicbox") in calls)
+        assert ("start", "source-plugin") in calls
+        assert client.get("/api/sources").json()["current"] == PLUGIN_ID
+        assert client.get("/api/status").json()["current_provider"] == PLUGIN_ID
+
+        # 切回内置：权威键与旧开关同步，槽位停止
+        calls.clear()
+        r2 = client.put("/api/config", json={"values": {"FNMUSIC_SOURCE": "musicdl"}})
+        assert r2.status_code == 200, r2.text
+        values = webui.read_env()
+        assert values["FNMUSIC_SOURCE"] == "musicdl"
+        assert values["FNMUSIC_MUSICDL_ENABLED"] == "true"
+        assert ("stop", "source-plugin") in calls and ("start", "musicdl") in calls
+        assert client.get("/api/sources").json()["current"] == "musicdl"
+
+
+def test_put_rejects_unknown_or_uninstalled_source_id(tmp_path, monkeypatch):
+    _use_data_root(tmp_path, monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text(BASE_ENV, encoding="utf-8")
+    monkeypatch.setattr(webui, "ENV_PATH", env)
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {"FNMUSIC_SOURCE": "ghost"}})
+        assert r.status_code == 400
+        assert "不存在" in r.json()["error"] or "未安装" in r.json()["error"]
+        assert env.read_text(encoding="utf-8") == BASE_ENV
+
+
+def test_put_plugin_settings_and_secret_blank_keeps_existing(tmp_path, monkeypatch):
+    root = _use_data_root(tmp_path, monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text(BASE_ENV, encoding="utf-8")
+    monkeypatch.setattr(webui, "ENV_PATH", env)
+    _install_fake_plugin(tmp_path, settings=[
+        {"key": "PLUGIN_QQ_CACHE_DIR", "kind": "str", "label": "缓存目录", "default": ""},
+        {"key": "PLUGIN_QQ_TOKEN", "kind": "secret", "label": "令牌", "default": ""},
+        {"key": "PLUGIN_QQ_TIMEOUT", "kind": "int", "label": "超时", "default": "10", "min": 1, "max": 60},
+    ])
+    calls = []
+
+    def fake(*args, timeout=20.0):
+        calls.append(tuple(args))
+        return 0, "ok"
+
+    monkeypatch.setattr(webui, "supervisorctl", fake)
+    with authed_client() as client:
+        assert client.put("/api/config", json={"values": {"FNMUSIC_SOURCE": PLUGIN_ID}}).status_code == 200
+        r = client.put("/api/config", json={"values": {
+            "PLUGIN_QQ_CACHE_DIR": "/vol1/cache",
+            "PLUGIN_QQ_TOKEN": "secret-token",
+            "PLUGIN_QQ_TIMEOUT": 30,
+        }})
+        assert r.status_code == 200, r.text
+        values = webui.read_env()
+        assert values["PLUGIN_QQ_CACHE_DIR"] == "/vol1/cache"
+        assert values["PLUGIN_QQ_TOKEN"] == "secret-token"
+        assert values["PLUGIN_QQ_TIMEOUT"] == "30"
+        assert ("restart", "source-plugin") in calls
+        # GET 不回显密钥
+        cfg = client.get("/api/config").json()
+        assert cfg["values"]["PLUGIN_QQ_TOKEN"] == ""
+        # 空密钥提交保持既有值
+        r2 = client.put("/api/config", json={"values": {"PLUGIN_QQ_TOKEN": ""}})
+        assert r2.status_code == 200, r2.text
+        assert webui.read_env()["PLUGIN_QQ_TOKEN"] == "secret-token"
+
+
+def test_preview_plugin_starts_slot(env_file, tmp_path, monkeypatch):
+    _use_data_root(tmp_path, monkeypatch)
+    _install_fake_plugin(tmp_path)
+    calls = []
+
+    def fake(*args, timeout=20.0):
+        calls.append(tuple(args))
+        return 0, "ok"
+
+    monkeypatch.setattr(webui, "supervisorctl", fake)
+    _mock_http(lambda request: httpx.Response(200, json={"ok": True}))
+    with authed_client() as client:
+        r = client.post("/api/preview", json={"provider": PLUGIN_ID})
+        assert r.status_code == 200, r.text
+        assert r.json()["preview"] is True
+        assert ("start", "source-plugin") in calls
+        assert PLUGIN_ID in webui._preview_until
+        assert client.post("/api/preview", json={"provider": "ghost"}).status_code == 400
