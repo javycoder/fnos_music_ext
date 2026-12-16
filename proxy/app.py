@@ -93,6 +93,7 @@ try:
     from .music_source.errors import SourceError
     from .music_source.gateway import SourceGateway
     from .music_source.models import SearchPage, stub_info
+    from .music_source.registry import KIND_PLUGIN, SourceEntry
     from .music_source.spec import canonical_source_id
     from .music_source.stream import StreamRequest, is_storable, open_stream
 except ImportError:  # uvicorn --app-dir proxy
@@ -132,6 +133,7 @@ except ImportError:  # uvicorn --app-dir proxy
     from music_source.errors import SourceError  # type: ignore
     from music_source.gateway import SourceGateway  # type: ignore
     from music_source.models import SearchPage, stub_info  # type: ignore
+    from music_source.registry import KIND_PLUGIN, SourceEntry  # type: ignore
     from music_source.spec import canonical_source_id  # type: ignore
     from music_source.stream import StreamRequest, is_storable, open_stream  # type: ignore
 
@@ -1833,7 +1835,8 @@ def source_from_online_guid(guid: str) -> str:
 
 
 # 搜索结果在线条目的来源标记（仅显示，不入库不影响业务逻辑）：
-# 网易盒子→[music box]，musicdl→[dl]，洛雪→逐曲 [脚本名-平台]（如 [墨澜-kg]）；
+# 网易盒子→[music box]，musicdl→[dl]（条目以平台名为源段），洛雪→逐曲 [脚本名-平台]
+# （如 [墨澜-kg]），第三方音乐源→清单 titlePrefix 声明的 [文字]（未声明不加标记）；
 # 多源同时激活且平台无法唯一归属某脚本时脚本名退 "lx"；平台未知回退备注名/[lx]
 _SOURCE_TAG_NETEASE = "[music box] "
 _SOURCE_TAG_MUSICDL = "[dl] "
@@ -1986,9 +1989,22 @@ def _lx_script_for_platform(platform: str) -> str:
     return _lx_source_remark()
 
 
+def _installed_plugin(source_id: str) -> SourceEntry | None:
+    """来源 id 对应的已安装第三方音乐源条目（清单已加载）。
+
+    返回 None 表示它不是第三方音乐源：内置音源、musicdl 的平台名（online:kuwo:…）、
+    没装或清单损坏的插件。每次查询都重新扫描安装位置，装完/卸后立即生效。
+    """
+    entry = SOURCE_GATEWAY.registry.get(source_id)
+    if entry is None or entry.kind != KIND_PLUGIN or entry.manifest is None:
+        return None
+    return entry
+
+
 def source_display_prefix(src: str, item: dict | None = None) -> str:
     """在线条目来源标记前缀：netease→[music box]，lx→逐曲 [脚本名-平台]
-    （如 [墨澜-kg]；脚本无法归属落 lx，平台未知回退备注名或 [lx]），其余→[dl]。"""
+    （如 [墨澜-kg]；脚本无法归属落 lx，平台未知回退备注名或 [lx]），
+    第三方音乐源→清单 titlePrefix 声明的标记（未声明不加），其余（musicdl）→[dl]。"""
     s = str(src or "").strip()
     if s == "netease":
         return _SOURCE_TAG_NETEASE
@@ -2003,6 +2019,10 @@ def source_display_prefix(src: str, item: dict | None = None) -> str:
         remark = _lx_source_remark()
         return f"[{remark}] " if remark else _SOURCE_TAG_LX_FALLBACK
     if s:
+        # 已安装的第三方音乐源只认它自己声明的标记，没有声明就不加（不冒用 [dl]）
+        entry = _installed_plugin(s)
+        if entry is not None:
+            return entry.manifest.title_tag
         return _SOURCE_TAG_MUSICDL
     return ""
 
@@ -2024,6 +2044,14 @@ def strip_source_tag(title: str) -> str:
             script_parts.add(name)
     for name in script_parts:
         candidates.extend(f"[{name}-{p}] " for p in _LX_PLATFORMS)
+    if t.startswith("["):
+        # 已安装第三方音乐源声明的标记（如 [QQ]）：入库命名、客户端上报归一前同样要剥掉。
+        # 只有以方括号开头的标题才扫描安装位置，其余标题不付这笔开销
+        for entry in SOURCE_GATEWAY.registry.entries().values():
+            if entry.kind == KIND_PLUGIN and entry.manifest is not None:
+                tag = entry.manifest.title_tag
+                if tag:
+                    candidates.append(tag)
     # 优先匹配最长标记，避免前缀部分命中短备注名
     candidates.sort(key=len, reverse=True)
     for _ in range(3):

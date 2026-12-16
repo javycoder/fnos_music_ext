@@ -45,6 +45,13 @@ STREAM_KINDS = ("url", "relay")
 # playback=边播边传（含边听边存）；download=明确下载（APP 下载、收藏自动绑定）
 STREAM_PURPOSES = ("playback", "download")
 
+# 清单 titlePrefix：第三方音乐源声明的搜索结果来源标记文字，宿主显示为 "[文字] "。
+# 方括号与结尾空格由宿主补齐，文字本身不得带方括号或控制字符（带了会与其它标记粘连，剥离不了）
+TITLE_PREFIX_MAX = 16
+TITLE_PREFIX_FORBIDDEN = re.compile(r"[\[\]\x00-\x1f\x7f]")
+# 宿主已在使用的标记文字：第三方音乐源沿用会与内置音源、VIP 标记混淆
+TITLE_PREFIX_RESERVED = frozenset({"vip", "dl", "music box", "lx"})
+
 # 源 id：小写字母开头，2-32 位
 SOURCE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 BUILTIN_SOURCE_IDS = ("musicdl", "netease", "lxmusic")

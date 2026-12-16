@@ -18,7 +18,8 @@ except ImportError:  # 脚本式启动（uvicorn --app-dir proxy，无包上下�
 from .errors import ManifestError
 from .spec import (
     BUILTIN_SOURCE_IDS, CAPABILITIES, MAIN_SOURCE_CAPABILITIES, RESERVED_SOURCE_IDS,
-    SOURCE_ID_RE, SPEC_VERSION, STREAM_KINDS,
+    SOURCE_ID_RE, SPEC_VERSION, STREAM_KINDS, TITLE_PREFIX_FORBIDDEN, TITLE_PREFIX_MAX,
+    TITLE_PREFIX_RESERVED,
 )
 
 MANIFEST_FILE = "manifest.json"
@@ -107,6 +108,19 @@ def _validate_settings(raw: object) -> tuple[dict[str, Any], ...]:
     return tuple(result)
 
 
+def _validate_title_prefix(raw: Mapping[str, Any]) -> str:
+    """来源标记文字：可选；去掉首尾空白后 1-16 个字符，不含方括号与控制字符。"""
+    value = _text(raw, "titlePrefix", required=False, max_len=TITLE_PREFIX_MAX)
+    if not value:
+        return ""
+    if TITLE_PREFIX_FORBIDDEN.search(value):
+        raise ManifestError("titlePrefix 不能包含方括号或控制字符（宿主会自己补成 [文字]）")
+    if value.lower() in TITLE_PREFIX_RESERVED:
+        raise ManifestError(
+            f"titlePrefix 不能与内置标记相同（{', '.join(sorted(TITLE_PREFIX_RESERVED))}）：{value!r}")
+    return value
+
+
 @dataclass
 class Manifest:
     spec_version: int
@@ -125,12 +139,18 @@ class Manifest:
     license: str = ""
     settings: tuple[dict[str, Any], ...] = ()
     account: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    title_prefix: str = ""            # 清单 titlePrefix：搜索结果的来源标记文字，未声明为空
     raw: dict[str, Any] = field(default_factory=dict)
 
     @property
     def selectable(self) -> bool:
         """具备被选为主音源的最低要求（search + stream）。"""
         return all(name in self.capabilities for name in MAIN_SOURCE_CAPABILITIES)
+
+    @property
+    def title_tag(self) -> str:
+        """搜索结果标题前的完整来源标记（如 "[QQ] "）；未声明 titlePrefix 时为空串。"""
+        return f"[{self.title_prefix}] " if self.title_prefix else ""
 
     def has(self, capability: str, op: str | None = None) -> bool:
         """是否声明了该能力；带 op 时由后端自行判断是否实现（清单不枚举 op）。"""
@@ -228,6 +248,8 @@ def validate_manifest(data: object, *, builtin: bool = False) -> Manifest:
             data = _obj(raw.get("account"), "account")
             return {name: _str_list(data[name], f"account.{name}") for name in ("methods", "qrTypes") if data.get(name)}
         account = checked(_account, {})
+    # 必须在汇总错误并抛出的那一行之前校验：之后的 checked() 捕获的错误不会被抛出
+    title_prefix = checked(lambda: _validate_title_prefix(raw), "")
 
     if errors:
         raise ManifestError("；".join(errors))
@@ -249,6 +271,7 @@ def validate_manifest(data: object, *, builtin: bool = False) -> Manifest:
         license=_text(raw, "license", required=False, max_len=40),
         settings=settings,
         account=account,
+        title_prefix=title_prefix,
         raw=dict(raw),
     )
 

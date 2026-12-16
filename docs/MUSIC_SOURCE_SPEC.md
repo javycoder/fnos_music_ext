@@ -69,6 +69,7 @@ my-source/
     {"quality": "lossless", "storable": true}
   ],
   "streamModes": ["url"],
+  "titlePrefix": "QQ",
   "pagination": true,
   "settings": [
     {"key": "PLUGIN_QQMUSIC_HINT", "kind": "str", "default": "", "label": "示例设置", "reload": "process"}
@@ -91,6 +92,7 @@ my-source/
 | `pagination` | | `search` 是否支持翻页（`page` > 1）。默认 `false`；为 `false` 时宿主不做深分页 |
 | `settings[]` | | 可选的管理页设置项，见 §8 |
 | `account` | | 声明登录方式：`methods` 取值 `qr`；`qrTypes` 如 `["qq","wx"]`。宿主当前不读取这个字段，登录入口由音乐源自己提供（见 §4.4） |
+| `titlePrefix` | | 可选。搜索结果的来源标记文字：宿主在搜索结果的标题前显示 `[titlePrefix]` 加一个空格，如 `[QQ] 晴天`。**不写则不加任何来源标记**。去掉首尾空白后 ≤ 16 字符，不含方括号与控制字符，不得与内置标记（`VIP` `dl` `music box` `lx`）相同。只影响搜索结果的显示：用户关闭「搜索结果显示来源」后不显示，曲库命名等处会自动去掉 |
 | 其余字段 | | `description`（≤ 400）、`author`、`homepage`、`license` 仅作展示 |
 
 未列出的顶层字段会被忽略（向前兼容）。校验失败时安装命令会逐条打印原因，不合规的目录不会出现在管理页。
@@ -370,6 +372,7 @@ sudo ./sourcectl.sh --native install …            # 用 .venv-sources 的解�
       `python3 tools/check_source_contract.py --base-url <音乐源地址> --manifest manifest.json`
 - [ ] `id` 不含冒号、不与内置重名；目录名与 `id` 一致
 - [ ] `search` 返回的每个 `Track` 有 `id` 与 `title`，取流所需字段都在 `meta` 里
+- [ ] 需要在搜索结果里标明来源时写 `titlePrefix`（不写不加标记；不要带方括号）
 - [ ] `stream` 只在真正拿到可播放地址时返回成功；无权益返回 `no_permission`
 - [ ] 每个 `StreamLocator` 都带 `storable`；清单里每个档位都写了 `storable`
 - [ ] `GET /source/v1/health` 在依赖就绪后才返回 `ok: true`
