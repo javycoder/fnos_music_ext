@@ -250,6 +250,7 @@ def validate_manifest(data: object, *, builtin: bool = False) -> Manifest:
         account = checked(_account, {})
     # 必须在汇总错误并抛出的那一行之前校验：之后的 checked() 捕获的错误不会被抛出
     title_prefix = checked(lambda: _validate_title_prefix(raw), "")
+    version = checked(lambda: _validate_version(raw), "0.0.0")
 
     if errors:
         raise ManifestError("；".join(errors))
@@ -258,7 +259,7 @@ def validate_manifest(data: object, *, builtin: bool = False) -> Manifest:
         spec_version=SPEC_VERSION,
         id=source_id,
         name=_text(raw, "name", required=True, max_len=40),
-        version=checked(lambda: _validate_version(raw), "0.0.0"),
+        version=version,
         runtime_kind=kind,
         entry=entry,
         capabilities=capabilities,

@@ -96,6 +96,8 @@ def test_manifest_rejects_third_party_use_of_builtin_only_fields():
     (lambda data: data.__setitem__("titlePrefix", "Q\nQ"), "控制字符"),
     (lambda data: data.__setitem__("titlePrefix", "x" * 17), "超长"),
     (lambda data: data.__setitem__("titlePrefix", "VIP"), "内置标记"),
+    (lambda data: data.__setitem__("version", "1.0 beta"), "version"),
+    (lambda data: data.pop("version"), "version"),
 ])
 def test_manifest_validation_reports_the_offending_field(mutation, fragment):
     data = _manifest()
@@ -117,6 +119,19 @@ def test_track_is_optional_for_a_main_source():
         "runtime": {"kind": "python", "entry": "t.app:app"}, "capabilities": ["lyric"],
     })
     assert not lyrics_only.selectable and lyrics_only.qualities == {}
+
+
+def test_manifest_version_is_validated_before_errors_are_raised():
+    """version 不合法必须和其余字段一样被拒绝（此前在错误汇总之后校验，错误被吞掉）。"""
+    for bad in ("1.0 beta", "", None, 1, "x" * 40):
+        data = _manifest()
+        if bad is None:
+            data.pop("version", None)
+        else:
+            data["version"] = bad
+        with pytest.raises(ManifestError) as caught:
+            validate_manifest(data)
+        assert "version" in str(caught.value)
 
 
 def test_manifest_title_prefix_is_optional():

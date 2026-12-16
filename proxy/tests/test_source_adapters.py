@@ -324,6 +324,30 @@ def test_gateway_resolves_guid_source_segments_to_adapters(monkeypatch):
     assert resolve("kuwo", enabled_only=True) is None and resolve("netease", enabled_only=True) is None
 
 
+def test_gateway_wildcard_beats_unenabled_same_id_plugin(tmp_path, monkeypatch):
+    """已启用的 musicdl 通配源段优先于未启用的同名插件，避免插件的 id 截走 musicdl 平台曲目。
+
+    插件 id 与 musicdl 子平台名相同（如 kugou）时：插件未启用，musicdl 的
+    online:kugou:… 仍归 musicdl；插件本身成为当前音源时，该源段归插件。
+    """
+    _install(tmp_path, "kugou")
+    monkeypatch.setitem(p.CONF, "source", "")
+    _only(monkeypatch, "musicdl_enabled")
+    monkeypatch.setattr(p.SOURCE_GATEWAY, "registry", SourceRegistry(data_root=str(tmp_path)))
+    p.SOURCE_GATEWAY.forget_plugins()
+    try:
+        resolve = p.SOURCE_GATEWAY.backend_for_source
+        assert type(resolve("kugou")).__name__ == "MusicdlBackend"
+        assert type(resolve("kuwo")).__name__ == "MusicdlBackend"
+        # 插件启用后，该源段归插件
+        monkeypatch.setattr(p.SOURCE_GATEWAY, "conf", {**p.CONF, "source": "kugou",
+                                                       "source_plugin_url": "http://plugin.test"})
+        assert type(resolve("kugou")).__name__ == "HttpSourceBackend"
+        assert type(resolve("kuwo")).__name__ == "MusicdlBackend"
+    finally:
+        p.SOURCE_GATEWAY.forget_plugins()
+
+
 def test_env_watch_keeps_legacy_flags_coherent_with_the_authoritative_key(tmp_path, monkeypatch):
     for key in ("source", *LEGACY):
         monkeypatch.setitem(p.CONF, key, p.CONF.get(key))

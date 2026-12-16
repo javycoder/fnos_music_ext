@@ -147,21 +147,47 @@ class SourceGateway:
         return backend
 
     def backend_for_source(self, source_id: str, *, enabled_only: bool = False) -> SourceBackend | None:
-        """在线 GUID 的源段 → 后端。精确命中优先；未命中时回落到声明了通配源段的
-        已登记音源（musicdl 的条目以平台名为源段，online:kuwo:…）。
+        """在线 GUID 的源段 → 后端。
 
-        默认不看启用状态——与改造前一致，可用性由调用方经 _source_enabled 判定。
+        解析优先级：
+        1. 内置音源的源段归内置音源（未启用时由 accepts 判为不可用）；
+        2. 同名且已启用的音源（内置或第三方插件）；
+        3. 已启用的通配源段音源（musicdl，条目以平台名为源段）优先于未启用的
+           已安装插件，避免同 id 插件截走 musicdl 子平台的曲目；
+        4. 以上都没命中时再回落任意已登记音源，可用性交给 accepts 判定。
+
+        enabled_only=True 时只看启用中的音源（含通配回落）。
         """
         raw = str(source_id or "").strip()
         normalized = canonical_source_id(raw) or raw.lower()
         if not normalized:
             return None
-        resolve = self.backend if enabled_only else self.any_backend
-        backend = resolve(normalized)
+        if enabled_only:
+            backend = self.backend(normalized)
+            if backend is not None:
+                return backend
+            for candidate in self._builtin.values():
+                if candidate.wildcard_sources and self.backend(candidate.id) is not None:
+                    return candidate
+            return None
+        # 内置音源的源段始终归内置音源，即使它当前未启用
+        builtin = self._builtin.get(normalized)
+        if builtin is not None:
+            return builtin
+        if self.is_enabled(normalized):
+            backend = self.any_backend(normalized)
+            if backend is not None:
+                return backend
+        # 已启用的通配音源优先于未启用的同 id 插件
+        for candidate in self._builtin.values():
+            if candidate.wildcard_sources and self.backend(candidate.id) is not None:
+                return candidate
+        # 没有任何启用中的音源认领：保留按已登记音源解析的兼容行为
+        backend = self.any_backend(normalized)
         if backend is not None:
             return backend
         for candidate in self._builtin.values():
-            if candidate.wildcard_sources and resolve(candidate.id) is not None:
+            if candidate.wildcard_sources and self.any_backend(candidate.id) is not None:
                 return candidate
         return None
 
