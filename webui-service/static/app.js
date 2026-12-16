@@ -1461,7 +1461,8 @@ function savedProvider() {
   return providerFromValues(configValues);
 }
 
-// 点选未启用的音源：临时拉起其进程供预览（不写配置；5 分钟内未保存自动停止）
+// 点选未启用的音源：内置音源临时拉起其进程供预览（不写配置；5 分钟内未保存自动停止）；
+// 第三方音乐源不预览，后端直接返回「保存后生效」
 async function startPreview(provider) {
   try {
     const r = await api("/api/preview", {
@@ -1476,6 +1477,9 @@ async function startPreview(provider) {
         ? await loadStatus(3000, { notify: false }).catch(() => []) : [];
       if (notice.length) toast([message, ...notice].join("；"), "warn", 7000);
       else toast(message);
+    } else if (r.deferred) {
+      // 第三方音乐源：插件进程要等保存配置后才按新音源启动，这里只提示，不拉起进程
+      toast(`${PROVIDER_LABEL[provider] || provider}：${r.note || "保存后生效"}`);
     }
     return true;
   } catch (exc) {

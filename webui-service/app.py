@@ -2084,7 +2084,12 @@ class SourceReorderBody(BaseModel):
 
 @app.post("/api/preview")
 async def api_preview(body: PreviewBody, request: Request):
-    """点选未启用的音源卡片：临时拉起进程供预览（不写 .env，倒计时自动停止）。"""
+    """点选未启用的音源卡片。
+
+    内置音源：临时拉起进程供预览（不写 .env，倒计时自动停止）。
+    第三方音乐源：不做预览，直接提示「保存后生效」——插件进程只加载 .env 里
+    已保存的当前音源，没保存之前启动了也是空闲状态，健康检查过不了，只会白等。
+    """
     provider = body.provider
     if provider not in PROVIDERS and not _provider_known(provider):
         raise HTTPException(status_code=400, detail=(
@@ -2103,6 +2108,10 @@ async def api_preview(body: PreviewBody, request: Request):
     cur_p = current_provider(read_env())
     if cur_p == provider or (cur_p in ("netease", "musicbox") and provider in ("netease", "musicbox")):
         return {"ok": True, "preview": False, "note": "该音源已启用，进程常驻"}
+    if provider not in PROVIDERS:
+        # 第三方音乐源：不启动插件进程、不等健康检查、不进预览表，保存配置时由
+        # 保存流程按新的当前音源启动它
+        return {"ok": True, "preview": False, "deferred": True, "note": "保存后生效"}
     if provider in ("netease", "musicbox") and (
             _resident_state["active"]
             or (_resident_flag(read_env()) and _musicbox_proc_running())):
