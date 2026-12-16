@@ -131,6 +131,10 @@ async def open_stream(backend: Any, req: StreamRequest) -> OpenedStream | None:
             resp.extensions[SOURCE_EXT] = backend.id
             resp.extensions[STORABLE_EXT] = opened.storable
         resp = None  # 所有权转移给调用方
+        # 专用客户端随流一起交给调用方，由它在读完或出错后关闭。这里必须撤掉
+        # 「未交出」的标记：否则下面的 finally 会把它关掉，真实网络上首块之后
+        # 的字节就读不上来了（响应体一次给不完）。模拟传输首块即全部，测不出来。
+        prepared.owned = False
         return opened
     finally:
         if resp is not None:
