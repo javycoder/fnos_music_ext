@@ -68,18 +68,23 @@ class _UrlBackend:
 
 
 class _TwoPartServer:
-    """回环 HTTP 服务：先发响应头与前半段，稍后再发后半段。"""
+    """回环 HTTP 服务：先发响应头与前半段，等测试放行后再发后半段。
+
+    不用计时：放行之前后半段绝不会发出，「读到首块之后连接仍然可用」这个结论
+    就与机器负载、调度快慢无关。早先靠 sleep 等一小段时间再发后半段，全量测试
+    负载高时客户端没来得及在窗口内读首块，首块里混进后半段，用例误报失败。
+    """
 
     def __init__(self) -> None:
         self.server: asyncio.AbstractServer | None = None
+        self.release = asyncio.Event()   # 测试确认读到首块后置位，服务端才发后半段
 
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await reader.readuntil(b"\r\n\r\n")
             writer.write(HEAD + FIRST)
             await writer.drain()
-            # 留出时间让客户端读到首字节；过早关掉的客户端收不到后半段
-            await asyncio.sleep(0.25)
+            await self.release.wait()
             writer.write(REST)
             await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
@@ -104,19 +109,32 @@ class _TwoPartServer:
 @pytest.mark.anyio
 async def test_opened_stream_keeps_the_owned_client_open_until_the_caller_closes_it():
     """成功路径：首字节读到后，专用客户端随流交给调用方，读完之前不能被关。"""
-    async with _TwoPartServer() as url:
-        backend = _UrlBackend(url)
-        opened = await open_stream(backend, StreamRequest(request=None, guid="online:demo:1", track_id=url))
-        assert opened is not None
+    server = _TwoPartServer()
+    async with server as url:
+        # 断言失败时也要放行：服务端的处理器收到后半段的发送许可后才会结束
         try:
+            backend = _UrlBackend(url)
+            opened = await open_stream(
+                backend, StreamRequest(request=None, guid="online:demo:1", track_id=url))
+            assert opened is not None
+            # 后半段还没发。此刻专用客户端必须已经交给调用方，并且是打开的：
+            # 提前关闭它的实现在这一步就已经把它关了
             assert opened.owned is backend.clients[0]
             assert not opened.owned.is_closed
-            assert opened.first == FIRST
-            assert b"".join([chunk async for chunk in opened.chunks]) == REST
+            # 首块是前半段的一段（一次 socket 读取不一定拿得完 64 KiB）
+            assert opened.first, "首块不能为空"
+            assert FIRST.startswith(opened.first)
+            try:
+                server.release.set()
+                rest = b"".join([chunk async for chunk in opened.chunks])
+            finally:
+                await opened.response.aclose()
+                await opened.owned.aclose()
+            # 放行后才发来的后半段全部读到了
+            assert opened.first + rest == FIRST + REST
+            assert opened.owned.is_closed
         finally:
-            await opened.response.aclose()
-            await opened.owned.aclose()
-        assert opened.owned.is_closed
+            server.release.set()
 
 
 def _failing_backend(handler) -> _UrlBackend:
