@@ -4146,9 +4146,44 @@ def test_put_plugin_settings_and_secret_blank_keeps_existing(tmp_path, monkeypat
         assert webui.read_env()["PLUGIN_QQ_TOKEN"] == "secret-token"
 
 
-def test_preview_plugin_starts_slot(env_file, tmp_path, monkeypatch):
+def test_preview_plugin_defers_until_saved(env_file, tmp_path, monkeypatch):
+    """点选未启用的第三方音乐源：不拉起插件进程、不等健康检查，直接提示保存后生效。
+
+    插件进程只加载 .env 里已保存的当前音源，没保存之前启动了也是空闲状态，
+    健康检查过不了；原实现要白等约 30 秒才报「启动后未能通过健康检查」。
+    """
     _use_data_root(tmp_path, monkeypatch)
     _install_fake_plugin(tmp_path)
+    calls = []
+    polled = []
+
+    def fake(*args, timeout=20.0):
+        calls.append(tuple(args))
+        return 0, "ok"
+
+    monkeypatch.setattr(webui, "supervisorctl", fake)
+    _mock_http(lambda request: (polled.append(str(request.url)),
+                                httpx.Response(200, json={"ok": True}))[1])
+    with authed_client() as client:
+        r = client.post("/api/preview", json={"provider": PLUGIN_ID})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["ok"] is True and body["preview"] is False
+        assert body["note"] == "保存后生效"
+        # 既不启动插件槽位，也不做健康检查
+        assert calls == []
+        assert polled == []
+        # 不进预览表：没有到期回收，也不会在保存时被当成残留预览停掉
+        assert PLUGIN_ID not in webui._preview_until
+        assert client.post("/api/preview", json={"provider": "ghost"}).status_code == 400
+    assert "FNMUSIC_SOURCE" not in env_file.read_text(encoding="utf-8")
+
+
+def test_preview_plugin_already_enabled(env_file, tmp_path, monkeypatch):
+    """第三方音乐源已是当前音源：与内置音源一致，提示已启用，不启动进程。"""
+    _use_data_root(tmp_path, monkeypatch)
+    _install_fake_plugin(tmp_path)
+    env_file.write_text(f"{BASE_ENV}FNMUSIC_SOURCE='{PLUGIN_ID}'\n", encoding="utf-8")
     calls = []
 
     def fake(*args, timeout=20.0):
@@ -4156,11 +4191,9 @@ def test_preview_plugin_starts_slot(env_file, tmp_path, monkeypatch):
         return 0, "ok"
 
     monkeypatch.setattr(webui, "supervisorctl", fake)
-    _mock_http(lambda request: httpx.Response(200, json={"ok": True}))
     with authed_client() as client:
         r = client.post("/api/preview", json={"provider": PLUGIN_ID})
         assert r.status_code == 200, r.text
-        assert r.json()["preview"] is True
-        assert ("start", "source-plugin") in calls
-        assert PLUGIN_ID in webui._preview_until
-        assert client.post("/api/preview", json={"provider": "ghost"}).status_code == 400
+        assert r.json() == {"ok": True, "preview": False, "note": "该音源已启用，进程常驻"}
+    assert calls == []
+    assert PLUGIN_ID not in webui._preview_until

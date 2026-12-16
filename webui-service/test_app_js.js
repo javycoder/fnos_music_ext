@@ -5362,6 +5362,30 @@ test("第三方音乐源：/api/sources 渲染卡片与设置面板、切换提�
   assert.ok(!els.get("#plugin-panels").innerHTML.includes("qqmusic"));
 });
 
+test("第三方音乐源：点选未启用的卡片不拉起进程，直接提示保存后生效", async () => {
+  reset();
+  // 已保存的音源是 musicdl；用户点选未启用的第三方音乐源
+  vm.runInThisContext('PROVIDER_LABEL.qqmusic = "QQ 音乐"; configValues = { FNMUSIC_SOURCE: "musicdl" };');
+  // 后端不再临时启动插件进程（保存前启动了也是空闲状态），直接返回「保存后生效」
+  enqueue("/app/fnmusic-ext/api/preview", { ok: true, preview: false, deferred: true, note: "保存后生效" });
+  await global.handleProviderRadioChange("qqmusic");
+  assert.strictEqual(els.get("#toast").textContent, "QQ 音乐：保存后生效");
+  assert.strictEqual(els.get("#toast").className, "toast ");
+  // 保存栏照常提示未保存
+  assert.strictEqual(els.get("#save-note").textContent, "音源切换需保存后生效");
+  // 只发一次预览请求，且不去拉 musicdl 的平台列表
+  const previews = fetchCalls.filter((c) => c.path.endsWith("/api/preview"));
+  assert.strictEqual(previews.length, 1);
+  assert.deepStrictEqual(JSON.parse(previews[0].body), { provider: "qqmusic" });
+  assert.strictEqual(fetchCalls.filter((c) => c.path.endsWith("/api/platforms")).length, 0);
+
+  // 已启用的音源：后端返回「已启用」时不额外弹提示
+  els.get("#toast").textContent = "";
+  enqueue("/app/fnmusic-ext/api/preview", { ok: true, preview: false, note: "该音源已启用，进程常驻" });
+  assert.strictEqual(await global.startPreview("qqmusic"), true);
+  assert.strictEqual(els.get("#toast").textContent, "");
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;
