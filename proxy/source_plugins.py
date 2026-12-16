@@ -521,8 +521,20 @@ def install(source: str, *, env_file: str | None = None, data_root: str | None =
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
+    # 装的正是当前音源：运行中的插件进程还是旧代码。新版本刚通过冒烟检查，重启
+    # 插件槽位让它换上新版；重启不了（开发机上没有 supervisorctl 等）就提示怎么生效
+    restarted: bool | None = None
+    if str(env.get(SOURCE_ENV_KEY) or "").strip() == source_id:
+        ok, detail = _control_process(env, "restart")
+        restarted = ok
+        if ok:
+            say(f"{source_id} 是当前音源：已重启插件进程，新版本已生效")
+        else:
+            say(f"{source_id} 是当前音源，但插件进程没有重启成功（{detail or '原因未知'}）："
+                f"请在管理页「音乐源」里保存一次，或重启音源容器，新版本才会生效")
     return {"id": manifest.id, "name": manifest.name, "version": manifest.version,
-            "path": str(target), "upgraded": upgraded, "settings": list(manifest.settings)}
+            "path": str(target), "upgraded": upgraded, "settings": list(manifest.settings),
+            "restarted": restarted}
 
 
 def uninstall(source_id: str, *, purge: bool = False, env_file: str | None = None,
@@ -627,7 +639,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "install":
             result = install(args.source, env_file=env_file, data_root=args.data_root, log=say)
             say(f"已安装 {result['id']} {result['version']}（{result['path']}）")
-            say("安装不会自动启用：请在管理页「音乐源」里选择它并保存。")
+            if result["restarted"] is None:
+                # 不是当前音源：装好了也不会用上
+                say("安装不会自动启用：请在管理页「音乐源」里选择它并保存。")
             return 0
         if args.command == "uninstall":
             result = uninstall(args.source_id, purge=args.purge, env_file=env_file,

@@ -299,6 +299,44 @@ def test_uninstall_unknown_raises(env):
         sp.uninstall("ghost", env_file=env["env_file"], data_root=env["data_root"])
 
 
+# ---------------------------------------------------------------- 升级与插件进程 ----
+
+def test_upgrade_of_current_source_restarts_the_slot(env, monkeypatch, capsys):
+    """升级的正是当前音源：新版本通过冒烟检查后重启插件进程，运行中的进程才换成新版。"""
+    _install_ok(env)
+    env["env_path"].write_text("FNMUSIC_SOURCE=qqmusic\n", encoding="utf-8")
+    plugin = _make_plugin(env["tmp"] / "pkg-v2", manifest_patch={"version": "0.2.0"})
+    actions: list[str] = []
+    monkeypatch.setattr(sp, "_control_process", lambda env_, action, program="source-plugin": actions.append(action) or (True, ""))
+    assert sp.main(["--env-file", env["env_file"], "--data-root", env["data_root"], "install", str(plugin)]) == 0
+    out = capsys.readouterr().out
+    assert actions == ["restart"]
+    assert "已安装 qqmusic 0.2.0" in out and "已重启插件进程" in out
+    assert "不会自动启用" not in out  # 它已经是当前音源，再说「去管理页选中」是误导
+
+
+def test_upgrade_of_current_source_reports_a_failed_restart(env, monkeypatch):
+    """重启不了（开发机上没有 supervisorctl）：安装照常成功，但明确提示新版本还没生效。"""
+    _install_ok(env)
+    env["env_path"].write_text("FNMUSIC_SOURCE=qqmusic\n", encoding="utf-8")
+    monkeypatch.setattr(sp, "_control_process", lambda *a, **k: (False, "找不到 supervisorctl"))
+    lines: list[str] = []
+    result = sp.install(str(_make_plugin(env["tmp"] / "pkg-v2")), env_file=env["env_file"],
+                        data_root=env["data_root"], log=lines.append)
+    assert result["upgraded"] is True and result["restarted"] is False
+    assert any("没有重启成功" in line and "找不到 supervisorctl" in line for line in lines)
+
+
+def test_install_of_non_current_source_leaves_the_slot_alone(env, monkeypatch):
+    """装的不是当前音源：不碰正在运行的插件进程。"""
+    _install_ok(env)
+    env["env_path"].write_text("FNMUSIC_SOURCE=netease\n", encoding="utf-8")
+    actions: list[str] = []
+    monkeypatch.setattr(sp, "_control_process", lambda env_, action, program="source-plugin": actions.append(action) or (True, ""))
+    result = sp.install(str(_make_plugin(env["tmp"] / "pkg-v2")), env_file=env["env_file"], data_root=env["data_root"])
+    assert result["upgraded"] is True and result["restarted"] is None and actions == []
+
+
 def test_list_and_info_reflect_registry_and_enabled_state(env, capsys):
     _install_ok(env)
     env["env_path"].write_text("FNMUSIC_SOURCE=qqmusic\n", encoding="utf-8")
