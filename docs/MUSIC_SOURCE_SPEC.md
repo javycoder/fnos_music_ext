@@ -48,7 +48,7 @@ my-source/
 - 不得写入安装目录之外的任何位置；状态（登录凭据、缓存）只能写进 `FNMUSIC_SOURCE_DATA_DIR`
   指向的目录（已创建，属主为运行用户）。凭据文件权限请设为 `0600`。
 - 只监听宿主指定的 `HOST` / `PORT` 环境变量（默认 `127.0.0.1:8006`），不要监听 `0.0.0.0`。
-- 单个请求应当在合理时间内返回；宿主侧有超时（搜索默认 30 s、取流 15 s、歌词 10 s），超时按失败处理。
+- 单个请求应当在合理时间内返回：宿主对每次能力调用有 20 s 超时，超时按失败处理（`upstream_unavailable`）。
 
 ## 3. manifest.json
 
@@ -90,7 +90,7 @@ my-source/
 | `streamModes` | 有 `stream` 则必需 | `url`（直链）/ `relay`（中继）的非空子集，见 §4.3 |
 | `pagination` | | `search` 是否支持翻页（`page` > 1）。默认 `false`；为 `false` 时宿主不做深分页 |
 | `settings[]` | | 可选的管理页设置项，见 §8 |
-| `account` | | 声明登录方式：`methods` 取值 `qr`；`qrTypes` 如 `["qq","wx"]`，仅用于管理页提示 |
+| `account` | | 声明登录方式：`methods` 取值 `qr`；`qrTypes` 如 `["qq","wx"]`。宿主当前不读取这个字段，登录入口由音乐源自己提供（见 §4.4） |
 | 其余字段 | | `description`（≤ 400）、`author`、`homepage`、`license` 仅作展示 |
 
 未列出的顶层字段会被忽略（向前兼容）。校验失败时安装命令会逐条打印原因，不合规的目录不会出现在管理页。
@@ -189,7 +189,7 @@ Content-Type: application/json
 - 未登录 / 无权益返回 `no_permission`（不要返回一个只能试听的地址来冒充成功）。
 
 **`lyric`** — 请求 `{"track": Track}`；返回 `{"ok": true, "lyric", "tlyric"?, "klyric"?, "lyric_user"?, "trans_user"?}`
-（LRC 文本；`tlyric` 为翻译）。没有歌词返回 `{"ok": true, "lyric": null}`。
+（LRC 文本；`tlyric` 为翻译，`klyric` 为逐字歌词）。宿主当前只使用 `lyric` 正文。没有歌词返回 `{"ok": true, "lyric": null}`。
 
 #### 交付模型
 
@@ -237,9 +237,12 @@ Content-Type: application/json
 | `platforms` | `list` | — | 启用中的子平台 |
 | `script_sources` | `list` `import` `upload` `verify` `set_enabled` `reorder` `delete` | 见洛雪 `/api/v1/source*` |
 
-扩展能力由宿主「按能力挂载」：当前音源没有声明某个能力时，对应的管理页面板与功能入口不出现，
-代理对相关的官方接口沿用「该音源未启用」时的既有回退（走官方上游）。**没有声明的操作不要
-在清单里声明能力**；声明了却没有实现，宿主按 `unsupported` 处理并在日志里记一条。
+**宿主当前只调用四个核心能力**：`search`、`track`、`stream`、`lyric`（§4.3）。本节的多操作能力
+是为对齐内置服务预留的接口形状：内置音源的榜单、歌单、推荐、账号功能由管理页直接访问各自的
+内置服务，不经这套接口。当前音源是第三方音乐源时，这些面板按网易 / 洛雪的启用开关隐藏，代理对
+相关的官方接口沿用「该音源未启用」时的既有回退（走官方上游）。第三方音乐源可以实现这些能力，
+供音乐源自己的工具或后续版本的宿主使用；宿主暂不调用。**没有实现的操作不要在清单里声明能力**；
+声明了却没有实现，宿主按 `unsupported` 处理并在日志里记一条。
 
 ## 5. 运行环境
 
@@ -256,7 +259,7 @@ Content-Type: application/json
 | `FNMUSIC_SOURCE_DATA_DIR` | 专属状态目录（可写）。登录凭据等只能写在这里 |
 | `FNMUSIC_SOURCE_DIR` | 安装目录（只读使用，升级时会被整体替换） |
 | `PLUGIN_*` | `.env` 中 `settings[]` 声明过的设置项，以环境变量形式传入 |
-| `FNMUSIC_LOG_DIR` | 日志目录（可选使用） |
+| `FNMUSIC_LOG_DIR` | 宿主导出的日志目录，随环境透传（容器内 `/data/logs`）；本机直接调试时可能没有，要容忍它不存在 |
 
 4. 导入 `runtime.entry` 指向的 ASGI app，用 uvicorn 提供服务；
 5. 在同一端口上代答 `GET /source/v1/manifest`（清单原文）与 `GET /healthz`。
@@ -345,7 +348,7 @@ JSON、或不是 2xx 且没有给出 `error.code` 时，宿主按状态码映射
 
 ```bash
 # Docker 形态
-sudo ./sourcectl.sh install  <zip | 目录 | URL>   # 解包校验 → 落位 → 装依赖 → 冒烟检查 → 失败回滚
+sudo ./sourcectl.sh install  <zip | 目录 | URL>   # 解包校验 → 装依赖 → 落位 → 冒烟检查 → 失败回滚
 sudo ./sourcectl.sh uninstall <id> [--purge]      # 内置音源拒绝卸载；--purge 才删状态目录
 ./sourcectl.sh list | info <id>
 # 原生形态
@@ -363,7 +366,8 @@ sudo ./sourcectl.sh --native install …            # 用 .venv-sources 的解�
 
 ## 10. 实现检查清单
 
-- [ ] `manifest.json` 通过校验：`python3 tools/check_source_contract.py <base_url>`（对运行中的音乐源做一致性检查，可独立运行）
+- [ ] 清单能被宿主解析：安装时 `sourcectl.sh` 会校验 `manifest.json`；也可以先对运行中的音乐源做一致性检查（可独立运行）：
+      `python3 tools/check_source_contract.py --base-url <音乐源地址> --manifest manifest.json`
 - [ ] `id` 不含冒号、不与内置重名；目录名与 `id` 一致
 - [ ] `search` 返回的每个 `Track` 有 `id` 与 `title`，取流所需字段都在 `meta` 里
 - [ ] `stream` 只在真正拿到可播放地址时返回成功；无权益返回 `no_permission`
@@ -376,4 +380,5 @@ sudo ./sourcectl.sh --native install …            # 用 .venv-sources 的解�
 
 - 破坏性变更（删除能力、改字段语义）→ 提升 `specVersion`，宿主拒绝安装不认识的版本。
 - 新增能力 / 操作 / 可选字段 → 不改 `specVersion`，宿主对未知字段一律忽略。
-- 音乐源自身的版本写在 `version`，重新安装同一 `id` 即升级（依赖或清单变化会触发依赖重装）。
+- 音乐源自身的版本写在 `version`，重新安装同一 `id` 即升级：每次安装都在暂存目录里重新装一遍依赖；
+  替换旧版本后做冒烟检查，失败自动回滚到上一版。
