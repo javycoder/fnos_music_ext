@@ -1,5 +1,6 @@
 """搜索结果在线来源标记：netease→[music box]、musicdl→[dl]、lx→逐曲 [脚本名-平台]
-（如 [墨澜-kg]；脚本无法归属落 lx，平台未知回退激活源备注名或 [lx]）。
+（如 [墨澜-kg]；脚本无法归属落 lx，平台未知回退激活源备注名或 [lx]）、
+第三方音乐源→清单 titlePrefix 声明的 [文字]（未声明不加标记）。
 
 标记仅改下发显示的 title/name（搜索结果列表），本地条目与收藏/历史/元数据等
 其余出口保持干净标题；播放事件上报入库前剥离标记，业务逻辑不受影响。
@@ -7,6 +8,7 @@
 import asyncio
 import json
 import os
+import shutil
 import time
 
 import httpx
@@ -375,6 +377,74 @@ def test_strip_source_tag_precise(monkeypatch):
     assert strip_source_tag("[AI生成] 晴天") == "[AI生成] 晴天"
     assert strip_source_tag("晴天") == "晴天"
     assert strip_source_tag("") == ""
+
+
+def _install_plugins_with_prefix(tmp_path, monkeypatch, **prefixes):
+    """把音乐源注册表指向临时数据卷，并写入若干第三方音乐源的清单。
+
+    参数名是音源 id，值是清单里的 titlePrefix（None 表示不声明）。
+    """
+    from proxy.music_source import SourceRegistry
+
+    root = tmp_path / "sources-data"
+    for source_id, prefix in prefixes.items():
+        plugin_dir = root / "music-sources" / source_id
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "specVersion": 1, "id": source_id, "name": source_id, "version": "1.0.0",
+            "runtime": {"kind": "python", "entry": "fake.app:app"},
+            "capabilities": ["search", "stream"],
+            "qualities": [{"quality": "standard", "storable": True}],
+            "streamModes": ["url"],
+        }
+        if prefix is not None:
+            manifest["titlePrefix"] = prefix
+        (plugin_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(pa.SOURCE_GATEWAY, "registry", SourceRegistry(data_root=str(root)))
+
+
+def test_third_party_source_shows_only_its_declared_prefix(tmp_path, monkeypatch):
+    """第三方音乐源：显示清单声明的 titlePrefix，未声明则不加任何标记（不再冒用 [dl]）。"""
+    _install_plugins_with_prefix(tmp_path, monkeypatch, qqmusic="QQ", bare=None)
+    assert source_display_prefix("qqmusic") == "[QQ] "
+    assert source_display_prefix("bare") == ""
+    # musicdl 的条目以平台名为源段（online:kuwo:…）：不是已安装的第三方音乐源，仍是 [dl]
+    assert source_display_prefix("kuwo") == "[dl] "
+    assert source_display_prefix("musicdl") == "[dl] "
+    # 内置音源不变
+    assert source_display_prefix("netease") == "[music box] "
+    assert source_display_prefix("") == ""
+
+
+def test_third_party_prefix_follows_install_and_uninstall(tmp_path, monkeypatch):
+    """标记跟着安装状态走：卸载后不再显示，也不再剥离。"""
+    _install_plugins_with_prefix(tmp_path, monkeypatch, qqmusic="QQ")
+    assert source_display_prefix("qqmusic") == "[QQ] "
+    assert strip_source_tag("[QQ] 晴天") == "晴天"
+    shutil.rmtree(tmp_path / "sources-data" / "music-sources" / "qqmusic")
+    assert source_display_prefix("qqmusic") == "[dl] "
+    assert strip_source_tag("[QQ] 晴天") == "[QQ] 晴天"
+
+
+def test_third_party_prefix_is_stripped_with_vip(tmp_path, monkeypatch):
+    """声明的标记可剥离：与 [VIP] 叠加时逐层剥净；最长的标记优先匹配。"""
+    _install_plugins_with_prefix(tmp_path, monkeypatch, qqmusic="QQ", long="QQ 音乐")
+    assert strip_source_tag("[QQ] [VIP] 晴天") == "晴天"
+    assert strip_source_tag("[VIP] [QQ] 晴天") == "晴天"
+    # 优先匹配最长的标记，不会只剥掉 [QQ] 留下 "音乐] "
+    assert strip_source_tag("[QQ 音乐] 晴天") == "晴天"
+    # 不是任何已声明标记的方括号内容不动
+    assert strip_source_tag("[QQ音乐] 晴天") == "[QQ音乐] 晴天"
+
+
+def test_build_online_track_third_party_prefix(tmp_path, monkeypatch):
+    _install_plugins_with_prefix(tmp_path, monkeypatch, qqmusic="QQ", bare=None)
+    declared = {"id": "online:qqmusic:1", "source": "qqmusic", "title": "晴天", "artist": "周杰伦"}
+    assert build_online_track(declared, mark_source=True)["title"] == "[QQ] 晴天"
+    # 其余出口保持干净标题
+    assert build_online_track(declared)["title"] == "晴天"
+    undeclared = {"id": "online:bare:1", "source": "bare", "title": "晴天", "artist": "周杰伦"}
+    assert build_online_track(undeclared, mark_source=True)["title"] == "晴天"
 
 
 def test_build_online_track_mark_source_only_title():

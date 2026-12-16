@@ -92,6 +92,10 @@ def test_manifest_rejects_third_party_use_of_builtin_only_fields():
     (lambda data: data.__setitem__("settings", [{"key": "PLUGIN_A", "kind": "str", "label": "x"}]), "PLUGIN_"),
     (lambda data: data.__setitem__("settings", [{"key": "PLUGIN_AA", "kind": "enum", "label": "x",
                                                  "values": ["a"], "default": "b"}]), "default"),
+    (lambda data: data.__setitem__("titlePrefix", "[QQ]"), "方括号"),
+    (lambda data: data.__setitem__("titlePrefix", "Q\nQ"), "控制字符"),
+    (lambda data: data.__setitem__("titlePrefix", "x" * 17), "超长"),
+    (lambda data: data.__setitem__("titlePrefix", "VIP"), "内置标记"),
 ])
 def test_manifest_validation_reports_the_offending_field(mutation, fragment):
     data = _manifest()
@@ -113,6 +117,19 @@ def test_track_is_optional_for_a_main_source():
         "runtime": {"kind": "python", "entry": "t.app:app"}, "capabilities": ["lyric"],
     })
     assert not lyrics_only.selectable and lyrics_only.qualities == {}
+
+
+def test_manifest_title_prefix_is_optional():
+    """titlePrefix：第三方音乐源声明的搜索结果来源标记；不写就不加任何标记。"""
+    assert validate_manifest(_manifest()).title_prefix == ""
+    assert validate_manifest(_manifest()).title_tag == ""
+    # 首尾空白去掉；方括号与结尾空格由宿主补齐
+    declared = validate_manifest(_manifest(titlePrefix="  QQ 音乐 "))
+    assert declared.title_prefix == "QQ 音乐"
+    assert declared.title_tag == "[QQ 音乐] "
+    assert declared.to_json()["titlePrefix"] == "  QQ 音乐 "   # 清单原样对外，不改动作者的内容
+    # 中文与 16 个字符的上限
+    assert validate_manifest(_manifest(titlePrefix="x" * 16)).title_prefix == "x" * 16
 
 
 def test_manifest_storable_must_be_explicit_per_tier():
@@ -479,6 +496,29 @@ def test_gateway_normalizes_backend_crashes_and_leaks_no_secrets_in_logs(tmp_pat
     assert "source=musicdl capability=search" in caplog.text
 
 
+def test_plugin_search_results_show_only_the_declared_prefix(tmp_path, reference, slot, monkeypatch):
+    """走完整链路（线协议 → 条目 → 搜索结果显示）：第三方音乐源的来源标记只认清单 titlePrefix。"""
+    import proxy.app as pa
+
+    def shown_titles(folder: str, manifest: dict) -> list[str]:
+        # 每个场景用各自的数据卷（安装辅助函数要求目录不存在）
+        root = tmp_path / folder
+        registry = SourceRegistry(data_root=str(root))
+        _install_plugin(root, "qqmusic", manifest)
+        # 显示标记时查的是应用主体里那个音乐源入口对象的注册表，换成同一个数据卷
+        monkeypatch.setattr(pa.SOURCE_GATEWAY, "registry", registry)
+        gateway = SourceGateway({"source": "qqmusic", "source_plugin_url": "http://plugin.test"},
+                                registry=registry, http_factory=lambda url: _http(reference, None, url))
+        page = asyncio.run(gateway.backend("qqmusic").search("稻香", limit=2))
+        # 与搜索接口下发前 merge_online_tracks 的调用方式一致
+        return [pa.build_online_track(item, mark_source=True)["title"] for item in page.items]
+
+    assert shown_titles("declared", _manifest(id="qqmusic", titlePrefix="REF")) == [
+        "[REF] 稻香 第1首", "[REF] 稻香 第2首"]
+    # 不声明 titlePrefix：不加任何标记（此前会冒用 musicdl 的 [dl]）
+    assert shown_titles("bare", _manifest(id="qqmusic")) == ["稻香 第1首", "稻香 第2首"]
+
+
 def test_spec_constants_match_the_document():
     text = (Path(__file__).resolve().parents[2] / "docs" / "MUSIC_SOURCE_SPEC.md").read_text(encoding="utf-8")
     for capability in source_spec.CAPABILITIES:
@@ -486,6 +526,8 @@ def test_spec_constants_match_the_document():
     for code in source_spec.ERROR_CODES:
         assert f"`{code}`" in text
     assert f"specVersion = {source_spec.SPEC_VERSION}" in text
+    # 规范里写明了来源标记字段与它的格式限制
+    assert "`titlePrefix`" in text and f"{source_spec.TITLE_PREFIX_MAX}" in text
 
 
 # ------------------------------------------------- 一致性检查脚本（真实端口）----
