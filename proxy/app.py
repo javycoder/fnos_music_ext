@@ -13854,6 +13854,10 @@ async def _probe_upstream_auth(request: Request, client: httpx.AsyncClient) -> t
     返回 (is_authed, user_guid, error_response)。
     """
     headers = copy_incoming_headers(request)
+    # 飞牛服务端校验 authx 与请求路径匹配，探测 /user/me 时需重签路径签名，避免复用原接口签名触发误判
+    for header_key in list(headers.keys()):
+        if header_key.lower() == "authx":
+            headers[header_key] = authx_header("/music/api/v1/user/me")
     try:
         probe_req = client.build_request("GET", "/music/api/v1/user/me", headers=headers)
         probe_resp = await client.send(probe_req)
@@ -16889,14 +16893,88 @@ def _netease_artist_track_info(row: dict, fallback_album: str = "", fallback_cov
 def _artist_list_params(request: Request, max_size: int) -> tuple[int, int]:
     try:
         page = max(int(request.query_params.get("page") or 1), 1)
-        size = min(max(int(request.query_params.get("size") or 50), 1), max_size)
+        raw_size = int(request.query_params.get("size") or 50)
+        # 移动端部分客户端传 size=-1 请求全量列表，先保留 -1 由调用方按全量上限处理
+        if raw_size == -1:
+            return page, -1
+        size = min(max(raw_size, 1), max_size)
         return page, size
     except (TypeError, ValueError):
         return 1, 50
 
 
-def _artist_online_track_cards(infos: list[dict]) -> list[dict]:
-    tracks = [dict(build_online_track(info), createdAt=0, updatedAt=0) for info in infos]
+def _normalize_artist_refs(raw_artists: Any, track_guid: str) -> list[dict]:
+    """确保歌曲或专辑关联的歌手列表非空且包含整数时间戳。"""
+    refs: list[dict] = []
+    if isinstance(raw_artists, list):
+        for item in raw_artists:
+            if not isinstance(item, dict):
+                continue
+            ref = dict(item)
+            name = str(ref.get("name") or "").strip()
+            guid = str(ref.get("guid") or "").strip()
+            if not name and not guid:
+                continue
+            if not name:
+                ref["name"] = "未知艺术家"
+            if not guid:
+                ref["guid"] = fake_official_guid(f"{track_guid}:artist")
+            if ref.get("createdAt") is None:
+                ref["createdAt"] = 0
+            if ref.get("updatedAt") is None:
+                ref["updatedAt"] = 0
+            refs.append(ref)
+    if not refs:
+        refs.append({
+            "guid": fake_official_guid(f"{track_guid}:artist"),
+            "name": "未知艺术家",
+            "coverId": None,
+            "createdAt": 0,
+            "updatedAt": 0,
+        })
+    return refs
+
+
+def _normalize_track_album(raw_album: Any, track_guid: str, cover_id: Any) -> dict:
+    """规范化在线歌曲的专辑对象，避免名称为空或缺少时间戳与可空字段。"""
+    album_obj = dict(raw_album) if isinstance(raw_album, dict) else {}
+    if not str(album_obj.get("guid") or "").strip():
+        album_obj["guid"] = fake_official_guid(f"{track_guid}:album")
+    if not str(album_obj.get("name") or "").strip():
+        album_obj["name"] = "未知专辑"
+    if "coverId" not in album_obj:
+        album_obj["coverId"] = cover_id
+    if album_obj.get("createdAt") is None:
+        album_obj["createdAt"] = 0
+    if album_obj.get("updatedAt") is None:
+        album_obj["updatedAt"] = 0
+    album_obj.setdefault("releaseDate", None)
+    album_obj.setdefault("barcode", None)
+    if isinstance(album_obj.get("artists"), list):
+        album_obj["artists"] = _normalize_artist_refs(album_obj["artists"], album_obj["guid"])
+    return album_obj
+
+
+def _artist_online_track_cards(infos: list[dict], *, template: dict | None = None) -> list[dict]:
+    tracks: list[dict] = []
+    for info in infos:
+        base_track = dict(build_online_track(info), createdAt=0, updatedAt=0)
+        track_guid = str(base_track.get("guid") or "")
+        base_track.setdefault("year", None)
+        base_track.setdefault("discNo", None)
+        base_track.setdefault("trackNo", None)
+        base_track.setdefault("isrc", None)
+        base_track["artists"] = _normalize_artist_refs(base_track.get("artists"), track_guid)
+        base_track["album"] = _normalize_track_album(
+            base_track.get("album"), track_guid, base_track.get("coverId"),
+        )
+        if template:
+            # 继承同页官方歌曲骨架字段，确保移动端模型解析与本地曲目保持一致
+            merged = deepcopy(template)
+            merged.update(base_track)
+            tracks.append(merged)
+        else:
+            tracks.append(base_track)
     register_online_meta(tracks)
     return tracks
 
@@ -16940,13 +17018,20 @@ async def _merged_artist_response(request: Request, guid: str, kind: str) -> Res
         local = _artist_scoped_sort(local, kind, sort)
         if kind == "album" and "title" in sort.lower():
             online = _artist_scoped_sort(online, kind, sort)
-        start = (page - 1) * size
-        end = start + size
-        online_page = online[max(0, start - len(local)):max(0, end - len(local))]
+        if size == -1:
+            local_page = local
+            online_page = online
+        else:
+            start = (page - 1) * size
+            end = start + size
+            local_page = local[start:end]
+            online_page = online[max(0, start - len(local)):max(0, end - len(local))]
         provider = catalog["provider"]
-        online_cards = (_artist_online_track_cards(online_page) if kind == "track"
-                        else _artist_online_album_cards(provider, online_page))
-        payload = _artist_page_envelope(request, len(local) + len(online), local[start:end] + online_cards)
+        if kind == "track":
+            online_cards = _artist_online_track_cards(online_page, template=official_track_template(local))
+        else:
+            online_cards = _artist_online_album_cards(provider, online_page)
+        payload = _artist_page_envelope(request, len(local) + len(online), local_page + online_cards)
     return JSONResponse(content=disguise_client_json(payload))
 
 
@@ -16955,6 +17040,7 @@ async def track_artist_detail_list(request: Request):
     raw_guid = str(
         request.query_params.get("artistGUID")
         or request.query_params.get("artistGuid")
+        or request.query_params.get("artistId")
         or request.query_params.get("guid")
         or request.query_params.get("id")
         or ""
@@ -16970,7 +17056,10 @@ async def track_artist_detail_list(request: Request):
     if entry.get("pending") and not await _verify_pending_artist(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂无法确认歌手身份", "data": None})
     source = str(entry.get("source") or "")
-    page, size = _artist_list_params(request, 100 if source == "netease" else 200)
+    max_size = 100 if source == "netease" else 200
+    page, size = _artist_list_params(request, max_size)
+    if size == -1:
+        page, size = 1, max_size
     sort = str(request.query_params.get("sort") or "").lower()
     order = "time" if "createdat" in sort else "hot"
     if not _artist_provider(entry):
@@ -17043,6 +17132,7 @@ async def album_artist_detail_list(request: Request):
     raw_guid = str(
         request.query_params.get("artistGUID")
         or request.query_params.get("artistGuid")
+        or request.query_params.get("artistId")
         or request.query_params.get("guid")
         or request.query_params.get("id")
         or ""
@@ -17058,6 +17148,8 @@ async def album_artist_detail_list(request: Request):
     if entry.get("pending") and not await _verify_pending_artist(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂无法确认歌手身份", "data": None})
     page, size = _artist_list_params(request, 100)
+    if size == -1:
+        page, size = 1, 100
     if not _artist_provider(entry):
         return JSONResponse(content={"code": -1, "msg": "该音源暂不支持歌手专辑", "data": None})
     body = await _artist_online_page(request.app, entry, "albums", page, size)
@@ -17099,7 +17191,13 @@ def _artist_online_album_cards(entry: dict, rows: list) -> list[dict]:
                     artist_real_guid("lx", platform_id, item["artist_id"]),
                     source="lx", platform=platform_id, artist_id=item["artist_id"], name=artist_name,
                 )
-                album["artists"] = [{"guid": artist_fake, "name": artist_name, "coverId": None}]
+                album["artists"] = [{
+                    "guid": artist_fake,
+                    "name": artist_name,
+                    "coverId": None,
+                    "createdAt": 0,
+                    "updatedAt": 0,
+                }]
             albums.append(album)
     return albums
 
@@ -17131,7 +17229,7 @@ def _netease_album_card(
     card = _album_list_obj(guid, name, artist, guid, track_count)
     artist_refs = _track_artist_list({"artists": artists}, guid, "netease", artist, name) if artists else []
     if artist_refs:
-        card["artists"] = artist_refs
+        card["artists"] = _normalize_artist_refs(artist_refs, guid)
     return card
 
 

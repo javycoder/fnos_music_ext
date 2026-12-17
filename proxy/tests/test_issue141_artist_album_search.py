@@ -854,3 +854,116 @@ def test_issue141_netease_album_card_artist_is_clickable(monkeypatch):
 
     assert detail["code"] == 0
     assert detail["data"]["name"] == "网易歌手0"
+
+
+def test_issue175_artist_detail_list_size_minus_one_artist_id_and_track_schema(monkeypatch):
+    """#175：size=-1 不应被夹断为 1，支持 artistId 参数并补齐歌手与专辑结构字段。"""
+    from proxy.scan_auth import authx_header
+
+    captured: list[tuple[str, int, int, str]] = []
+    seen_authx: list[str | None] = []
+    fake_guid = app_mod.register_fake_artist(
+        "netease:artist:99001", source="netease", platform="", artist_id="99001", name="测试歌手",
+    )
+
+    async def fake_online_page(_app, _entry, kind, page, size, order="hot"):
+        captured.append((kind, page, size, order))
+        if kind == "tracks":
+            return {
+                "total": 2,
+                "rows": [
+                    {"id": "101", "name": "缺字段曲目一", "artists": [], "album": "", "duration_ms": 180000},
+                    {"id": "102", "name": "完整曲目二", "artists": [{"id": "99001", "name": "测试歌手"}],
+                     "album": "测试专辑", "duration_ms": 200000},
+                ],
+            }
+        return {
+            "total": 1,
+            "rows": [
+                {"id": "201", "name": "测试专辑", "artist_id": "99001", "artist": "测试歌手",
+                 "artists": [{"id": "99001", "name": "测试歌手"}], "size": 10},
+            ],
+        }
+
+    def upstream_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/music/api/v1/user/me":
+            seen_authx.append(request.headers.get("authx"))
+            return httpx.Response(200, json={"code": 0, "data": {"guid": "user-175"}})
+        return httpx.Response(404)
+
+    monkeypatch.setattr(app_mod, "_artist_online_page", fake_online_page)
+    authx_calls: list[str] = []
+    real_authx = authx_header
+
+    def spy_authx(path: str, body: str = "") -> str:
+        authx_calls.append(path)
+        return real_authx(path, body)
+
+    monkeypatch.setattr(app_mod, "authx_header", spy_authx)
+    incoming_track_authx = real_authx("/music/api/v1/track/artist-detail/list")
+    with TestClient(app) as client:
+        monkeypatch.setitem(CONF, "netease_enabled", True)
+        app.state.upstream_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(upstream_handler), base_url="http://official",
+        )
+        app.state.musicbox_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(404)), base_url="http://netease",
+        )
+        resp_tracks = client.get(
+            "/music/api/v1/track/artist-detail/list",
+            params={"artistId": fake_guid, "page": 1, "size": -1},
+            headers={"authx": incoming_track_authx},
+        )
+        resp_albums = client.get(
+            "/music/api/v1/album/artist-detail/list",
+            params={"artistId": fake_guid, "page": 1, "size": -1},
+        )
+
+    assert resp_tracks.status_code == 200
+    assert resp_tracks.json()["code"] == 0, resp_tracks.text
+    assert resp_albums.status_code == 200
+    assert resp_albums.json()["code"] == 0, resp_albums.text
+    assert captured[0] == ("tracks", 1, 100, "hot")
+    assert captured[1] == ("albums", 1, 100, "hot")
+    assert authx_calls == ["/music/api/v1/user/me"]
+    assert seen_authx[0] is not None and seen_authx[0] != incoming_track_authx
+    assert seen_authx[1] is None
+
+    track_list = resp_tracks.json()["data"]["list"]
+    assert len(track_list) == 2
+    first_track = track_list[0]
+    assert first_track["createdAt"] == 0
+    assert first_track["updatedAt"] == 0
+    assert first_track["artists"] and first_track["artists"][0]["name"] == "未知艺术家"
+    assert first_track["artists"][0]["createdAt"] == 0
+    assert first_track["artists"][0]["updatedAt"] == 0
+    assert first_track["album"]["name"] == "未知专辑"
+    assert first_track["album"]["createdAt"] == 0
+    assert first_track["album"]["updatedAt"] == 0
+    for nullable_key in ("releaseDate", "barcode"):
+        assert nullable_key in first_track["album"]
+    for nullable_key in ("year", "discNo", "trackNo", "isrc"):
+        assert nullable_key in first_track
+
+    album_list = resp_albums.json()["data"]["list"]
+    assert len(album_list) == 1
+    assert album_list[0]["artists"][0]["createdAt"] == 0
+    assert album_list[0]["artists"][0]["updatedAt"] == 0
+
+    template_sample = {
+        "guid": "off-track",
+        "title": "本地歌",
+        "mediaFormat": "flac",
+        "sampleRate": 48000,
+        "createdAt": 1700000000,
+        "updatedAt": 1700000000,
+    }
+    templated = app_mod._artist_online_track_cards(
+        [{"id": "101", "title": "缺字段曲目一", "artist": "", "album": "", "duration_s": 180,
+          "provider": "netease", "source": "netease"}],
+        template=template_sample,
+    )
+    assert templated[0]["mediaFormat"] == "flac"
+    assert templated[0]["sampleRate"] == 48000
+    assert templated[0]["createdAt"] == 0
+    assert templated[0]["updatedAt"] == 0
