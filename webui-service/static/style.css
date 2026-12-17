@@ -686,7 +686,7 @@ body.is-public-reordering #public-selected .public-selected {
 .badge[hidden], .nav-dot[hidden], .nav-group-subs[hidden], .bottom-sub-menu[hidden],
 .modal-mask[hidden], .report[hidden], .toast[hidden], .hint[hidden],
 .update-changelog[hidden], .dir-check[hidden], .about-donate-item[hidden],
-.adv-fold[hidden], .radio-list[hidden], .lx-item[hidden], .chip[hidden],
+.adv-fold[hidden], .radio-list[hidden], .lx-item[hidden], .chip[hidden], .switch-row[hidden],
 #llm-liked-settings[hidden], .help-modal[hidden],
 .btn-row[hidden], .pt-panel[hidden], .pt-progress[hidden], .pt-table-wrap[hidden],
 .update-prompt[hidden], .update-progress-block[hidden], .update-error-block[hidden] { display: none; }

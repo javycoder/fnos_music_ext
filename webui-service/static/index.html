@@ -334,6 +334,10 @@
             <div>
               <div class="card-title">已选歌单（音乐页展示顺序）</div>
               <p class="hint" id="public-selected-hint">长按条目拖动调整顺序；拖出本列表则取消。仍可用上下按钮调整。</p>
+              <label class="switch-row" id="public-resident-row" hidden>
+                <span>保持网易歌单常驻<span class="sub">当前主音源不是网易云；需开启常驻，已选网易歌单才会在飞牛音乐中显示</span></span>
+                <input type="checkbox" id="public-netease-resident">
+              </label>
               <div id="public-selected" class="stack"></div>
             </div>
           </div>
@@ -575,19 +579,19 @@
         <div class="card" id="scan-admin-card">
           <div class="card-title"><span>管理员扫描</span></div>
           <label class="field"><span>管理员用户名</span>
-            <input class="input" id="scan-admin-username" autocomplete="off">
+            <input class="input" id="scan-admin-username" name="fnmusic_scan_admin_user" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" readonly>
           </label>
           <label class="field"><span>管理员密码</span>
-            <input class="input" id="scan-admin-password" type="password" autocomplete="new-password">
+            <input class="input" id="scan-admin-password" name="fnmusic_scan_admin_pass" type="password" autocomplete="new-password" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" readonly>
           </label>
           <div class="btn-row">
-            <button class="btn" id="scan-admin-password-clear" type="button">清除已保存密码</button>
+            <button class="btn" id="scan-admin-password-clear" type="button">清除已保存凭据</button>
             <button class="btn" id="scan-admin-test" type="button">测试已保存的登录</button>
           </div>
           <label class="field"><span>设备 ID（可留空，由本次服务自动生成）</span>
-            <input class="input" id="scan-admin-device-id" autocomplete="off">
+            <input class="input" id="scan-admin-device-id" name="fnmusic_scan_admin_dev" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" readonly>
           </label>
-          <p class="hint">密码不会在页面刷新后回显。未修改密码时不会提交，避免普通保存清掉已保存的密码。测试和手动扫描都使用已经保存的凭据。</p>
+          <p class="hint">密码不会在页面刷新后回显。未修改时不会提交，避免普通保存清掉已保存的凭据；点击清除可同时清空用户名和密码。测试和手动扫描都使用已经保存的凭据。</p>
           <p id="scan-admin-status" role="status" aria-live="polite"></p>
         </div>
         <div class="card">

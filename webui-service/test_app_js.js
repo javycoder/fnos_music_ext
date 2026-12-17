@@ -5100,6 +5100,189 @@ test("缓存清理表单：数值随开关启用，最后一项不能取消", ()
   assert.strictEqual(els.get("#pb-cache-clear").disabled, true);
 });
 
+test("公共歌单加入网易内容：musicdl/洛雪下自动开启常驻并允许显式关闭（issue #179）", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_NETEASE_ENABLED: {},
+      FNMUSIC_MUSICDL_ENABLED: {},
+      FNMUSIC_LX_ENABLED: {},
+      FNMUSIC_ONLINE_SOURCES: {},
+      FNMUSIC_NETEASE_PLAYLIST_RESIDENT: {},
+      FNMUSIC_NETEASE_MY_PLAYLISTS: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {},
+    },
+    values: {
+      FNMUSIC_MUSICDL_ENABLED: "true",
+      FNMUSIC_NETEASE_ENABLED: "false",
+      FNMUSIC_LX_ENABLED: "false",
+      FNMUSIC_ONLINE_SOURCES: "KuwoMusicClient",
+      FNMUSIC_NETEASE_PLAYLIST_RESIDENT: "false",
+      FNMUSIC_NETEASE_MY_PLAYLISTS: "false",
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: "[]",
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: "{}",
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    ok: true,
+    users: [{ guid: "u1", name: "甲" }],
+    public_playlists_by_user: {},
+  });
+  await global.loadConfig();
+
+  assert.strictEqual(els.get("#netease-playlist-resident").checked, false);
+  assert.strictEqual(els.get("#public-netease-resident").checked, false);
+  assert.strictEqual(els.get("#public-resident-row").hidden, true);
+  assert.strictEqual(els.get("#netease-playlists-card").hidden, true);
+
+  assert.strictEqual(global.setPublicSelection({
+    provider: "musicbox",
+    source: "netease",
+    kind: "playlist",
+    id: "12345",
+    name: "网易精选",
+  }, true), true);
+
+  assert.strictEqual(els.get("#netease-playlist-resident").checked, true);
+  assert.strictEqual(els.get("#public-netease-resident").checked, true);
+  assert.strictEqual(els.get("#public-resident-row").hidden, false);
+  assert.strictEqual(els.get("#netease-playlists-card").hidden, false);
+  assert.strictEqual(global.collectConfig().FNMUSIC_NETEASE_PLAYLIST_RESIDENT, true);
+
+  // 用户在公共歌单区显式取消勾选常驻后，不得再次自动强开
+  els.get("#public-netease-resident").checked = false;
+  els.get("#public-netease-resident").dispatch("change");
+  assert.strictEqual(els.get("#netease-playlist-resident").checked, false);
+  assert.strictEqual(els.get("#public-resident-row").hidden, false);
+  assert.strictEqual(global.collectConfig().FNMUSIC_NETEASE_PLAYLIST_RESIDENT, false);
+
+  assert.strictEqual(global.setPublicSelection({
+    provider: "musicbox",
+    source: "netease",
+    kind: "chart",
+    id: "3778678",
+    name: "热歌榜",
+  }, true), true);
+  assert.strictEqual(els.get("#netease-playlist-resident").checked, false);
+});
+
+test("公共歌单已含网易内容但常驻关闭：仍显示公共区常驻开关便于恢复（issue #179）", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_NETEASE_ENABLED: {},
+      FNMUSIC_MUSICDL_ENABLED: {},
+      FNMUSIC_LX_ENABLED: {},
+      FNMUSIC_ONLINE_SOURCES: {},
+      FNMUSIC_NETEASE_PLAYLIST_RESIDENT: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: {},
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {},
+    },
+    values: {
+      FNMUSIC_MUSICDL_ENABLED: "true",
+      FNMUSIC_NETEASE_ENABLED: "false",
+      FNMUSIC_LX_ENABLED: "false",
+      FNMUSIC_ONLINE_SOURCES: "KuwoMusicClient",
+      FNMUSIC_NETEASE_PLAYLIST_RESIDENT: "false",
+      FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: "true",
+      FNMUSIC_PUBLIC_PLAYLISTS_SELECTION: JSON.stringify([
+        { provider: "musicbox", source: "netease", kind: "chart", id: "3778678", name: "热歌榜" },
+      ]),
+      FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: "{}",
+    },
+  });
+  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {
+    ok: true,
+    users: [{ guid: "u1", name: "甲" }],
+    public_playlists_by_user: {},
+  });
+  await global.loadConfig();
+
+  assert.strictEqual(els.get("#public-resident-row").hidden, false);
+  assert.strictEqual(els.get("#public-netease-resident").checked, false);
+  assert.strictEqual(els.get("#netease-playlists-card").hidden, false);
+
+  els.get("#public-netease-resident").checked = true;
+  els.get("#public-netease-resident").dispatch("change");
+  assert.strictEqual(els.get("#netease-playlist-resident").checked, true);
+  assert.strictEqual(global.collectConfig().FNMUSIC_NETEASE_PLAYLIST_RESIDENT, true);
+});
+
+test("扫描管理员：未改动时不提交凭据，静默自动填充成对提交，清除同时清空账号密码（issue #177）", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_SCAN_ADMIN_USERNAME: {},
+      FNMUSIC_SCAN_ADMIN_PASSWORD: {},
+      FNMUSIC_SCAN_ADMIN_DEVICE_ID: {},
+      FNMUSIC_WEB_SEARCH_RESULT_LIMIT: {},
+    },
+    scan_admin_password_configured: false,
+    values: {
+      FNMUSIC_SCAN_ADMIN_USERNAME: "",
+      FNMUSIC_SCAN_ADMIN_PASSWORD: "",
+      FNMUSIC_SCAN_ADMIN_DEVICE_ID: "",
+      FNMUSIC_WEB_SEARCH_RESULT_LIMIT: "50",
+    },
+  });
+  await global.loadConfig();
+
+  assert.strictEqual(els.get("#scan-admin-username").readOnly, true);
+  assert.strictEqual(els.get("#scan-admin-password").readOnly, true);
+  assert.strictEqual(els.get("#scan-admin-device-id").readOnly, true);
+
+  els.get("#search-web-limit").value = "80";
+  els.get("#search-web-limit").dispatch("input");
+  let cfg = global.collectConfig();
+  assert.strictEqual("FNMUSIC_SCAN_ADMIN_USERNAME" in cfg, false);
+  assert.strictEqual("FNMUSIC_SCAN_ADMIN_PASSWORD" in cfg, false);
+  assert.strictEqual("FNMUSIC_SCAN_ADMIN_DEVICE_ID" in cfg, false);
+
+  // 模拟浏览器自动填充同时改写两个框但未触发 input 事件
+  els.get("#scan-admin-username").value = "admin";
+  els.get("#scan-admin-password").value = "secret-pass";
+  cfg = global.collectConfig();
+  assert.strictEqual(cfg.FNMUSIC_SCAN_ADMIN_USERNAME, "admin");
+  assert.strictEqual(cfg.FNMUSIC_SCAN_ADMIN_PASSWORD, "secret-pass");
+
+  els.get("#scan-admin-username").dispatch("focus");
+  assert.strictEqual(els.get("#scan-admin-username").readOnly, false);
+
+  // 已配置状态下点击「清除已保存凭据」应同时清空用户名与密码
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", {
+    schema: {
+      FNMUSIC_SCAN_ADMIN_USERNAME: {},
+      FNMUSIC_SCAN_ADMIN_PASSWORD: {},
+      FNMUSIC_SCAN_ADMIN_DEVICE_ID: {},
+    },
+    scan_admin_password_configured: true,
+    values: {
+      FNMUSIC_SCAN_ADMIN_USERNAME: "admin",
+      FNMUSIC_SCAN_ADMIN_PASSWORD: "",
+      FNMUSIC_SCAN_ADMIN_DEVICE_ID: "dev-1",
+    },
+  });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#scan-admin-username").value, "admin");
+  assert.strictEqual(els.get("#scan-admin-password-clear").disabled, false);
+
+  els.get("#scan-admin-password-clear").dispatch("click");
+  assert.strictEqual(els.get("#scan-admin-username").value, "");
+  assert.strictEqual(els.get("#scan-admin-password").value, "");
+  cfg = global.collectConfig();
+  assert.strictEqual(cfg.FNMUSIC_SCAN_ADMIN_USERNAME, "");
+  assert.strictEqual(cfg.FNMUSIC_SCAN_ADMIN_PASSWORD, "");
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;
