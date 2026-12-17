@@ -2362,6 +2362,7 @@ async def _save_config(body: ConfigBody, request: Request, result: dict):
     result.update(restart_keys=restart_keys, complete=not warnings and all(a["ok"] for a in actions),
                   new_revision=compute_config_revision(after),
                   lx_auto_disable_guard=_lx_auto_disable_guard(after),
+                  scan_admin_password_configured=bool(str(after.get("FNMUSIC_SCAN_ADMIN_PASSWORD") or "").strip()),
                   presence=dict.fromkeys(after.keys(), True),
                   values={key: value for key, value in after.items() if key in SCHEMA
                           and SCHEMA[key].get("kind") != "secret"})

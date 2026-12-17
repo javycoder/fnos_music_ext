@@ -81,6 +81,23 @@ def test_scan_admin_credentials_must_be_paired(env_file):
         webui.validate_updates({"FNMUSIC_SCAN_ADMIN_USERNAME": "admin"})
 
 
+def test_put_config_returns_scan_admin_password_configured(env_file):
+    with authed_client() as client:
+        saved = client.put("/api/config", json={"values": {
+            "FNMUSIC_SCAN_ADMIN_USERNAME": "admin",
+            "FNMUSIC_SCAN_ADMIN_PASSWORD": "secret-value",
+        }})
+        assert saved.status_code == 200
+        assert saved.json()["scan_admin_password_configured"] is True
+
+        cleared = client.put("/api/config", json={"values": {
+            "FNMUSIC_SCAN_ADMIN_USERNAME": "",
+            "FNMUSIC_SCAN_ADMIN_PASSWORD": "",
+        }})
+        assert cleared.status_code == 200
+        assert cleared.json()["scan_admin_password_configured"] is False
+
+
 def test_maintenance_routes_reject_bad_bodies_without_claiming_success(env_file):
     with authed_client() as client:
         rejected = client.post("/api/maintenance/scan-admin-test", json={"password": "secret-value"})

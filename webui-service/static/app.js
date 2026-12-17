@@ -33,6 +33,8 @@ let userStorageError = "";
 let savedUserDirs = {};
 let savedUserScans = {};
 let scanAdminPasswordConfigured = false;
+let scanAdminUsernameDirty = false;
+let scanAdminDeviceIdDirty = false;
 let scanAdminPasswordDirty = false;
 let scanAdminPasswordClear = false;
 let platforms = { enabled: [], registered: [] };
@@ -75,7 +77,18 @@ const publicUserChanges = new Set();
 let publicSyncAll = false;
 let publicSharedSelection = [];
 let publicSharedChanged = false;
+let publicResidentManualOff = false;
 let publicCapabilities = null;
+
+function setScanAdminReadOnly(el, locked) {
+  if (!el) return;
+  el.readOnly = locked;
+  if (locked) {
+    el.setAttribute("readonly", "readonly");
+  } else {
+    el.removeAttribute("readonly");
+  }
+}
 let publicState = {
   provider: "musicbox", channel: "charts", source: "netease", category: "", sort: "",
   keyword: "", page: 1, items: [], hasMore: false, total: 0, cursor: "",
@@ -909,13 +922,22 @@ function applyConfigToForm() {
   }
   savedUserDirs = parseUserMap(v.FNMUSIC_TEE_SAVE_DIR_BY_USER);
   savedUserScans = parseUserMap(v.FNMUSIC_LIBRARY_SCAN_BY_USER);
-  if ($("#scan-admin-username")) $("#scan-admin-username").value = v.FNMUSIC_SCAN_ADMIN_USERNAME || "";
-  if ($("#scan-admin-device-id")) $("#scan-admin-device-id").value = v.FNMUSIC_SCAN_ADMIN_DEVICE_ID || "";
+  if ($("#scan-admin-username")) {
+    $("#scan-admin-username").value = v.FNMUSIC_SCAN_ADMIN_USERNAME || "";
+    setScanAdminReadOnly($("#scan-admin-username"), true);
+  }
+  if ($("#scan-admin-device-id")) {
+    $("#scan-admin-device-id").value = v.FNMUSIC_SCAN_ADMIN_DEVICE_ID || "";
+    setScanAdminReadOnly($("#scan-admin-device-id"), true);
+  }
+  scanAdminUsernameDirty = false;
+  scanAdminDeviceIdDirty = false;
   scanAdminPasswordDirty = false;
   scanAdminPasswordClear = false;
   if ($("#scan-admin-password")) {
     $("#scan-admin-password").value = "";
     $("#scan-admin-password").placeholder = scanAdminPasswordConfigured ? "已保存，留空表示不修改" : "未配置";
+    setScanAdminReadOnly($("#scan-admin-password"), true);
   }
   $("#llm-base").value = v.FNMUSIC_LLM_BASE_URL || "";
   $("#llm-key").value = v.FNMUSIC_LLM_API_KEY || "";
@@ -950,9 +972,11 @@ function applyConfigToForm() {
   webLimitEl.value = v.FNMUSIC_WEB_SEARCH_RESULT_LIMIT || "50";
   $("#netease-my-playlists").checked = v.FNMUSIC_NETEASE_MY_PLAYLISTS === "true";
   $("#netease-playlist-resident").checked = v.FNMUSIC_NETEASE_PLAYLIST_RESIDENT === "true";
+  publicResidentManualOff = false;
   neteaseRecipients = new Set(readNeteaseRecipients() || []);
   neteaseRecipientsEdited = false;
   renderNeteaseRecipients(provider);
+  renderPublicResidentRow(provider);
   $("#lx-url").value = "";
   lxVerifiedUrl = null;
   $("#lx-resolver-timeout").value = v.LX_RESOLVER_TIMEOUT || "8.0";
@@ -1043,11 +1067,7 @@ function collectConfig() {
     FNMUSIC_SCAN_COOLDOWN_S: parseFloat($("#scan-cooldown").value) || 0,
     ...(configSchema.FNMUSIC_TEE_SAVE_BY_USER && $("#tee-save-by-user")
       ? { FNMUSIC_TEE_SAVE_BY_USER: $("#tee-save-by-user").checked } : {}),
-    ...(configSchema.FNMUSIC_SCAN_ADMIN_USERNAME && $("#scan-admin-username")
-      ? { FNMUSIC_SCAN_ADMIN_USERNAME: $("#scan-admin-username").value.trim() } : {}),
-    ...(configSchema.FNMUSIC_SCAN_ADMIN_DEVICE_ID && $("#scan-admin-device-id")
-      ? { FNMUSIC_SCAN_ADMIN_DEVICE_ID: $("#scan-admin-device-id").value.trim() } : {}),
-    ...scanAdminPasswordUpdate(),
+    ...scanAdminCredentialsUpdate(),
     FNMUSIC_LLM_BASE_URL: $("#llm-base").value.trim(),
     FNMUSIC_LLM_API_KEY: $("#llm-key").value.trim(),
     FNMUSIC_LLM_MODEL: $("#llm-model").value.trim(),
@@ -1276,6 +1296,9 @@ async function saveConfig() {
       configValues = { ...configValues, ...result.values };
       configPresence = result.presence || configPresence;
       lxAutoDisableGuard = result.lx_auto_disable_guard || "";
+      if (Object.prototype.hasOwnProperty.call(result, "scan_admin_password_configured")) {
+        scanAdminPasswordConfigured = Boolean(result.scan_admin_password_configured);
+      }
       applyConfigToForm();
       clearDirty();
     } else {
@@ -1667,7 +1690,10 @@ function renderNeteaseRecipients(provider) {
   if (!card) return;
   const resident = $("#netease-playlist-resident").checked;
   const useNetease = provider === undefined ? !$("#panel-musicbox").hidden : provider === "musicbox";
-  card.hidden = !useNetease && !resident;
+  // 非网易主音源下，只要公共歌单包含网易歌单也展示本卡片，避免用户找不到常驻开关。
+  const publicNeedsMusicbox = Boolean($("#public-playlists-enabled") && $("#public-playlists-enabled").checked && hasPublicNeteaseSelection());
+  card.hidden = !useNetease && !resident && !publicNeedsMusicbox;
+  renderPublicResidentRow(provider);
   const panel = $("#netease-users-panel");
   panel.hidden = !configSchema[NETEASE_RECIPIENTS_KEY] || !$("#netease-my-playlists").checked;
   if (panel.hidden || card.hidden) return;
@@ -1808,6 +1834,8 @@ async function selectPublicUser(guid) {
   publicSelection = publicSelectionMap[publicUserGuid] || [];
   renderMusicUsers();
   renderPublicSelected();
+  renderNeteaseRecipients();
+  updateResidentAvailability();
   void ensurePublicSelectionDetails();
   if (publicUserGuid && $("#public-playlists-enabled").checked) await showPublicBrowser();
 }
@@ -1818,12 +1846,47 @@ $("#public-users-retry").addEventListener("click", async () => {
   if (publicSelectionEditable()) await showPublicBrowser();
 });
 
+function selectionHasNetease(selection) {
+  return Array.isArray(selection) && selection.some((item) => item && (item.provider === "netease" || item.provider === "musicbox"));
+}
+
+function hasPublicNeteaseSelection() {
+  if (publicSyncAll) return selectionHasNetease(publicSharedSelection);
+  if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
+    if (publicUserGuid && selectionHasNetease(publicSelection)) return true;
+    return Object.values(publicSelectionMap).some(selectionHasNetease);
+  }
+  return selectionHasNetease(publicSelection);
+}
+
+function renderPublicResidentRow(provider) {
+  const row = $("#public-resident-row");
+  const toggle = $("#public-netease-resident");
+  const residentEl = $("#netease-playlist-resident");
+  if (!row || !toggle || !residentEl) return;
+  const useNetease = provider === undefined ? currentUiProvider() === "musicbox" : provider === "musicbox";
+  const publicNeedsMusicbox = Boolean($("#public-playlists-enabled") && $("#public-playlists-enabled").checked && hasPublicNeteaseSelection());
+  row.hidden = useNetease || !publicNeedsMusicbox;
+  toggle.checked = Boolean(residentEl.checked);
+}
+
+// 用户在非网易主音源下新增网易公共歌单时，自动勾选常驻开关（不连带开启个人账号歌单），
+// 避免保存后网易进程被停且代理静默过滤网易歌单（issue #179）；若本次编辑已手动关闭则尊重用户选择。
+function ensureResidentForPublicNetease() {
+  const residentEl = $("#netease-playlist-resident");
+  if (publicResidentManualOff || currentUiProvider() === "musicbox" || !residentEl || residentEl.checked) return false;
+  residentEl.disabled = false;
+  residentEl.checked = true;
+  renderNeteaseRecipients();
+  return true;
+}
+
 function anyPublicMusicboxSelection() {
   stashPublicUser();
   const selections = publicSyncAll
     ? [publicSharedSelection]
     : (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER ? Object.values(publicSelectionMap) : [publicSelection]);
-  return selections.some((selection) => Array.isArray(selection) && selection.some((item) => item.provider === "netease" || item.provider === "musicbox"));
+  return selections.some((selection) => selectionHasNetease(selection));
 }
 
 function publicEntryKey(item) {
@@ -1852,9 +1915,14 @@ function setPublicSelection(item, selected) {
     publicSelection = publicSelection.filter((it) => publicEntryKey(it) !== publicEntryKey(item));
   }
   stashPublicUser(true);
+  let residentAutoEnabled = false;
+  if (selected && (item.provider === "netease" || item.provider === "musicbox")) {
+    residentAutoEnabled = ensureResidentForPublicNetease();
+  }
   renderPublicSelected();
   updateResidentAvailability();
-  markDirty("公共歌单选择已修改");
+  renderNeteaseRecipients();
+  markDirty(residentAutoEnabled ? "公共歌单选择已修改（已自动开启网易歌单常驻）" : "公共歌单选择已修改");
   renderPublicList();
   void ensurePublicSelectionDetails();
   return true;
@@ -2080,6 +2148,7 @@ function renderPublicSelected() {
       stashPublicUser(true);
       void ensurePublicSelectionDetails();
       updateResidentAvailability();
+      renderNeteaseRecipients();
       renderPublicSelected(); renderPublicList(); markDirty("公共歌单选择已修改");
     }));
   // 详情补齐会整表重绘：拖动会话仍有效时重建虚线槽与让位位移，失效则取消且不提交。
@@ -3038,7 +3107,12 @@ async function showPublicBrowser() {
   const saved = savedProvider();
   publicState.provider = currentUiProvider() === "lxmusic" ? "lxmusic" : "musicbox";
   const seq = await reloadPublicBrowser(true);
-  if (seq === publicState.seq && saved === "musicdl") $("#public-note").textContent = "当前音源是 musicdl：它没有统一推荐歌单接口；可浏览网易/洛雪，保存后按常驻规则展示网易公共歌单。";
+  if (seq === publicState.seq && saved && saved !== "musicbox") {
+    $("#public-note").textContent = saved === "musicdl"
+      ? "当前音源是 musicdl：它没有统一推荐歌单接口；可浏览网易/洛雪，勾选网易歌单会自动开启常驻并在保存后展示。"
+      : "当前音源不是网易云：浏览或勾选网易歌单时，需保持「网易歌单常驻」开启，保存后才会展示在飞牛音乐中。";
+  }
+  renderPublicResidentRow();
 }
 
 $("#public-playlists-sync-all").addEventListener("change", async () => {
@@ -3055,6 +3129,7 @@ $("#public-playlists-sync-all").addEventListener("change", async () => {
   renderMusicUsers();
   renderPublicSelected();
   updateResidentAvailability();
+  renderNeteaseRecipients();
   markDirty(publicSyncAll ? "公共歌单已切换为全部用户共享" : "公共歌单已切换为按用户配置");
   if (!$("#public-playlists-enabled").checked) return;
   if (!publicSyncAll && !publicUsersReady) await loadMusicUsers();
@@ -3072,11 +3147,14 @@ $("#public-playlists-enabled").addEventListener("change", async () => {
     publicSelectionDetailSeq++;
     abortActivePublicDetailRequests();
     $("#public-playlists-browser").hidden = true;
+    renderNeteaseRecipients();
     return;
   }
   if (configSchema.FNMUSIC_PUBLIC_PLAYLISTS_BY_USER) {
     if (!publicSyncAll && !publicUsersReady) await loadMusicUsers();
   } else if (!publicSelection.length && !configPresence.FNMUSIC_PUBLIC_PLAYLISTS_SELECTION) await initPublicDefaults();
+  if (hasPublicNeteaseSelection()) ensureResidentForPublicNetease();
+  renderNeteaseRecipients();
   await showPublicBrowser();
 });
 function runPublicSearch() {
@@ -3228,12 +3306,23 @@ $("#qr-btn").addEventListener("click", startQrLogin);
 
 $("#netease-playlist-resident").addEventListener("change", () => {
   // 常驻为账号/公共歌单供数；仅在没有公共选择时自动带出账号歌单开关。
+  const checked = $("#netease-playlist-resident").checked;
+  publicResidentManualOff = !checked;
   const publicNeedsMusicbox = anyPublicMusicboxSelection();
-  if ($("#netease-playlist-resident").checked && !$("#netease-my-playlists").checked && !publicNeedsMusicbox) {
+  if (checked && !$("#netease-my-playlists").checked && !publicNeedsMusicbox) {
     $("#netease-my-playlists").checked = true;
   }
   renderNeteaseRecipients();
 });
+if ($("#public-netease-resident")) {
+  $("#public-netease-resident").addEventListener("change", () => {
+    const checked = $("#public-netease-resident").checked;
+    publicResidentManualOff = !checked;
+    $("#netease-playlist-resident").checked = checked;
+    renderNeteaseRecipients();
+    markDirty(checked ? "已开启网易云歌单常驻，保存后生效" : "已关闭网易云歌单常驻，保存后生效");
+  });
+}
 $("#netease-my-playlists").addEventListener("change", () => renderNeteaseRecipients());
 
 /* -------------------------------------------------------------- lx 源测试 */
@@ -5066,8 +5155,33 @@ function absoluteDirError(label, path) {
 function scanAdminPasswordUpdate() {
   if (!configSchema.FNMUSIC_SCAN_ADMIN_PASSWORD || !$("#scan-admin-password")) return {};
   if (scanAdminPasswordClear) return { FNMUSIC_SCAN_ADMIN_PASSWORD: "" };
-  if (!scanAdminPasswordDirty) return {};
-  return { FNMUSIC_SCAN_ADMIN_PASSWORD: $("#scan-admin-password").value };
+  const pwd = $("#scan-admin-password").value;
+  // 密码框只要被填入非空内容（含粘贴或未触发 input 的自动填入），必须一并提交，
+  // 避免只提交用户名导致后端“用户名和密码必须同时填写或同时清空”报错。
+  if (pwd !== "") return { FNMUSIC_SCAN_ADMIN_PASSWORD: pwd };
+  // 用户手动清空用户名且密码框留空时，按整体清空凭据处理，防止残留已保存密码导致报错。
+  if (scanAdminUsernameDirty && $("#scan-admin-username") && $("#scan-admin-username").value.trim() === "") {
+    return { FNMUSIC_SCAN_ADMIN_PASSWORD: "" };
+  }
+  return {};
+}
+
+// 仅在用户实际编辑、清空或输入了扫描密码时提交管理员凭据字段，
+// 防止浏览器自动填充或无关页签保存触发“必须同时填写或同时清空”校验（issue #177）。
+function scanAdminCredentialsUpdate() {
+  const pwd = $("#scan-admin-password") ? $("#scan-admin-password").value : "";
+  const userEl = $("#scan-admin-username");
+  const devEl = $("#scan-admin-device-id");
+  const patch = {};
+  if (configSchema.FNMUSIC_SCAN_ADMIN_USERNAME && userEl
+      && (scanAdminUsernameDirty || scanAdminPasswordClear || pwd !== "")) {
+    patch.FNMUSIC_SCAN_ADMIN_USERNAME = userEl.value.trim();
+  }
+  if (configSchema.FNMUSIC_SCAN_ADMIN_DEVICE_ID && devEl && scanAdminDeviceIdDirty) {
+    patch.FNMUSIC_SCAN_ADMIN_DEVICE_ID = devEl.value.trim();
+  }
+  Object.assign(patch, scanAdminPasswordUpdate());
+  return patch;
 }
 
 function userDirInput(guid) {
@@ -5366,21 +5480,53 @@ function bindUserStorageControls() {
     markDirty();
     renderUserStorage();
   });
-  if ($("#scan-admin-username")) $("#scan-admin-username").addEventListener("input", () => markDirty());
-  if ($("#scan-admin-device-id")) $("#scan-admin-device-id").addEventListener("input", () => markDirty());
-  if ($("#scan-admin-password")) $("#scan-admin-password").addEventListener("input", () => {
-    scanAdminPasswordDirty = true;
-    scanAdminPasswordClear = false;
-    markDirty();
+  // 仅在用户主动操作时移除 readonly，防止同源登录密码管理器在页面加载时自动回填。
+  ["#scan-admin-username", "#scan-admin-password", "#scan-admin-device-id"].forEach((sel) => {
+    const el = $(sel);
+    if (!el) return;
+    const unlock = () => setScanAdminReadOnly(el, false);
+    el.addEventListener("pointerdown", unlock);
+    el.addEventListener("touchstart", unlock);
+    el.addEventListener("focus", unlock);
+    el.addEventListener("keydown", unlock);
   });
+  if ($("#scan-admin-username")) {
+    const onUserEdit = () => {
+      scanAdminUsernameDirty = true;
+      markDirty();
+    };
+    $("#scan-admin-username").addEventListener("input", onUserEdit);
+    $("#scan-admin-username").addEventListener("change", onUserEdit);
+  }
+  if ($("#scan-admin-device-id")) {
+    const onDevEdit = () => {
+      scanAdminDeviceIdDirty = true;
+      markDirty();
+    };
+    $("#scan-admin-device-id").addEventListener("input", onDevEdit);
+    $("#scan-admin-device-id").addEventListener("change", onDevEdit);
+  }
+  if ($("#scan-admin-password")) {
+    const onPwdEdit = () => {
+      scanAdminPasswordDirty = true;
+      scanAdminPasswordClear = false;
+      markDirty();
+    };
+    $("#scan-admin-password").addEventListener("input", onPwdEdit);
+    $("#scan-admin-password").addEventListener("change", onPwdEdit);
+  }
   if ($("#scan-admin-password-clear")) $("#scan-admin-password-clear").addEventListener("click", () => {
     scanAdminPasswordClear = true;
     scanAdminPasswordDirty = false;
+    scanAdminUsernameDirty = true;
+    if ($("#scan-admin-username")) {
+      $("#scan-admin-username").value = "";
+    }
     if ($("#scan-admin-password")) {
       $("#scan-admin-password").value = "";
       $("#scan-admin-password").placeholder = "保存后清除已保存密码";
     }
-    markDirty("将清除已保存的扫描管理员密码");
+    markDirty("保存后将清除已保存的扫描管理员凭据");
   });
   if ($("#scan-admin-test")) $("#scan-admin-test").addEventListener("click", () => { testScanAdmin(); });
 }
