@@ -348,7 +348,7 @@
         <div class="page-head">
           <div>
             <h2><span>洛雪播放策略</span><button class="help-btn" type="button" data-help="lx-page" aria-label="洛雪播放策略帮助">?</button></h2>
-            <p class="page-sub">只在洛雪是主音源时影响播放；打开本页或在其它主音源下保存偏好，都不会启动洛雪服务。</p>
+            <p class="page-sub">只在洛雪是主音源时影响播放与搜索结果的平台先后；打开本页或在其它主音源下保存偏好，都不会启动洛雪服务。</p>
           </div>
         </div>
         <div class="card">
@@ -358,7 +358,7 @@
             <label class="switch-row"><span>跨平台优选同一首歌<span class="sub">仅在当前脚本声明的平台范围内匹配，不改动源激活状态</span></span><input type="checkbox" id="lx-platform-preferred"></label>
           </div>
         </div>
-        <div class="card" id="lx-source-order-card" aria-disabled="true">
+        <div class="card" id="lx-source-order-card">
           <div class="card-title"><span>已激活源尝试顺序</span><button class="help-btn" type="button" data-help="lx-order" aria-label="源顺序帮助">?</button></div>
           <div id="lx-source-order-list" class="stack" role="list" aria-label="洛雪已激活源顺序"></div>
           <p id="lx-source-order-note" class="hint" role="status"></p>
@@ -849,11 +849,12 @@
   <template data-help-id="lx-page">
     <p><b>自动切换可用脚本：</b>当前源取不到歌时，按下方顺序依次尝试其它已激活源。关闭后只用当前源，失败即报错。</p>
     <p><b>跨平台优选同一首歌：</b>在当前脚本声明的平台范围内找同一首歌，不会改动源的激活状态。</p>
-    <p>本页只影响播放策略，不会启动或停止洛雪服务。</p>
+    <p>本页只影响播放策略和搜索结果的平台先后，不会启动或停止洛雪服务。</p>
   </template>
   <template data-help-id="lx-order">
     <p>同一音质档位会按这个顺序尝试脚本：可拖动排序，也可用「上移/下移」按钮（键盘同样可用）。</p>
-    <p>停用的源保留原位置，重新激活后恢复；删除源会移除它的排序项。若自动切换已关闭，排序会被禁用，但已保存顺序不会清空。</p>
+    <p>停用的源保留原位置，重新激活后恢复；删除源会移除它的排序项。若自动切换已关闭，源顺序排序会被禁用，但已保存顺序不会清空。</p>
+    <p><b>平台显示顺序：</b>点源名可展开它支持的平台，拖动或用「上移/下移」调整先后。搜索结果按这个顺序显示，对全部洛雪源生效；只改变所调平台之间的相对位置，不受自动切换开关影响。</p>
   </template>
   <template data-help-id="direct-play">
     <p><b>是什么：</b>默认在线歌曲由 NAS 代理下载再转发给播放器。开启直连后，本地与缓存都未命中时，NAS 用 <code>302</code> 把音乐平台的原始音频地址直接交给播放器，减轻 NAS 带宽与 CPU。</p>

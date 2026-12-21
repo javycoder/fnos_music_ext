@@ -234,7 +234,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LX_AUTO_SWITCH": {"kind": "bool", "default": "true", "group": "lx_policy", "reload": "hot", "label": "洛雪自动切源"},
     "FNMUSIC_LX_PLATFORM_PREFERRED": {"kind": "bool", "default": "false", "group": "lx_policy", "reload": "hot", "label": "洛雪跨平台优选"},
     "FNMUSIC_LX_SOURCE_ORDER": {"kind": "source_order", "default": "[]", "group": "lx_policy", "reload": "hot", "label": "洛雪源顺序（稳定 ID JSON 数组）"},
-    "LX_SOURCES": {"kind": "csv", "default": "kg,wy,mg,kw", "group": "lx", "reload": "hot", "label": "lx 平台（按源声明推导）"},
+    "LX_SOURCES": {"kind": "csv", "default": "kg,wy,mg,kw", "group": "lx", "reload": "hot", "label": "lx 平台显示顺序（搜索结果先后，取自已激活源声明）"},
     "LX_RESOLVER_TIMEOUT": {"kind": "float", "default": "8.0", "min": 1, "max": 300, "step": "any", "group": "lx", "reload": "hot", "label": "单次解析超时（秒）"},
     "LX_URL_TIMEOUT": {"kind": "float", "default": "15.0", "min": 1, "max": 300, "step": "any", "group": "lx", "reload": "hot", "label": "取链总超时（秒）"},
     "LX_PROBE_TIMEOUT": {"kind": "float", "default": "3.0", "min": 1, "max": 300, "step": "any", "group": "lx", "reload": "hot", "label": "直链探活超时（秒）"},
@@ -2198,8 +2198,13 @@ async def _save_lx_updates(request: Request, before: dict, updates: dict,
             for platform in declared:
                 if platform not in platforms:
                     platforms.append(platform)
+        # 平台先后即搜索结果显示顺序：沿用已保存或本次提交的顺序，新声明的平台排在后面（#181）。
+        preferred = [p.strip() for p in str(
+            updates.get("LX_SOURCES") or before.get("LX_SOURCES") or "").split(",") if p.strip()]
+        ordered = [p for p in preferred if p in platforms]
+        ordered += [p for p in platforms if p not in preferred]
         if platforms or not active:
-            updates["LX_SOURCES"] = ",".join(platforms)
+            updates["LX_SOURCES"] = ",".join(ordered)
     order = json.loads(updates.get("FNMUSIC_LX_SOURCE_ORDER", before.get("FNMUSIC_LX_SOURCE_ORDER") or "[]"))
     for item in active:
         if item.get("id") and item["id"] not in order:

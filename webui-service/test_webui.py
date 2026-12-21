@@ -1223,6 +1223,84 @@ def test_lx_multi_source_save_confirms_initialization_and_derives_union(env_file
     assert [i["active"] for i in saved] == [True, True]
 
 
+def _lx_platform_runtime_handler(calls=None):
+    """两个已就绪的源：源甲声明 kw/kg/tx，源乙声明 wy。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/source" and request.method == "GET":
+            return httpx.Response(200, json={"ok": True, "data": {"sources": [
+                {"id": "a.js", "url": "https://s/a.js", "status": "success", "platforms": ["kw", "kg", "tx"]},
+                {"id": "b.js", "url": "https://s/b.js", "status": "success", "platforms": ["wy"]},
+            ]}})
+        return httpx.Response(200, json={"ok": True})
+    return handler
+
+
+def test_lx_platform_order_only_save_writes_value_without_source_calls(env_file, svctl, monkeypatch):
+    """#181：只提交 LX_SOURCES（平台显示顺序）时直接落盘，不触碰洛雪源的激活与排序。"""
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    env_file.write_text(BASE_ENV.replace("FNMUSIC_NETEASE_ENABLED='true'", "FNMUSIC_NETEASE_ENABLED='false'")
+                        .replace("FNMUSIC_LX_ENABLED='false'", "FNMUSIC_LX_ENABLED='true'"), encoding="utf-8")
+    before = env_file.read_text(encoding="utf-8")
+    calls = []
+    _mock_http(_lx_platform_runtime_handler(calls))
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {"LX_SOURCES": " wy，kg, mg,tx,kw,wy "}})
+        assert r.status_code == 200, r.text
+        body = r.json()
+    after = env_file.read_text(encoding="utf-8")
+    assert [line for line in after.splitlines() if line not in before.splitlines()] == [
+        "LX_SOURCES='wy,kg,mg,tx,kw'"]  # 全角逗号、空白与重复项归一；其余配置原样
+    assert body["changed"] == ["LX_SOURCES"]
+    assert body["complete"] is True
+    assert body["restart_keys"] == []  # 代理热加载，无需重启
+    assert body["values"]["LX_SOURCES"] == "wy,kg,mg,tx,kw"
+    assert not [call for call in calls if call[0] == "POST"], calls
+
+
+def test_lx_multi_source_save_keeps_saved_platform_order(env_file, svctl, monkeypatch):
+    """#181：保存源列表时沿用已保存的平台显示顺序；新声明的平台排在后面，不再声明的被移除。"""
+    import json as _json
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    env_file.write_text(BASE_ENV + "LX_SOURCES='kg,mg,kw'\n", encoding="utf-8")
+    calls = []
+    _mock_http(_lx_platform_runtime_handler(calls))
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false",
+            "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": _json.dumps([
+                {"name": "源A", "url": "https://s/a.js", "active": True},
+                {"name": "源B", "url": "https://s/b.js", "active": True},
+            ]),
+        }})
+        assert r.status_code == 200, r.text
+    assert not [call for call in calls if call[0] == "POST"], calls  # 两源已就绪，不重复激活
+    # 声明并集为 kw,kg,tx,wy：已保存顺序里 kg 在 kw 前照旧，tx、wy 追加；mg 已无源声明，移除
+    assert "LX_SOURCES='kg,kw,tx,wy'" in env_file.read_text(encoding="utf-8")
+
+
+def test_lx_multi_source_save_prefers_submitted_platform_order(env_file, svctl, monkeypatch):
+    """#181：同一请求同时提交源列表与平台顺序时，以本次提交的顺序为准。"""
+    import json as _json
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    env_file.write_text(BASE_ENV + "LX_SOURCES='kw,kg'\n", encoding="utf-8")
+    _mock_http(_lx_platform_runtime_handler())
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false",
+            "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": _json.dumps([
+                {"name": "源A", "url": "https://s/a.js", "active": True},
+                {"name": "源B", "url": "https://s/b.js", "active": True},
+            ]),
+            "LX_SOURCES": "wy,tx",
+        }})
+        assert r.status_code == 200, r.text
+    assert "LX_SOURCES='wy,tx,kw,kg'" in env_file.read_text(encoding="utf-8")
+
+
 def test_lx_multi_source_save_blocked_when_no_active(env_file, svctl, monkeypatch):
     """lxmusic 下全部取消激活：400 拒绝，不落盘。"""
     import json as _json

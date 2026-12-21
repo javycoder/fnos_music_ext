@@ -54,6 +54,9 @@ let lxSourceList = [];    // 本地待保存配置；运行状态轮询不可覆
 let lxActivationEdits = new WeakSet(); // 即使用户先取消再激活，也要保留明确的激活意图
 let lxSourceNameEdits = new WeakSet();
 let lxSourceOrder = [];   // 洛雪稳定源 ID 顺序；停用时保留历史位置
+let lxPlatformOrder = []; // 洛雪平台显示顺序（LX_SOURCES）：搜索结果按此先后排列
+let lxPlatformOrderDirty = false; // 只在用户调整过时随保存提交，不覆盖别处改动的值
+let lxExpandedSourceIds = new Set(); // 已展开平台的源；运行状态轮询重绘时保留
 let lxRuntimeSnapshot = null; // /api/status 的只读运行快照
 // CPU 异常按稳定源 ID 缓存：刷新失败时保留已知红标，只把当前读数降为未知。
 let lxCpuAlerts = new Map();
@@ -998,6 +1001,8 @@ function applyConfigToForm() {
       ? [...new Set(parsedOrder.filter((id) => typeof id === "string" && id.trim()).map((id) => id.trim()))]
       : [];
   } catch (_) { lxSourceOrder = []; }
+  lxPlatformOrder = parseLxPlatformOrder(v.LX_SOURCES);
+  lxPlatformOrderDirty = false;
   // 兼容旧数据：列表无任何 active 标记时按 LX_SOURCE_URL 推导
   const savedUrl = (v.LX_SOURCE_URL || "").trim();
   if (lxSourceList.length && !lxSourceList.some((item) => "active" in item)) {
@@ -1039,6 +1044,8 @@ function collectConfig() {
       ? { FNMUSIC_LX_PLATFORM_PREFERRED: $("#lx-platform-preferred").checked } : {}),
     ...(configSchema.FNMUSIC_LX_SOURCE_ORDER
       ? { FNMUSIC_LX_SOURCE_ORDER: JSON.stringify(lxSourceOrder) } : {}),
+    ...(configSchema.LX_SOURCES && lxPlatformOrderDirty
+      ? { LX_SOURCES: lxPlatformOrder.join(",") } : {}),
     FNMUSIC_RECOMMEND_HOT: $("#recommend-hot").checked,
     FNMUSIC_RECOMMEND_DAILY: $("#recommend-daily").checked,
     FNMUSIC_PUBLIC_PLAYLISTS_ENABLED: $("#public-playlists-enabled").checked,
@@ -3756,8 +3763,8 @@ function updateLxAutoSwitchSettings() {
   preferredRow.hidden = !enabled;
   preferred.disabled = !configSchema.FNMUSIC_LX_PLATFORM_PREFERRED || !enabled;
   const reorderable = canReorderLxSources();
+  // 只置灰源排序；平台显示顺序与自动切换无关，卡片整体不能标成 aria-disabled。
   orderCard.classList.toggle("is-disabled", !reorderable);
-  orderCard.setAttribute("aria-disabled", String(!reorderable));
   renderLxSourceOrder();
 }
 
@@ -3787,6 +3794,115 @@ function moveLxSource(sourceId, offset) {
 }
 
 let draggingLxSourceId = "";
+let draggingLxPlatform = null; // 正在拖动的平台 { sourceId, code }
+
+// 平台显示顺序全局只有一份（LX_SOURCES）：搜索跨全部源按平台聚合，没有“每个源各一套”的运行期含义。
+function parseLxPlatformOrder(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || "").replace(/，/g, ",").split(",");
+  return [...new Set(list.map((code) => String(code ?? "").trim()).filter(Boolean))];
+}
+
+function getLxPlatformOrder() {
+  return lxPlatformOrder.slice();
+}
+
+function canReorderLxPlatforms() {
+  return Boolean(configSchema.LX_SOURCES);
+}
+
+// 该源展开后显示的平台：已收录进显示顺序的按顺序排在前面，其余按运行期声明顺序排在后面。
+// 拿不到运行状态时返回空数组，由界面提示，不按名字猜测。
+function lxSourcePlatforms(sourceId) {
+  const declared = (Array.isArray(lxRuntimeSnapshot?.sources) ? lxRuntimeSnapshot.sources : [])
+    .find((source) => source && source.id === sourceId)?.platforms;
+  if (!Array.isArray(declared)) return [];
+  const codes = [...new Set(declared.filter((code) => typeof code === "string" && code.trim()).map((code) => code.trim()))];
+  return [...lxPlatformOrder.filter((code) => codes.includes(code)), ...codes.filter((code) => !lxPlatformOrder.includes(code))];
+}
+
+// 与源排序同一规则：只调换这个源可见平台之间的相对位置，其余平台在显示顺序里的位置不动。
+function reorderLxPlatformTo(sourceId, code, targetIndex) {
+  if (!canReorderLxPlatforms()) return false;
+  const visible = lxSourcePlatforms(sourceId);
+  const oldIndex = visible.indexOf(code);
+  if (oldIndex < 0 || targetIndex < 0 || targetIndex >= visible.length || oldIndex === targetIndex) return false;
+  visible.splice(targetIndex, 0, visible.splice(oldIndex, 1)[0]);
+  const visibleSet = new Set(visible);
+  let pointer = 0;
+  const next = lxPlatformOrder.map((item) => visibleSet.has(item) ? visible[pointer++] : item);
+  while (pointer < visible.length) next.push(visible[pointer++]);
+  if (next.every((item, index) => item === lxPlatformOrder[index]) && next.length === lxPlatformOrder.length) return false;
+  lxPlatformOrder = next;
+  lxPlatformOrderDirty = true;
+  renderLxSourceOrder();
+  markDirty("洛雪平台顺序已修改，保存后生效");
+  return true;
+}
+
+function moveLxPlatform(sourceId, code, offset) {
+  const index = lxSourcePlatforms(sourceId).indexOf(code);
+  if (index < 0) return false;
+  return reorderLxPlatformTo(sourceId, code, index + offset);
+}
+
+function toggleLxSourcePlatforms(sourceId, expanded) {
+  if (!sourceId) return;
+  const next = typeof expanded === "boolean" ? expanded : !lxExpandedSourceIds.has(sourceId);
+  if (next) lxExpandedSourceIds.add(sourceId);
+  else lxExpandedSourceIds.delete(sourceId);
+  renderLxSourceOrder();
+}
+
+function renderLxPlatformList(sourceId, label, listId, reorderable) {
+  const codes = lxSourcePlatforms(sourceId);
+  const body = codes.length ? codes.map((code, index) => {
+    const name = PUBLIC_SOURCE_LABEL[code] || code;
+    const platformLabel = escapeHtml(name === code ? code : `${name}（${code}）`);
+    return `<div class="lx-platform-item" role="listitem" draggable="${reorderable ? "true" : "false"}"
+        tabindex="${reorderable ? "0" : "-1"}" data-source-id="${escapeHtml(sourceId)}" data-platform="${escapeHtml(code)}">
+      <span class="lx-order-handle" aria-hidden="true">⋮⋮</span>
+      <span class="lx-platform-name">${escapeHtml(name)}</span><span class="lx-platform-code">${escapeHtml(code)}</span>
+      <div class="lx-order-buttons">
+        <button class="btn small lx-platform-up" type="button" data-source-id="${escapeHtml(sourceId)}" data-platform="${escapeHtml(code)}" aria-label="${platformLabel}上移" ${!reorderable || index === 0 ? "disabled" : ""}>上移</button>
+        <button class="btn small lx-platform-down" type="button" data-source-id="${escapeHtml(sourceId)}" data-platform="${escapeHtml(code)}" aria-label="${platformLabel}下移" ${!reorderable || index === codes.length - 1 ? "disabled" : ""}>下移</button>
+      </div>
+    </div>`;
+  }).join("") : '<span class="lx-platform-hint">拿不到运行状态：切到洛雪主音源后可查看并调整平台顺序。</span>';
+  return `<div class="lx-platform-list" id="${listId}" role="list" aria-label="${escapeHtml(label)}的平台显示顺序">${body}</div>`;
+}
+
+// 重绘会换掉整块元素：记下重绘前焦点落在哪个源/平台的哪一项上，重绘后还回去。
+// 这样键盘上下键与「上移/下移」可以连续操作，15 秒状态轮询重绘时焦点也不会丢。
+function lxOrderFocusTarget(container) {
+  const active = document.activeElement;
+  if (!active || typeof active.closest !== "function" || !container.contains(active)) return null;
+  // 展开按钮在源行里面，要先于源行判断。
+  const toggle = active.closest(".lx-order-toggle");
+  if (toggle) return { scope: "toggle", sourceId: toggle.dataset.sourceId || "" };
+  const control = active.classList.contains("lx-platform-up") ? ".lx-platform-up"
+    : active.classList.contains("lx-platform-down") ? ".lx-platform-down"
+    : active.classList.contains("lx-order-up") ? ".lx-order-up"
+    : active.classList.contains("lx-order-down") ? ".lx-order-down" : "";
+  const chip = active.closest(".lx-platform-item");
+  if (chip) {
+    return { scope: "platform", sourceId: chip.dataset.sourceId || "", code: chip.dataset.platform || "", control };
+  }
+  const row = active.closest(".lx-order-item");
+  return row ? { scope: "source", sourceId: row.dataset.sourceId || "", control } : null;
+}
+
+function restoreLxOrderFocus(container, target) {
+  if (!target) return;
+  const idSel = `data-source-id="${CSS.escape(target.sourceId)}"`;
+  const base = target.scope === "platform"
+    ? container.querySelector(`.lx-platform-item[${idSel}][data-platform="${CSS.escape(target.code)}"]`)
+    : container.querySelector(`${target.scope === "toggle" ? ".lx-order-toggle" : ".lx-order-item"}[${idSel}]`);
+  if (!base) return;
+  // 按钮移动后变成不可用（如已到顶的上移）时，焦点退回它所在的平台项。
+  const button = target.control ? base.querySelector(target.control) : null;
+  const el = button && !button.disabled ? button : base;
+  if (!el.disabled && el.getAttribute("tabindex") !== "-1") el.focus({ preventScroll: true });
+}
 
 function renderLxSourceOrder() {
   const container = $("#lx-source-order-list");
@@ -3800,26 +3916,39 @@ function renderLxSourceOrder() {
     note.textContent = "";
     return;
   }
+  const activeIds = new Set(rows.map((row) => row.id));
+  lxExpandedSourceIds = new Set([...lxExpandedSourceIds].filter((id) => activeIds.has(id)));
+  const platformsReorderable = canReorderLxPlatforms();
+  const focusTarget = lxOrderFocusTarget(container);
   container.innerHTML = rows.map(({ item, id }, index) => {
     const label = escapeHtml(item.name || lxDefaultName(item.url));
     const disabled = !reorderable || !id;
     const idText = id ? "" : "（待同步稳定 ID）";
-    return `<div class="lx-order-item" role="listitem" draggable="${disabled ? "false" : "true"}"
-        tabindex="${disabled ? "-1" : "0"}" aria-disabled="${disabled}" data-source-id="${escapeHtml(id)}">
+    const expanded = Boolean(id) && lxExpandedSourceIds.has(id);
+    const listId = `lx-platforms-${index}`;
+    // 平台列表放在源行外：拖放事件不会串进源排序，也不会随源行一起被禁用。
+    const platforms = expanded ? renderLxPlatformList(id, label, listId, platformsReorderable) : "";
+    return `<div class="lx-order-entry" role="listitem" data-source-id="${escapeHtml(id)}">
+    <div class="lx-order-item" draggable="${disabled ? "false" : "true"}"
+        tabindex="${disabled ? "-1" : "0"}" data-source-id="${escapeHtml(id)}">
       <span class="lx-order-handle" aria-hidden="true">⋮⋮</span>
-      <span class="lx-order-name">${label}${idText}</span>
+      <button class="lx-order-toggle" type="button" data-source-id="${escapeHtml(id)}" aria-expanded="${expanded}"
+          ${expanded ? `aria-controls="${listId}"` : ""} aria-label="${label}的平台显示顺序" ${id ? "" : "disabled"}>
+        <span class="lx-order-name">${label}${idText}</span><span class="lx-order-arrow" aria-hidden="true">▾</span>
+      </button>
       <div class="lx-order-buttons">
         <button class="btn small lx-order-up" type="button" data-source-id="${escapeHtml(id)}" aria-label="${label}上移" ${disabled || index === 0 ? "disabled" : ""}>上移</button>
         <button class="btn small lx-order-down" type="button" data-source-id="${escapeHtml(id)}" aria-label="${label}下移" ${disabled || index === rows.length - 1 ? "disabled" : ""}>下移</button>
       </div>
-    </div>`;
+    </div>${platforms}
+  </div>`;
   }).join("");
   if (!$("#lx-auto-switch").checked) {
-    note.textContent = "自动切换已关闭，排序已禁用；已保存顺序不会清空。";
+    note.textContent = "自动切换已关闭，源顺序排序已禁用；平台显示顺序仍可调整，已保存顺序不会清空。";
   } else if (rows.some((row) => !row.id)) {
     note.textContent = "部分旧源还没有稳定 ID。切到洛雪主音源后，WebUI 会按已验证 URL 或上传文件身份同步；不会按名称猜测。";
   } else {
-    note.textContent = "可拖动排序，也可用上移/下移按钮操作。";
+    note.textContent = "拖动源调整尝试顺序；点源名展开平台，拖动或用上移/下移调整搜索结果里各平台的先后。";
   }
 
   container.querySelectorAll(".lx-order-up").forEach((button) => {
@@ -3828,6 +3957,53 @@ function renderLxSourceOrder() {
   container.querySelectorAll(".lx-order-down").forEach((button) => {
     button.addEventListener("click", () => moveLxSource(button.dataset.sourceId, 1));
   });
+  container.querySelectorAll(".lx-order-toggle").forEach((button) => {
+    button.addEventListener("click", () => toggleLxSourcePlatforms(button.dataset.sourceId));
+  });
+  container.querySelectorAll(".lx-platform-up").forEach((button) => {
+    button.addEventListener("click", () => moveLxPlatform(button.dataset.sourceId, button.dataset.platform, -1));
+  });
+  container.querySelectorAll(".lx-platform-down").forEach((button) => {
+    button.addEventListener("click", () => moveLxPlatform(button.dataset.sourceId, button.dataset.platform, 1));
+  });
+  container.querySelectorAll(".lx-platform-item").forEach((item) => {
+    item.addEventListener("dragstart", (event) => {
+      if (!canReorderLxPlatforms()) { event.preventDefault(); return; }
+      draggingLxPlatform = { sourceId: item.dataset.sourceId || "", code: item.dataset.platform || "" };
+      if (event.dataTransfer) {
+        event.dataTransfer.setData("text/plain", draggingLxPlatform.code);
+        event.dataTransfer.effectAllowed = "move";
+      }
+    });
+    item.addEventListener("dragover", (event) => {
+      // 只接受同一源内的平台拖动：拖源行或别的源的平台经过时，光标显示不可放置。
+      if (canReorderLxPlatforms() && draggingLxPlatform && draggingLxPlatform.sourceId === (item.dataset.sourceId || "")) {
+        event.preventDefault();
+      }
+    });
+    item.addEventListener("drop", (event) => {
+      if (!canReorderLxPlatforms()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const dragged = draggingLxPlatform;
+      draggingLxPlatform = null;
+      // 只接受同一源内的平台；落在哪一项上，就插到那一项的位置。
+      if (!dragged || dragged.sourceId !== (item.dataset.sourceId || "")) return;
+      const targetIndex = lxSourcePlatforms(dragged.sourceId).indexOf(item.dataset.platform);
+      reorderLxPlatformTo(dragged.sourceId, dragged.code, targetIndex);
+    });
+    item.addEventListener("dragend", () => { draggingLxPlatform = null; });
+    item.addEventListener("keydown", (event) => {
+      if (!canReorderLxPlatforms()) {
+        if (event.key.startsWith("Arrow")) event.preventDefault();
+        return;
+      }
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        moveLxPlatform(item.dataset.sourceId, item.dataset.platform, event.key === "ArrowUp" ? -1 : 1);
+      }
+    });
+  });
   container.querySelectorAll(".lx-order-item").forEach((row) => {
     row.addEventListener("dragstart", (event) => {
       if (!canReorderLxSources()) { event.preventDefault(); return; }
@@ -3835,13 +4011,16 @@ function renderLxSourceOrder() {
       if (event.dataTransfer) event.dataTransfer.setData("text/plain", draggingLxSourceId);
     });
     row.addEventListener("touchstart", (event) => {
+      // 源行里有展开按钮：关闭自动切换时也不能拦掉它的触屏点击。
+      if (event.target && typeof event.target.closest === "function" && event.target.closest("button")) return;
       if (!canReorderLxSources()) event.preventDefault();
     }, { passive: false });
     row.addEventListener("dragover", (event) => {
-      if (canReorderLxSources()) event.preventDefault();
+      // 正在拖平台时源行不接受落下，与 drop 的判断保持一致。
+      if (canReorderLxSources() && !draggingLxPlatform) event.preventDefault();
     });
     row.addEventListener("drop", (event) => {
-      if (!canReorderLxSources()) return;
+      if (!canReorderLxSources() || draggingLxPlatform) return;
       event.preventDefault();
       const sourceId = (event.dataTransfer && event.dataTransfer.getData("text/plain")) || draggingLxSourceId;
       const targetIndex = activeLxOrderItems().findIndex((entry) => entry.id === row.dataset.sourceId);
@@ -3860,6 +4039,7 @@ function renderLxSourceOrder() {
       }
     });
   });
+  restoreLxOrderFocus(container, focusTarget);
 }
 
 function renderLxSourceList() {
