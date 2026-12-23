@@ -4293,7 +4293,8 @@ test("洛雪排序：关闭自动切换时禁止 touchstart 触屏默认动作",
 
 /* ------------------------------ 洛雪平台显示顺序（#181） ------------------------------ */
 // 源甲声明 kw/wy/mg，源乙声明全部五个平台；运行状态只在洛雪主音源下带 platforms。
-function lxPlatformOrderFixture({ autoSwitch = "true", lxSources = "kw,kg,tx,wy,mg", statusCount = 1, withSchema = true } = {}) {
+function lxPlatformOrderFixture({ autoSwitch = "true", lxSources = "kw,kg,tx,wy,mg", statusCount = 1, withSchema = true,
+  platforms = null } = {}) {
   const schema = {
     FNMUSIC_LX_AUTO_SWITCH: { kind: "bool" }, FNMUSIC_LX_PLATFORM_PREFERRED: { kind: "bool" },
     FNMUSIC_LX_SOURCE_ORDER: { kind: "str" },
@@ -4309,7 +4310,7 @@ function lxPlatformOrderFixture({ autoSwitch = "true", lxSources = "kw,kg,tx,wy,
     LX_SOURCES: lxSources,
   } });
   const status = { version: "t", current_provider: "lxmusic", processes: {}, services: {},
-    lx_source: { state: "ready", sources: [
+    lx_source: { state: "ready", sources: platforms || [
       { id: "source-a", status: "success", url: "https://s/a.js", platforms: ["kw", "wy", "mg"] },
       { id: "source-b", status: "success", url: "https://s/b.js", platforms: ["kw", "kg", "tx", "wy", "mg"] },
     ] } };
@@ -4380,6 +4381,59 @@ test("洛雪平台顺序：调整只调换该源可见平台的相对位置，�
   assert.strictEqual(vm.runInThisContext("lxPlatformOrderDirty"), false);
   assert.ok(!("LX_SOURCES" in global.collectConfig()), "保存后未再调整则不再提交");
   assert.strictEqual(els.get("#toast").className, "toast ok");
+});
+
+test("洛雪平台顺序：源里还有没收录的平台时，调整只动该源平台的相对位置，不挤走别的平台（#181）", async () => {
+  // LX_SOURCES 还是默认的四个平台；源甲运行时还声明了 tx，源乙只声明 mg。
+  const platforms = [
+    { id: "source-a", status: "success", url: "https://s/a.js", platforms: ["kg", "wy", "kw", "tx"] },
+    { id: "source-b", status: "success", url: "https://s/b.js", platforms: ["mg"] },
+  ];
+  const load = async () => {
+    reset();
+    qsaRegistry.set("input[name=provider]", [{ value: "lxmusic", checked: true }]);
+    lxPlatformOrderFixture({ lxSources: "kg,wy,mg,kw", platforms });
+    await global.loadConfig();
+    await global.loadStatus();
+    assert.deepStrictEqual(global.lxSourcePlatforms("source-a"), ["kg", "wy", "kw", "tx"]);
+  };
+  await load();
+  // 没收录的 tx 拖到源甲最前：排在源甲第一个已收录平台之前，其余四个平台的相对位置不变
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "tx", 0), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["tx", "kg", "wy", "mg", "kw"]);
+  assert.strictEqual(global.collectConfig().LX_SOURCES, "tx,kg,wy,mg,kw", "新收录的平台随保存一起提交");
+  await load();
+  // 已收录的 kw 拖到源甲最前：回到源甲已收录平台的槽位；tx 后面没有已收录平台，排到末尾
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "kw", 0), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kw", "kg", "mg", "wy", "tx"]);
+  await load();
+  // wy 拖到源甲末尾：只和源甲自己的 kw 对调，源乙的 mg 仍在原处，tx 排在它后面那个已收录平台（wy）之前
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "wy", 3), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kg", "kw", "mg", "tx", "wy"]);
+  assert.deepStrictEqual(global.lxSourcePlatforms("source-a"), ["kg", "kw", "tx", "wy"], "展开列表与拖动结果一致");
+});
+
+test("洛雪平台顺序：上一次拖动没收到 dragend 时不残留，下一次源行与平台拖动照常（#181）", async () => {
+  reset();
+  const container = els.get("#lx-source-order-list");
+  const itemEl = stubEl(); const rowEl = stubEl();
+  itemEl.dataset.sourceId = "source-a"; itemEl.dataset.platform = "kw";
+  rowEl.dataset.sourceId = "source-b";
+  container.querySelectorAll = (sel) => (sel === ".lx-platform-item" ? [itemEl] : sel === ".lx-order-item" ? [rowEl] : []);
+  lxPlatformOrderFixture();
+  await global.loadConfig();
+  await global.loadStatus();
+  // 轮询重绘换掉了正在拖的平台元素，dragend 没送达：残留的平台拖动标记不能挡住源行
+  vm.runInThisContext('draggingLxPlatform = { sourceId: "source-a", code: "kw" };');
+  await rowEl.dispatch("dragstart", { preventDefault: () => {}, dataTransfer: { setData: () => {} } });
+  assert.strictEqual(vm.runInThisContext("draggingLxPlatform"), null, "源行开始拖动时清掉残留的平台拖动标记");
+  let rowAllowed = false;
+  await rowEl.dispatch("dragover", { preventDefault: () => { rowAllowed = true; } });
+  assert.strictEqual(rowAllowed, true, "源行 dragover 重新放行");
+  // 反过来：残留的源拖动标记不跟着平台拖动走
+  vm.runInThisContext('draggingLxSourceId = "source-b";');
+  await itemEl.dispatch("dragstart", { preventDefault: () => {}, dataTransfer: { setData: () => {} } });
+  assert.strictEqual(vm.runInThisContext("draggingLxSourceId"), "", "平台开始拖动时清掉残留的源拖动标记");
 });
 
 test("洛雪平台顺序：平台拖放只调整平台、不动源顺序，源行 drop 忽略平台拖动（#181）", async () => {
@@ -4543,6 +4597,25 @@ test("洛雪平台顺序：拿不到运行状态时展开只给提示，不猜�
   assert.ok(html.includes("拿不到运行状态"), "提示切到洛雪主音源");
   assert.ok(!html.includes("lx-platform-item"));
   assert.strictEqual(global.reorderLxPlatformTo("source-a", "kw", 0), false);
+});
+
+test("洛雪平台顺序：洛雪是主音源但服务不可用时提示服务不可用，而不是让人去切主音源（#181）", async () => {
+  reset();
+  lxPlatformOrderFixture({ statusCount: 1 });
+  await global.loadConfig();
+  await global.loadStatus();
+  vm.runInThisContext('lxRuntimeSnapshot = { state: "unavailable", sources: [] };');
+  global.toggleLxSourcePlatforms("source-a");
+  let html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(html.includes("洛雪服务暂不可用") && !html.includes("切到洛雪主音源"), "区分服务不可用与未切到洛雪");
+  assert.ok(!html.includes("lx-platform-item"));
+  // 有运行快照但该源初始化失败、没有平台声明
+  vm.runInThisContext('lxRuntimeSnapshot = { state: "failed", sources: [{ id: "source-a", status: "failed" }] };');
+  global.toggleLxSourcePlatforms("source-a");
+  global.toggleLxSourcePlatforms("source-a");
+  html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(html.includes("该源还没拿到平台声明"), "提示确认脚本初始化成功");
+  assert.strictEqual(global.moveLxPlatform("source-a", "kw", -1), false, "没有平台声明时仍不可调整");
 });
 
 test("洛雪平台顺序：旧后端 schema 没有 LX_SOURCES 时不允许调整也不提交（#181）", async () => {
@@ -5260,7 +5333,7 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
   els.get("#llm-timeout").value = "35.5";
   assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 35.5);
   // 「大模型测试」浏览器端等待须覆盖 180 秒上限并留余量，否则慢模型先被前端掐断
-  assert.ok(src.includes("}, 195000);"), "大模型测试浏览器端等待应为 195 秒");
+  assert.ok(src.includes("}, 210000);"), "大模型测试浏览器端等待应比 195 秒通道超时多留 15 秒");
 
   // 旧后端缺 schema 时禁用且不提交未知键
   reset();

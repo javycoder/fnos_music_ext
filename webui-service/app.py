@@ -145,6 +145,12 @@ async def _try_maintenance_socket(method: str, path: str, body: dict | None = No
                 return payload
             # 保留宿主门禁/忙状态等真实错误，不能伪装成 socket 不可用。
             return JSONResponse(content=payload, status_code=resp.status_code)
+    except httpx.TimeoutException:
+        # 等宿主超时不是「直连不支持」：如实报告等了多久，别让用户以为入口不对。
+        return JSONResponse(status_code=504, content={
+            "ok": False, "reason": "channel_timeout",
+            "detail": f"等待宿主响应超时（{int(timeout)} 秒），请稍后重试",
+        })
     except Exception:  # noqa: BLE001
         pass
     return None

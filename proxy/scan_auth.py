@@ -33,7 +33,8 @@ def _business_detail(payload: object) -> str:
     if not isinstance(payload, dict):
         return "响应不是 JSON 对象"
     msg = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(payload.get("msg") or "").strip())[:80]
-    return f"code={payload.get('code')}" + (f" {msg}" if msg else "")
+    code = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(payload.get("code")).strip())[:40]
+    return f"code={code}" + (f" {msg}" if msg else "")
 
 
 def authx_header(path: str, body: str = "") -> str:

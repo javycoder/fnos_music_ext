@@ -1256,3 +1256,74 @@ async def test_issue180_nudge_at_most_once_per_user_window(scan_env, monkeypatch
     monkeypatch.setitem(CONF, "library_scan_path", "/custom/scan|{}")
     appmod._nudge_stuck_library_scan({"cookie": "music-token=c"}, "user-c", "")
     assert appmod._scan_state_by_user["user-c"]["pending_headers"] == {"cookie": "music-token=c"}
+
+
+def test_issue180_nudge_still_happens_when_bind_timeout_is_short(scan_env, monkeypatch):
+    """等待入库的上限不到两个宽限期（FNMUSIC_OFFICIAL_BIND_TIMEOUT_S 最低 10 秒）时，
+    宽限期缩到上限的一半：补扫照常发出并来得及生效，不会因为先超时而永远轮不到。"""
+    saved = _write_audio(os.path.join(scan_env["dirs"]["library"], "short.mp3"), 80)
+    make_scanned_library(scan_env["db_path"], [])
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: saved)
+    monkeypatch.setitem(CONF, "official_bind_timeout_s", 10)
+    assert appmod._BIND_SCAN_GRACE_S == 15.0
+    calls: list[dict] = []
+
+    def index_on_scan():
+        make_scanned_library(scan_env["db_path"], [{
+            "guid": OFFICIAL_GUID, "title": "晴天", "artist": "周杰伦",
+            "album": "叶惠美", "path": saved, "size": 80,
+        }])
+
+    _recording_upstream(calls, on_scan=index_on_scan)
+    started = time.monotonic()
+    _favorite_track(calls)
+
+    scans = _scan_calls(calls)
+    assert len(scans) == 1 and scans[0]["path"] == _STUCK_SCAN
+    assert calls[0]["at"] + 2.0 <= scans[0]["at"] <= calls[0]["at"] + 7.5, "约在上限一半处补扫"
+    assert upstream_posts(calls, "/favorite-track/create")[0]["json"] == {"trackGUID": OFFICIAL_GUID}
+    assert appmod.load_online_favorites("user-a") == []
+    assert appmod._bind_retry_backoff == {}
+    assert time.monotonic() - started < 9.5, "补扫后在上限内完成绑定，没有等到超时"
+
+
+@pytest.mark.anyio
+async def test_shared_library_bind_keeps_each_users_own_headers(monkeypatch):
+    """共享曲库下一首歌对应多个用户的收藏意图：派发时只刷新触发者自己的登录态。
+
+    其他用户沿用各自登记时的登录态——不能拿别人的 cookie 去写对方的官方收藏或请求补扫。
+    """
+    monkeypatch.setitem(CONF, "fav_auto_bind", True)
+    monkeypatch.setitem(CONF, "tee_save_by_user", False)
+    seen: dict[str, dict] = {}
+
+    async def record(guid, user_guid, meta):
+        intent = (appmod._bind_pending.get(guid) or {}).get(user_guid) or {}
+        seen[user_guid] = dict(intent.get("headers") or {})
+
+    monkeypatch.setattr(appmod, "_bind_official_task", record)
+
+    def register():
+        seen.clear()
+        appmod._register_bind_intent(FAKE_KUWO1, "user-b", {"cookie": "music-token=b"})
+        appmod._register_bind_intent(FAKE_KUWO1, "user-a", {"cookie": "music-token=old"})
+
+    own = {"user-a": {"cookie": "music-token=old"}, "user-b": {"cookie": "music-token=b"}}
+    register()
+    # 触发者不明（转存完成等路径不带 user_guid）：谁也不刷新
+    appmod._dispatch_official_binding(FAKE_KUWO1, {"cookie": "music-token=a"}, None)
+    await asyncio.gather(*appmod._bind_tasks.values())
+    assert seen == own
+
+    register()
+    # 触发者是 A：只刷新 A 的意图
+    appmod._dispatch_official_binding(FAKE_KUWO1, {"cookie": "music-token=a-new"}, {"user_guid": "user-a"})
+    await asyncio.gather(*appmod._bind_tasks.values())
+    assert seen == {"user-a": {"cookie": "music-token=a-new"}, "user-b": {"cookie": "music-token=b"}}
+
+    register()
+    # 按用户目录模式照旧：同样只刷新触发者自己的
+    monkeypatch.setitem(CONF, "tee_save_by_user", True)
+    appmod._dispatch_official_binding(FAKE_KUWO1, {"cookie": "music-token=a-new"}, {"user_guid": "user-a"})
+    await asyncio.gather(*appmod._bind_tasks.values())
+    assert seen == {"user-a": {"cookie": "music-token=a-new"}, "user-b": {"cookie": "music-token=b"}}

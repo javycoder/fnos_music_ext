@@ -10689,25 +10689,34 @@ def _default_scan_body(dest: str = "") -> str:
     return _DEFAULT_SCAN_BODY
 
 
-def _nudge_stuck_library_scan(headers: "dict | None", user_guid: str, dest: str) -> None:
+def _bind_nudge_ready(user_guid: str) -> bool:
+    """此刻补扫会不会真的发出：同一用户的间隔已过，且确有可用的扫描接口。"""
+    now = time.monotonic()
+    if now - _bind_scan_last.get(user_guid, -_BIND_SCAN_MIN_INTERVAL_S) < _BIND_SCAN_MIN_INTERVAL_S:
+        return False
+    if _scan_config(user_guid)[0]:
+        return True
+    return bool(CONF.get("bind_scan_fallback") and _scan_config(user_guid, allow_default=True)[0])
+
+
+def _nudge_stuck_library_scan(headers: "dict | None", user_guid: str, dest: str, *,
+                              default_body: str | None = None) -> None:
     """绑定等到入库卡住：请官方补扫一次（同一用户 _BIND_SCAN_MIN_INTERVAL_S 内至多一次）。
 
     已配置扫描路径时照旧走配置的路径与凭据；未配置且该用户未被显式禁用时启用
     内置补扫接口，只借用本次触发用户自己的登录态（issue #180）。
+
+    default_body 由绑定任务在线程里算好传入；直接调用不传时在这里同步计算。
     """
-    now = time.monotonic()
-    if now - _bind_scan_last.get(user_guid, -_BIND_SCAN_MIN_INTERVAL_S) < _BIND_SCAN_MIN_INTERVAL_S:
+    if not _bind_nudge_ready(user_guid):
+        # 没有可用的扫描接口或间隔未到：不记间隔、不打日志，只等官方自行扫描
         return
-    # 已配置扫描路径时照旧走配置的接口与凭据；未配置且该用户未被显式禁用时才用
-    # 内置补扫接口，只借用本次触发用户自己的登录态（issue #180）。
-    if not _scan_config(user_guid)[0] and not (
-            CONF.get("bind_scan_fallback") and _scan_config(user_guid, allow_default=True)[0]):
-        # 没有可用的扫描接口：不记间隔、不打日志，只等官方自行扫描
-        return
-    _bind_scan_last[user_guid] = now
+    _bind_scan_last[user_guid] = time.monotonic()
     logger.info("Official bind waiting for indexing; requesting library scan for user=%s", user_guid)
+    if default_body is None:
+        default_body = _default_scan_body(dest)
     _schedule_library_scan(headers, user_guid=user_guid, allow_default=True,
-                           default_body=_default_scan_body(dest))
+                           default_body=default_body)
 
 
 def _path_identity(path: str) -> str:
@@ -11101,8 +11110,12 @@ def _dispatch_official_binding(guid: str, headers: "dict | None", meta: "dict | 
         return
     completed_user = str((meta or {}).get("user_guid") or "")
     for user_guid in list(users):
-        if headers and (not CONF.get("tee_save_by_user") or user_guid == completed_user):
-            users[user_guid]["headers"] = dict(headers)
+        intent = users[user_guid]
+        # 只用本次触发者自己的登录态刷新触发者自己的意图。其他用户沿用各自登记时的登录态：
+        # 共享曲库下一首歌对应多个用户的收藏意图，不能拿别人的 cookie 去写对方的官方收藏
+        # 或请求补扫（登录态过期由各自读取收藏列表时的自愈重试刷新）。
+        if headers and user_guid == completed_user:
+            intent["headers"] = dict(headers)
         key = (guid, user_guid)
         existing = _bind_tasks.get(key)
         if existing is not None and not existing.done():
@@ -11162,17 +11175,25 @@ async def _bind_official_task(guid: str, user_guid: str, meta: "dict | None") ->
 
     started = time.monotonic()
     nudged = False
+    # 等待上限不到两个宽限期时（FNMUSIC_OFFICIAL_BIND_TIMEOUT_S 可低到 10 秒），宽限期缩到上限的一半，
+    # 给补扫留出生效时间；否则补扫永远轮不到。
+    scan_grace_s = min(_BIND_SCAN_GRACE_S, timeout_s / 2)
     official_guid, reason = await asyncio.to_thread(_lookup)
     while not official_guid and time.monotonic() < deadline:
         await asyncio.sleep(_BIND_POLL_INTERVAL_S)
         official_guid, reason = await asyncio.to_thread(_lookup)
         if (not official_guid and reason == "path-not-indexed" and not nudged
-                and time.monotonic() - started >= _BIND_SCAN_GRACE_S
-                and await asyncio.to_thread(os.path.isfile, dest)):
+                and time.monotonic() - started >= scan_grace_s
+                and await asyncio.to_thread(os.path.isfile, dest)
+                and _bind_nudge_ready(user_guid)):
             # 文件已在盘上却迟迟未被官方收录：等过宽限期仍未入库，请官方补扫一次
             # （issue #180）。默认配置下没有扫描路径，这里原本只能空等到超时。
             nudged = True
-            _nudge_stuck_library_scan(headers, user_guid, dest)
+            # 内置接口的请求体要读官方库（特权只读租约 + SQLite），放到线程里算，不卡事件循环。
+            default_body = ""
+            if not _scan_config(user_guid)[0]:
+                default_body = await asyncio.to_thread(_default_scan_body, dest)
+            _nudge_stuck_library_scan(headers, user_guid, dest, default_body=default_body)
     if not official_guid:
         logger.info(
             "Official bind wait timeout for %s path=%s title=%r artist=%r album=%r reason=%s："
@@ -14335,11 +14356,15 @@ def _official_favorite_timeline(user_guid: str) -> "list[tuple[int, str]] | None
         finally:
             con.close()
     timeline: "list[tuple[int, str]]" = []
+    unparseable = 0
     for created, track_guid in rows:
         try:
             timeline.append((int(created), str(track_guid or "")))
         except (TypeError, ValueError):
-            return None
+            # 个别行的时间格式异常只跳过这一行；全部读不出时间才退回旧顺序
+            unparseable += 1
+    if unparseable and not timeline:
+        return None
     timeline.sort(key=lambda item: item[0], reverse=True)
     return timeline
 

@@ -314,7 +314,7 @@ async function testLlmConfig() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
-    }, 195000);
+    }, 210000); // 通道超时 195 秒，浏览器再多等 15 秒，好收到宿主给出的明确超时结论
     if (!response || typeof response !== "object") {
       throw new Error("大模型测试响应无效");
     }
@@ -3821,17 +3821,27 @@ function lxSourcePlatforms(sourceId) {
 }
 
 // 与源排序同一规则：只调换这个源可见平台之间的相对位置，其余平台在显示顺序里的位置不动。
+// 已收录的平台只回到这些平台原来占的槽位；运行时才声明、还没写进 LX_SOURCES 的平台
+// 排在它后面第一个已收录平台之前（后面没有则排到末尾），不去占别人的槽位。
 function reorderLxPlatformTo(sourceId, code, targetIndex) {
   if (!canReorderLxPlatforms()) return false;
   const visible = lxSourcePlatforms(sourceId);
   const oldIndex = visible.indexOf(code);
   if (oldIndex < 0 || targetIndex < 0 || targetIndex >= visible.length || oldIndex === targetIndex) return false;
   visible.splice(targetIndex, 0, visible.splice(oldIndex, 1)[0]);
-  const visibleSet = new Set(visible);
-  let pointer = 0;
-  const next = lxPlatformOrder.map((item) => visibleSet.has(item) ? visible[pointer++] : item);
-  while (pointer < visible.length) next.push(visible[pointer++]);
-  if (next.every((item, index) => item === lxPlatformOrder[index]) && next.length === lxPlatformOrder.length) return false;
+  const inOrder = new Set(lxPlatformOrder);
+  const next = lxPlatformOrder.slice();
+  const slots = [];
+  lxPlatformOrder.forEach((item, index) => { if (visible.includes(item)) slots.push(index); });
+  const slotted = visible.filter((item) => inOrder.has(item));
+  slots.forEach((position, index) => { next[position] = slotted[index]; });
+  visible.forEach((item, index) => {
+    if (inOrder.has(item)) return;
+    const following = visible.slice(index + 1).find((candidate) => inOrder.has(candidate));
+    if (!following) next.push(item);
+    else next.splice(next.indexOf(following), 0, item);
+  });
+  if (next.length === lxPlatformOrder.length && next.every((item, index) => item === lxPlatformOrder[index])) return false;
   lxPlatformOrder = next;
   lxPlatformOrderDirty = true;
   renderLxSourceOrder();
@@ -3853,6 +3863,15 @@ function toggleLxSourcePlatforms(sourceId, expanded) {
   renderLxSourceOrder();
 }
 
+// 展开后拿不到平台声明时的提示：洛雪是主音源但服务不可用，与「还没切到洛雪」分开说。
+function lxPlatformHint() {
+  if (lxRuntimeSnapshot?.state === "unavailable") return "洛雪服务暂不可用，恢复后可查看并调整平台顺序。";
+  if (Array.isArray(lxRuntimeSnapshot?.sources) && lxRuntimeSnapshot.sources.length) {
+    return "该源还没拿到平台声明：确认脚本初始化成功后再查看。";
+  }
+  return "拿不到运行状态：切到洛雪主音源后可查看并调整平台顺序。";
+}
+
 function renderLxPlatformList(sourceId, label, listId, reorderable) {
   const codes = lxSourcePlatforms(sourceId);
   const body = codes.length ? codes.map((code, index) => {
@@ -3867,7 +3886,7 @@ function renderLxPlatformList(sourceId, label, listId, reorderable) {
         <button class="btn small lx-platform-down" type="button" data-source-id="${escapeHtml(sourceId)}" data-platform="${escapeHtml(code)}" aria-label="${platformLabel}下移" ${!reorderable || index === codes.length - 1 ? "disabled" : ""}>下移</button>
       </div>
     </div>`;
-  }).join("") : '<span class="lx-platform-hint">拿不到运行状态：切到洛雪主音源后可查看并调整平台顺序。</span>';
+  }).join("") : `<span class="lx-platform-hint">${escapeHtml(lxPlatformHint())}</span>`;
   return `<div class="lx-platform-list" id="${listId}" role="list" aria-label="${escapeHtml(label)}的平台显示顺序">${body}</div>`;
 }
 
@@ -3969,6 +3988,7 @@ function renderLxSourceOrder() {
   container.querySelectorAll(".lx-platform-item").forEach((item) => {
     item.addEventListener("dragstart", (event) => {
       if (!canReorderLxPlatforms()) { event.preventDefault(); return; }
+      draggingLxSourceId = ""; // 上一次源行拖动若没收到 dragend（重绘换掉了元素），不残留
       draggingLxPlatform = { sourceId: item.dataset.sourceId || "", code: item.dataset.platform || "" };
       if (event.dataTransfer) {
         event.dataTransfer.setData("text/plain", draggingLxPlatform.code);
@@ -4007,6 +4027,7 @@ function renderLxSourceOrder() {
   container.querySelectorAll(".lx-order-item").forEach((row) => {
     row.addEventListener("dragstart", (event) => {
       if (!canReorderLxSources()) { event.preventDefault(); return; }
+      draggingLxPlatform = null; // 上一次平台拖动若没收到 dragend（重绘换掉了元素），不残留挡住源行落下
       draggingLxSourceId = row.dataset.sourceId || "";
       if (event.dataTransfer) event.dataTransfer.setData("text/plain", draggingLxSourceId);
     });
