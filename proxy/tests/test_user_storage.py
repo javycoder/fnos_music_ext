@@ -568,7 +568,7 @@ async def test_startup_migration_records_result_and_requests_library_scan(tmp_pa
     monkeypatch.setattr(runtime, "_HOME", str(home))
     monkeypatch.setattr(runtime, "list_music_users", lambda db_path="": [
         {"guid": "user-a", "name": "张三", "role": "admin"}, {"guid": "user-b", "name": "李四", "role": "user"}])
-    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="": ("/music/api/v1/shared-library/scan", "{}"))
+    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="", **_kwargs: ("/music/api/v1/shared-library/scan", "{}"))
     requested = []
     monkeypatch.setattr(runtime, "_schedule_library_scan",
                         lambda headers, user_guid="": requested.append((headers, user_guid)))
@@ -606,7 +606,7 @@ async def test_startup_migration_reports_manual_scan_without_credentials(tmp_pat
     monkeypatch.setattr(runtime, "_HOME", str(home))
     monkeypatch.setattr(runtime, "list_music_users",
                         lambda db_path="": [{"guid": "user-a", "name": "张三", "role": "user"}])
-    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="": ("/other/scan", "{}"))
+    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="", **_kwargs: ("/other/scan", "{}"))
     requested = []
     monkeypatch.setattr(runtime, "_schedule_library_scan",
                         lambda headers, user_guid="": requested.append((headers, user_guid)))
@@ -736,7 +736,7 @@ async def test_startup_migration_rolls_back_when_official_library_does_not_follo
     monkeypatch.setattr(runtime, "_HOME", str(home))
     monkeypatch.setattr(runtime, "list_music_users",
                         lambda db_path="": [{"guid": "user-a", "name": "张三", "role": "admin"}])
-    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="": ("/music/api/v1/shared-library/scan", "{}"))
+    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="", **_kwargs: ("/music/api/v1/shared-library/scan", "{}"))
     monkeypatch.setattr(runtime, "_official_music_reachable", lambda: True)
     # 官方曲库登记了 1 首歌，改名后仍留在旧路径；等待时间设为 0，用例不必真的等 20 秒
     real_bindings = runtime._OfficialLibraryBindings
@@ -791,7 +791,7 @@ async def test_library_scan_accepts_admin_session_without_user_credentials(monke
         ran.append(user_guid)
 
     monkeypatch.setattr(runtime, "_run_scan_worker", fake_worker)
-    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="": (runtime._ADMIN_SCAN_PATH, "{}"))
+    monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="", **_kwargs: (runtime._ADMIN_SCAN_PATH, "{}"))
     monkeypatch.setitem(runtime.CONF, "scan_admin_username", "admin")
     monkeypatch.setitem(runtime.CONF, "scan_admin_password", "secret")
     try:
@@ -807,7 +807,7 @@ async def test_library_scan_accepts_admin_session_without_user_credentials(monke
         assert ran == []
         # 非管理员扫描路径：即使配置了管理员账号，没有请求头也不排入
         monkeypatch.setitem(runtime.CONF, "scan_admin_password", "secret")
-        monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="": ("/other/scan", "{}"))
+        monkeypatch.setattr(runtime, "_scan_config", lambda user_guid="", **_kwargs: ("/other/scan", "{}"))
         runtime._schedule_library_scan(None, user_guid="user-c")
         await asyncio.sleep(0)
         assert ran == []

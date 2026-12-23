@@ -477,7 +477,7 @@
                 <input class="input" id="handoff-max" type="number" min="0" max="20">
               </label>
               <label class="field"><span>自定义曲库扫描接口（选填）</span>
-                <input class="input" id="scan-path" placeholder="接口路径|JSON参数；留空=官方自动扫描入库">
+                <input class="input" id="scan-path" placeholder="接口路径|JSON参数；留空=官方自动扫描入库（卡住时自动补扫）">
               </label>
               <label class="field"><span>落盘后延迟（秒） <b id="scan-delay-label"></b></span>
                 <input class="input" id="scan-delay" type="number" min="0" max="600" step="0.5">
@@ -485,7 +485,7 @@
               <label class="field"><span>扫描冷却窗口（秒） <b id="scan-cooldown-label"></b></span>
                 <input class="input" id="scan-cooldown" type="number" min="0" max="3600" step="0.5">
               </label>
-              <p class="hint">不确定就留空：系统会按官方流程自动扫库入库。<button class="help-btn" type="button" data-help="tee-scan" aria-label="扫描参数帮助">?</button></p>
+              <p class="hint">不确定就留空：系统会按官方流程自动扫库入库，收藏绑定等不到入库时会自动补扫一次。<button class="help-btn" type="button" data-help="tee-scan" aria-label="扫描参数帮助">?</button></p>
             </div>
           </details>
         </div>
@@ -907,9 +907,11 @@
     <p>显式收藏后，后台下载并绑定本地歌曲；浏览列表不会触发音频下载，已有文件会重试绑定。默认关闭。</p>
     <p>官方客户端搜索点播后会把整份搜索结果批量加入其自动创建的播放列表，该操作与用户主动保存无法区分，因此加入歌单不会触发自动下载，歌单内容本身照常保存（issue #120）。</p>
     <p>绑定等待是下载落库后等待官方收录并完成写入的上限，超时保留映射并自动重试。切歌续传让未完成下载转后台；并行数 0 表示关闭续传。重扫接口可用日志取证后填写以加速入库。</p>
+    <p>等待收录期间歌曲先以在线收藏显示，与官方收藏按收藏时间混排；一直没有收录的条目会在每次打开收藏列表时重试，间隔逐次加长（最长 15 分钟）。</p>
   </template>
   <template data-help-id="tee-scan">
     <p><b>自定义曲库扫描接口（选填）：</b>格式为「接口路径|JSON参数」，例如 <code>/music/api/v1/shared-library/scan|{"guid":"你的共享库id"}</code>，guid 可在飞牛音乐网页端手动扫库时按 F12 从请求参数中获取。留空则由官方自动扫描入库。</p>
+    <p><b>入库卡住时补扫：</b>留空时，收藏自动绑定若在歌曲落盘约 15 秒后仍等不到官方收录，会用触发用户自己的登录态请求官方补扫一次（同一用户 5 分钟内至多一次，不借用扫描管理员身份）。可在 <code>.env</code> 用 <code>FNMUSIC_BIND_SCAN_FALLBACK=false</code> 关闭。</p>
     <p><b>落盘后延迟：</b>歌曲写入磁盘后等待多少秒再触发扫描，用于合并连续落盘（0 表示立即触发）。<b>扫描冷却窗口：</b>该时间内的重复触发会被合并，避免短时间内反复扫库。</p>
     <p>调用会自动携带当前登录凭据（Cookie/Token 透传），无需额外配置。不确定就全部留空，功能不受影响。</p>
   </template>

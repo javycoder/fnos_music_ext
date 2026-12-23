@@ -526,6 +526,43 @@ async def test_library_scan_disabled_by_default():
     assert p._scan_task is None
 
 
+def test_builtin_bind_scan_requires_explicit_nudge():
+    """issue #180：内置补扫只在绑定等入库卡住时显式触发；落盘的常规扫描默认仍然关闭。"""
+    assert p.CONF["library_scan_path"] == ""
+    p._scan_state_by_user.pop("issue180-user", None)
+    # 开关默认开，但落盘的常规调度不带补扫参数：照旧不发
+    p._schedule_library_scan({"cookie": "sid=x"}, user_guid="issue180-user")
+    assert "issue180-user" not in p._scan_state_by_user
+    assert p._scan_config() == ("", "")
+    assert p._scan_config("issue180-user") == ("", "")
+    # 只有补扫入口才拿到内置接口
+    assert p._scan_config("issue180-user", allow_default=True) == (
+        p._ADMIN_SCAN_PATH, p._DEFAULT_SCAN_BODY)
+
+
+@pytest.mark.anyio
+async def test_builtin_bind_scan_rechecks_switch_when_sending(monkeypatch):
+    """补扫排队期间开关被关：工作协程发送前再核一次，关闭后不发，也不改走别的接口。"""
+    user = "issue180-user"
+    p._scan_state_by_user.pop(user, None)
+    monkeypatch.setitem(p.CONF, "scan_delay_s", 0.0)
+    posts = []
+
+    def handle(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, json={"code": 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://unix") as client:
+        monkeypatch.setattr(p, "get_upstream_client", lambda app: client)
+        p._nudge_stuck_library_scan({"cookie": "sid=x"}, user, "")
+        p._scan_state(user)["task"].cancel()
+        monkeypatch.setitem(p.CONF, "bind_scan_fallback", False)
+        await asyncio.wait_for(p._run_scan_worker(0.0, user), timeout=5.0)
+    assert posts == []
+    assert p._scan_state(user)["status"] == "disabled"
+    p._scan_state_by_user.pop(user, None)
+
+
 @pytest.mark.anyio
 async def test_library_scan_debounce_and_ttl(monkeypatch):
     """合并窗口内多次落盘只发一次；冷却 TTL 内（含失败）不再重发。"""

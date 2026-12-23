@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import errno
 import glob
 import hashlib
@@ -312,6 +313,9 @@ CONF = {
     "fav_auto_bind": os.environ.get("FNMUSIC_FAV_AUTO_BIND", "false").lower() in ("true", "1", "yes"),
     # 官方绑定轮询窗口（秒）：下载落库后等待官方扫入库并完成官方写入的时间上限
     "official_bind_timeout_s": float(os.environ.get("FNMUSIC_OFFICIAL_BIND_TIMEOUT_S", "120")),
+    # 绑定等待中发现文件已落盘却迟迟未被官方收录（issue #180）：未配置扫描路径时，
+    # 用触发用户自己的登录态请求官方曲库补扫一次。默认开；关闭后只等官方自行扫描。
+    "bind_scan_fallback": os.environ.get("FNMUSIC_BIND_SCAN_FALLBACK", "true").lower() in ("true", "1", "yes"),
     # 边听边存切歌续传：允许并行完成的续传任务上限（防快速跳歌时的下载洪泛；0=关闭续传）
     "tee_handoff_max": int(os.environ.get("FNMUSIC_TEE_HANDOFF_MAX", "3")),
     # 曲库文件命名模板（issue #47）：占位符 {artist}/{title}/{source}，
@@ -756,6 +760,7 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_CACHE_DIR": ("cache_dir", "cache_dir"),
     "FNMUSIC_FAV_AUTO_BIND": ("fav_auto_bind", "bool"),
     "FNMUSIC_OFFICIAL_BIND_TIMEOUT_S": ("official_bind_timeout_s", "bind_timeout"),
+    "FNMUSIC_BIND_SCAN_FALLBACK": ("bind_scan_fallback", "bool"),
     "FNMUSIC_TEE_HANDOFF_MAX": ("tee_handoff_max", "tee_handoff_max"),
     "FNMUSIC_AUTO_COVER": ("auto_cover", "bool"),
     "FNMUSIC_LYRIC_AUTO_DL": ("lyric_auto_dl", "bool"),
@@ -6626,7 +6631,8 @@ async def _maintenance_scan_admin_test() -> tuple[int, dict]:
         await _scan_admin_session.verify(CONF)
         return 200, {"ok": True, "tested_at": time.time()}
     except ScanAuthError as exc:
-        return 200, {"ok": False, "error": f"管理员扫描登录失败：{exc.code}",
+        # issue #180：带上官方拒绝的 HTTP 状态或业务码，便于区分密码错误与接口异常
+        return 200, {"ok": False, "error": f"管理员扫描登录失败：{exc.describe()}",
                      "stage": exc.code, "tested_at": time.time()}
     except Exception:
         return 200, {"ok": False, "error": "管理员扫描登录失败：service_unavailable",
@@ -8676,6 +8682,9 @@ _scan_task: "asyncio.Task | None" = None
 _scan_pending_headers: "dict | None" = None
 _scan_state_by_user: "dict[str, dict]" = {}
 _ADMIN_SCAN_PATH = "/music/api/v1/shared-library/scan"
+# 未配置扫描路径时的内置补扫请求体（issue #180）：官方客户端调同一接口时带曲库
+# guid；按落盘文件所在曲库取不到时退回空 guid（issue 报告者实测可用）。
+_DEFAULT_SCAN_BODY = '{"guid":""}'
 
 
 def _parse_scan_raw(raw: str) -> "tuple[str, str]":
@@ -8741,8 +8750,12 @@ def _parse_scan_raw(raw: str) -> "tuple[str, str]":
     return path, body
 
 
-def _scan_config(user_guid: str = "") -> "tuple[str, str]":
-    """Resolve scan configuration with per-user override semantics."""
+def _scan_config(user_guid: str = "", *, allow_default: bool = False) -> "tuple[str, str]":
+    """Resolve scan configuration with per-user override semantics.
+
+    allow_default：全局没有配置扫描路径时启用内置补扫接口（issue #180）。用户在
+    映射里显式禁用（空串）或映射非法时不启用，照旧返回空。
+    """
     if user_guid:
         try:
             mapping = parse_user_map(CONF.get("library_scan_by_user"), kind="曲库重扫映射")
@@ -8750,7 +8763,10 @@ def _scan_config(user_guid: str = "") -> "tuple[str, str]":
                 return _parse_scan_raw(str(mapping[user_guid]))
         except ValueError:
             return "", ""
-    return _parse_scan_raw(str(CONF.get("library_scan_path") or ""))
+    path, body = _parse_scan_raw(str(CONF.get("library_scan_path") or ""))
+    if path or not allow_default:
+        return path, body
+    return _ADMIN_SCAN_PATH, _DEFAULT_SCAN_BODY
 
 
 def _scan_runs_without_credentials(scan_path: str) -> bool:
@@ -8822,7 +8838,8 @@ def _scan_slot(user_guid: str) -> tuple[float, "asyncio.Task | None", "dict | No
 
 def _set_scan_slot(user_guid: str, *, last_attempt: float | None = None,
                    task: "asyncio.Task | None" = None,
-                   pending_headers: "dict | None" = None, status: str = "") -> None:
+                   pending_headers: "dict | None" = None, status: str = "",
+                   default_body: str = "") -> None:
     global _scan_task, _scan_last_attempt, _scan_pending_headers
     if not user_guid:
         if last_attempt is not None:
@@ -8839,6 +8856,9 @@ def _set_scan_slot(user_guid: str, *, last_attempt: float | None = None,
         state["task"] = task
     if pending_headers is not None:
         state["pending_headers"] = pending_headers
+    if default_body:
+        # 内置补扫的请求体随本次待扫请求保存，由工作协程取用（issue #180）
+        state["default_body"] = default_body
     if status:
         state["status"] = status
         # 墙钟时间戳：UI「最近扫描」展示用（monotonic 只能算流逝，不能换算时刻）
@@ -8870,27 +8890,33 @@ async def _run_scan_worker(initial_wait: float, user_guid: str = "") -> None:
         cur_headers = pending
         _set_scan_slot(user_guid, pending_headers={}, status="running")
 
-        scan_path, scan_body = _scan_config()
-        if user_guid:
-            scan_path, scan_body = _scan_config(user_guid)
-        else:
-            scan_path, scan_body = _scan_config()
+        scan_path, scan_body = _scan_config(user_guid) if user_guid else _scan_config()
+        using_default = False
+        if not scan_path and user_guid:
+            # 内置补扫（issue #180）：绑定等入库卡住时请求的补扫。只借用本次触发
+            # 用户自己的登录态，不走管理员会话；用户被显式禁用或开关已关则不发。
+            default_body = str(_scan_state(user_guid).get("default_body") or "")
+            if (default_body and CONF.get("bind_scan_fallback")
+                    and _scan_config(user_guid, allow_default=True)[0]):
+                scan_path, scan_body, using_default = _ADMIN_SCAN_PATH, default_body, True
         if not scan_path:
             _set_scan_slot(user_guid, pending_headers={}, status="disabled")
             return
 
         _set_scan_slot(user_guid, last_attempt=time.monotonic(), status="sending")
         outcome = "exception"
+        admin_detail = ""
         admin_configured = bool(CONF.get("scan_admin_username") and CONF.get("scan_admin_password"))
         for attempt in range(2):
             try:
                 client = get_upstream_client(app)
-                if admin_configured and scan_path == _ADMIN_SCAN_PATH:
+                if admin_configured and scan_path == _ADMIN_SCAN_PATH and not using_default:
                     try:
                         scan_headers = await _scan_admin_session.headers(CONF)
                         scan_headers["authx"] = authx_header(scan_path, scan_body)
                     except ScanAuthError as exc:
                         outcome = f"admin_{exc.code}"
+                        admin_detail = exc.detail
                         if attempt == 0:
                             _scan_admin_session.invalidate()
                             continue
@@ -8902,17 +8928,19 @@ async def _run_scan_worker(initial_wait: float, user_guid: str = "") -> None:
                 outcome = "exception"
             if outcome == "ok" or attempt:
                 break
-            if admin_configured and scan_path == _ADMIN_SCAN_PATH:
+            if admin_configured and scan_path == _ADMIN_SCAN_PATH and not using_default:
                 _scan_admin_session.invalidate()
                 continue
             break
 
         if outcome == "ok":
-            logger.info("Library scan triggered for user=%s", user_guid or "global")
+            logger.info("Library scan triggered for user=%s%s", user_guid or "global",
+                        " (built-in bind nudge)" if using_default else "")
         else:
             # 仅记录阶段结果；路径查询参数与上游正文都可能包含凭据。
-            logger.warning("Library scan not confirmed for user=%s: reason=%s",
-                           user_guid or "global", outcome)
+            logger.warning("Library scan not confirmed for user=%s: reason=%s%s",
+                           user_guid or "global", outcome,
+                           f" detail={admin_detail}" if admin_detail else "")
         _set_scan_slot(user_guid, status=outcome)
 
         # 检查是否在发送期间或冷却期间又有新文件落盘进队列
@@ -8929,7 +8957,8 @@ async def _run_scan_worker(initial_wait: float, user_guid: str = "") -> None:
             _scan_state(user_guid)["task"] = None
 
 
-def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
+def _schedule_library_scan(headers: dict | None, user_guid: str = "", *,
+                           allow_default: bool = False, default_body: str = "") -> None:
     """落盘进曲库后通知官方重扫（FNMUSIC_LIBRARY_SCAN_PATH 为空=禁用）。
 
     官方扫描接口无公开资料：配置「路径|JSON体」（如
@@ -8937,8 +8966,14 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
     可配置延迟合并窗口（连续落盘多首只发一次）+ 冷却窗口（成功与失败都节流）。
     凭证头只透传会话级认证（如 cookie/authorization），剔除路径绑定的 authx 签名。
     冷却期内若有新文件落盘，记录待扫任务，冷却结束后自动补扫，防止漏扫。
+
+    allow_default/default_body：绑定等入库卡住时的内置补扫（issue #180）。只在
+    未配置扫描路径、且该用户未被显式禁用时生效，请求体由调用方按落盘文件所在
+    曲库给出；落盘触发的常规扫描不带这两个参数，默认仍然关闭。
     """
-    scan_path, _scan_body = _scan_config(user_guid)
+    if allow_default and not (user_guid and default_body):
+        allow_default = False
+    scan_path, _scan_body = _scan_config(user_guid, allow_default=allow_default)
     # 管理员扫描路径不需要用户凭证：启动时的目录改名没有用户请求，也能触发扫描。
     admin_only = _scan_runs_without_credentials(scan_path)
     if not scan_path or (not headers and not admin_only):
@@ -8959,7 +8994,8 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
     is_running = task is not None and not task.done()
 
     if is_running or in_cooldown:
-        _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending")
+        _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending",
+                       default_body=default_body)
         if not is_running:
             # 当前没有正在跑的任务，但处于冷却期：启动后台协程等待剩余冷却时间后触发
             wait_s = max(0.0, cooldown - (now - last_attempt))
@@ -8968,7 +9004,8 @@ def _schedule_library_scan(headers: dict | None, user_guid: str = "") -> None:
         return
 
     # 不在冷却期且无正在运行的任务：立即调度工作协程
-    _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending")
+    _set_scan_slot(user_guid, pending_headers=safe_headers, status="pending",
+                   default_body=default_body)
     delay_cfg = CONF.get("scan_delay_s")
     delay = max(float(0.0 if delay_cfg is None else delay_cfg), 0.0)
     new_task = asyncio.create_task(_run_scan_worker(delay, user_guid))
@@ -10537,10 +10574,23 @@ async def _resume_part_download(guid: str, part: str, written: int, expected: in
 _BIND_POLL_INTERVAL_S = 3.0
 _BIND_RETRY_THROTTLE_S = 60.0
 _BIND_RETRY_BATCH = 5
+# issue #180：每轮最多检查的 pending 条目数；缺文件、退避中的条目不占派发名额
+_BIND_RETRY_SCAN_LIMIT = 4 * _BIND_RETRY_BATCH
+# 等待入库超时后的重试退避：60 秒起逐次翻倍、封顶 15 分钟
+_BIND_RETRY_BACKOFF_BASE_S = 60.0
+_BIND_RETRY_BACKOFF_MAX_S = 900.0
+# 绑定等入库卡住时的内置补扫：落盘后先给官方文件事件留出的宽限，以及同一用户
+# 两次补扫的最短间隔
+_BIND_SCAN_GRACE_S = 15.0
+_BIND_SCAN_MIN_INTERVAL_S = 300.0
 # guid -> user_guid -> {"fav": bool, "playlists": set[str], "headers": dict}
 _bind_pending: "dict[str, dict[str, dict]]" = {}
 _bind_tasks: "dict[tuple[str, str], asyncio.Task]" = {}
 _bind_retry_last: "dict[str, float]" = {}
+_bind_retry_cursor: "dict[str, int]" = {}
+# user_guid -> guid -> (等待入库超时次数, 下次可重试的 monotonic 时刻)
+_bind_retry_backoff: "dict[str, dict[str, tuple[int, float]]]" = {}
+_bind_scan_last: "dict[str, float]" = {}
 
 
 def _register_bind_intent(guid: str, user_guid: str, headers: "dict | None",
@@ -10577,6 +10627,87 @@ def _open_music_db(db: str):
     except sqlite3.Error as exc:
         logger.debug("official music db open failed: %s", type(exc).__name__)
         return None
+
+
+def _note_bind_wait_timeout(user_guid: str, guid: str) -> None:
+    """等待官方入库超时：记一次失败并按指数退避，暂时不再占用重试名额。"""
+    bucket = _bind_retry_backoff.setdefault(user_guid, {})
+    fails = bucket.get(guid, (0, 0.0))[0] + 1
+    delay = min(_BIND_RETRY_BACKOFF_BASE_S * (2 ** min(fails - 1, 4)), _BIND_RETRY_BACKOFF_MAX_S)
+    bucket[guid] = (fails, time.monotonic() + delay)
+
+
+def _clear_bind_backoff(user_guid: str, guid: str) -> None:
+    bucket = _bind_retry_backoff.get(user_guid)
+    if bucket and guid in bucket:
+        bucket.pop(guid, None)
+        if not bucket:
+            _bind_retry_backoff.pop(user_guid, None)
+
+
+def _bind_in_backoff(user_guid: str, guid: str) -> bool:
+    entry = _bind_retry_backoff.get(user_guid, {}).get(guid)
+    return bool(entry and time.monotonic() < entry[1])
+
+
+def _default_scan_body(dest: str = "") -> str:
+    """内置补扫的请求体：官方客户端调扫描接口时带曲库 guid，按落盘文件所在曲库取。
+
+    官方库读不了、或文件不在任何共享曲库目录下时退回空 guid。
+    """
+    db = str(CONF.get("music_db") or "")
+    if not db or not dest:
+        return _DEFAULT_SCAN_BODY
+    try:
+        folder = os.path.dirname(os.path.realpath(dest))
+    except OSError:
+        folder = os.path.dirname(dest)
+    try:
+        with _musicdb_privileged_read():
+            con = _open_music_db(db)
+            if con is None:
+                return _DEFAULT_SCAN_BODY
+            try:
+                rows = con.execute("SELECT guid, path FROM shared_library ORDER BY id").fetchall()
+            finally:
+                con.close()
+    except Exception as exc:
+        logger.debug("shared library lookup unavailable: %s", type(exc).__name__)
+        return _DEFAULT_SCAN_BODY
+    for guid, path in rows:
+        guid = str(guid or "").strip()
+        path = str(path or "").strip()
+        if not guid or not path:
+            continue
+        try:
+            root = os.path.realpath(path)
+        except OSError:
+            root = path
+        prefix = root.rstrip(os.sep) + os.sep
+        if folder == root or folder.startswith(prefix):
+            return json.dumps({"guid": guid}, separators=(",", ":"))
+    return _DEFAULT_SCAN_BODY
+
+
+def _nudge_stuck_library_scan(headers: "dict | None", user_guid: str, dest: str) -> None:
+    """绑定等到入库卡住：请官方补扫一次（同一用户 _BIND_SCAN_MIN_INTERVAL_S 内至多一次）。
+
+    已配置扫描路径时照旧走配置的路径与凭据；未配置且该用户未被显式禁用时启用
+    内置补扫接口，只借用本次触发用户自己的登录态（issue #180）。
+    """
+    now = time.monotonic()
+    if now - _bind_scan_last.get(user_guid, -_BIND_SCAN_MIN_INTERVAL_S) < _BIND_SCAN_MIN_INTERVAL_S:
+        return
+    # 已配置扫描路径时照旧走配置的接口与凭据；未配置且该用户未被显式禁用时才用
+    # 内置补扫接口，只借用本次触发用户自己的登录态（issue #180）。
+    if not _scan_config(user_guid)[0] and not (
+            CONF.get("bind_scan_fallback") and _scan_config(user_guid, allow_default=True)[0]):
+        # 没有可用的扫描接口：不记间隔、不打日志，只等官方自行扫描
+        return
+    _bind_scan_last[user_guid] = now
+    logger.info("Official bind waiting for indexing; requesting library scan for user=%s", user_guid)
+    _schedule_library_scan(headers, user_guid=user_guid, allow_default=True,
+                           default_body=_default_scan_body(dest))
 
 
 def _path_identity(path: str) -> str:
@@ -11029,17 +11160,28 @@ async def _bind_official_task(guid: str, user_guid: str, meta: "dict | None") ->
         return _lookup_official_track_guid(
             title, artist, album, dest, allow_tag_fallback=allow_tag_fallback)
 
+    started = time.monotonic()
+    nudged = False
     official_guid, reason = await asyncio.to_thread(_lookup)
     while not official_guid and time.monotonic() < deadline:
         await asyncio.sleep(_BIND_POLL_INTERVAL_S)
         official_guid, reason = await asyncio.to_thread(_lookup)
+        if (not official_guid and reason == "path-not-indexed" and not nudged
+                and time.monotonic() - started >= _BIND_SCAN_GRACE_S
+                and await asyncio.to_thread(os.path.isfile, dest)):
+            # 文件已在盘上却迟迟未被官方收录：等过宽限期仍未入库，请官方补扫一次
+            # （issue #180）。默认配置下没有扫描路径，这里原本只能空等到超时。
+            nudged = True
+            _nudge_stuck_library_scan(headers, user_guid, dest)
     if not official_guid:
         logger.info(
             "Official bind wait timeout for %s path=%s title=%r artist=%r album=%r reason=%s："
             "官方曲库尚未收录或未能唯一匹配，保留本地映射待自愈重试",
             guid, dest, title, artist, album, reason,
         )
+        _note_bind_wait_timeout(user_guid, guid)
         return
+    _clear_bind_backoff(user_guid, guid)
     if intent.get("fav") and _fav_bind_pending(guid, user_guid):
         ok = await _official_upstream_write(
             "POST", "/music/api/v1/favorite-track/create", headers, {"trackGUID": official_guid},
@@ -11270,6 +11412,10 @@ async def _maybe_retry_official_binds(request: Request, user_guid: str,
     绝不持久化。歌单（plt）意图恢复前必须通过 add-track 同款的意图判定
     （issue #120）：无法证实为用户显式保存的歌单一律不恢复绑定意图，防止
     升级前自动播放列表的存量 pending 继续触发绑定/转存；收藏意图不受影响。
+
+    issue #180：收藏 pending 不再固定取队头一批。按用户的轮转游标从上一轮停下
+    的位置继续检查，盘上没有文件的条目跳过且不占名额，等待入库超时的条目按
+    退避暂缓——队头条目永远绑不上时，后面的条目也会轮到。缺文件一律不补下载。
     """
     if not CONF.get("fav_auto_bind") or not user_guid:
         return
@@ -11292,29 +11438,45 @@ async def _maybe_retry_official_binds(request: Request, user_guid: str,
         return
     _bind_retry_last[user_guid] = now
     headers = copy_incoming_headers(request)
-    for guid in fav_guids[:_BIND_RETRY_BATCH]:
+    by_user = bool(CONF.get("tee_save_by_user"))
+    # (guid, 已落盘文件)；按用户目录模式下由 _ensure_user_saved 负责找文件，第二项为空
+    ready: "list[tuple[str, str]]" = []
+    seen: set[str] = set()
+
+    start = _bind_retry_cursor.get(user_guid, 0) % len(fav_guids) if fav_guids else 0
+    for offset, guid in enumerate(fav_guids[start:] + fav_guids[:start]):
+        if offset >= _BIND_RETRY_SCAN_LIMIT or len(ready) >= _BIND_RETRY_BATCH:
+            break
+        _bind_retry_cursor[user_guid] = (start + offset + 1) % len(fav_guids)
+        if _bind_in_backoff(user_guid, guid):
+            continue
         _register_bind_intent(guid, user_guid, headers, None)
-    restored_playlists: list[str] = []
+        cached = "" if by_user else (find_cache_file(guid) or "")
+        if by_user or cached:
+            seen.add(guid)
+            ready.append((guid, cached))
+
     skipped_playlists = 0
     for playlist_guid, guids in plt_guids.items():
         if (await _playlist_download_intent(request, user_guid, playlist_guid)
                 != PLAYLIST_INTENT_EXPLICIT_SAVE):
             skipped_playlists += 1
             continue
-        restored_playlists.append(playlist_guid)
         for guid in guids[:_BIND_RETRY_BATCH]:
             _register_bind_intent(guid, user_guid, headers, playlist_guid)
+            if len(ready) >= _BIND_RETRY_BATCH or guid in seen:
+                continue
+            cached = "" if by_user else (find_cache_file(guid) or "")
+            if by_user or cached:
+                seen.add(guid)
+                ready.append((guid, cached))
     if skipped_playlists:
         fn_diag(logger, "playlist_bind_retry_skipped", user=str(user_guid)[:40],
                 playlists=skipped_playlists, reason=PLAYLIST_INTENT_UNKNOWN)
-    uniq = list(dict.fromkeys(
-        fav_guids + [g for pl in restored_playlists for g in plt_guids[pl]]))
-    for guid in uniq[:_BIND_RETRY_BATCH]:
-        if CONF.get("tee_save_by_user"):
+    for guid, cached in ready:
+        if by_user:
             _ensure_user_saved(guid, headers, gate_key="fav_auto_bind")
-            continue
-        cached = find_cache_file(guid)
-        if cached and _is_rolling_cache_stem(cached, guid):
+        elif cached and _is_rolling_cache_stem(cached, guid):
             # 试听/暂存缓存先转存进曲库，再由转存完成路径调度绑定（issue #82）
             _schedule_rolling_promote(guid, headers, cached)
         elif cached:
@@ -14038,6 +14200,8 @@ async def favorite_track_create(request: Request):
             content={"code": -1, "msg": "收藏保存失败，请稍后重试", "data": None}
         )
 
+    # 重新收藏是一次新的绑定意图：清掉此前等待入库超时攒下的退避（issue #180）
+    _clear_bind_backoff(user_guid, guid)
     _register_fav_autobind(request, guid, user_guid)
     return JSONResponse(content={"code": 0, "msg": "", "data": None})
 
@@ -14089,6 +14253,7 @@ async def favorite_track_delete(request: Request):
             content={"code": -1, "msg": "取消收藏失败，请稍后重试", "data": None}
         )
 
+    _clear_bind_backoff(user_guid, guid)
     entry = lookup_bind_entry(user_guid, guid)
     if entry and entry.get("fav"):
         # 该曲已完成官方绑定（旧会话假 id）：同步撤销官方收藏
@@ -14099,6 +14264,148 @@ async def favorite_track_delete(request: Request):
             _forget_bind(user_guid, guid, fav=True)
 
     return JSONResponse(content={"code": 0, "msg": "", "data": None})
+
+
+def _epoch_seconds(value: object) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _favorite_list_window(request: Request) -> "tuple[int, int] | None":
+    """收藏列表请求的页码与页大小。没带 size 时算不出在线条目该落在哪一页，返回 None。"""
+    raw_size = request.query_params.get("size")
+    if raw_size is None:
+        return None
+    try:
+        page = max(int(request.query_params.get("page") or 1), 1)
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        size = int(raw_size or 50)
+    except (TypeError, ValueError):
+        size = 50
+    if size != -1 and size < 1:
+        size = 50
+    return page, size
+
+
+def _favorite_time_sort(request: Request, applied_sort: object) -> "bool | None":
+    """官方收藏列表是否按收藏时间排序：返回是否为升序；不是时间排序时返回 None。
+
+    以官方实际生效的排序（响应里的 data.sort）为准，响应没带时才看请求参数；
+    官方前端请求用的字段名是 favoriteAt（客户端把 createdAt 映射后发出）。
+    """
+    for raw in (applied_sort, request.query_params.get("sort")):
+        text = str(raw or "").strip().lower()
+        if not text:
+            continue
+        field, _, order = text.partition(",")
+        if field.strip() != "favoriteat":
+            return None
+        return order.strip() == "asc"
+    return False
+
+
+def _official_favorite_timeline(user_guid: str) -> "list[tuple[int, str]] | None":
+    """当前用户在官方库的收藏时间线：[(收藏时间 epoch 秒, 曲目 guid)]，时间倒序。
+
+    官方收藏列表按收藏时间排序，但条目本身不带收藏时间（issue #180 核实）。
+    要把在线收藏按收藏时间穿插进去，只能在 root 只读租约内读一次官方库。
+    库读不了或结构不符时返回 None，调用方保持原有顺序。
+    """
+    db = str(CONF.get("music_db") or "")
+    if not db or not user_guid:
+        return None
+    with _musicdb_privileged_read():
+        con = _open_music_db(db)
+        if con is None:
+            return None
+        try:
+            rows = con.execute(
+                "SELECT strftime('%s', ft.created_at), t.guid"
+                " FROM favorite_track ft JOIN user u ON u.id = ft.user_id"
+                " JOIN track t ON t.id = ft.track_id WHERE u.guid = ?",
+                (user_guid,),
+            ).fetchall()
+        except sqlite3.Error as exc:
+            logger.debug("official favorite timeline unavailable: %s", type(exc).__name__)
+            return None
+        finally:
+            con.close()
+    timeline: "list[tuple[int, str]]" = []
+    for created, track_guid in rows:
+        try:
+            timeline.append((int(created), str(track_guid or "")))
+        except (TypeError, ValueError):
+            return None
+    timeline.sort(key=lambda item: item[0], reverse=True)
+    return timeline
+
+
+def _merge_favorites_by_time(official_list: list, online_tracks: list, online_stamps: list,
+                             timeline: "list[tuple[int, str]]", page: int, size: int,
+                             ascending: bool) -> "list | None":
+    """把在线收藏按收藏时间穿插进官方当前页（issue #180）。
+
+    官方条目保持上游顺序。在线条目按「官方库里收藏时间比它新（升序时比它旧）
+    的条数」算出全局位次，落到按 size 切页后所属的那一页，再按时间插进该页：
+    每条只出现一次，新收藏与官方新收藏一样排在最前。时间相同的官方在前。
+    官方条目在收藏时间线里对不上时返回 None。
+    """
+    by_guid = {guid: created for created, guid in timeline}
+    official_stamps = []
+    for item in official_list:
+        stamp = by_guid.get(str(item.get("guid") or "")) if isinstance(item, dict) else None
+        if stamp is None:
+            return None
+        official_stamps.append(stamp)
+    times_asc = sorted(created for created, _ in timeline)
+
+    kept: "list[tuple[int, dict]]" = []
+    for created, obj in zip(online_stamps, online_tracks):
+        if size == -1:
+            target = 1
+        elif ascending:
+            target = bisect.bisect_left(times_asc, created) // size + 1
+        else:
+            target = (len(times_asc) - bisect.bisect_right(times_asc, created)) // size + 1
+        if target == page:
+            kept.append((created, obj))
+    if ascending:
+        kept.reverse()
+
+    merged: list = []
+    index = 0
+    for item, stamp in zip(official_list, official_stamps):
+        while index < len(kept) and (kept[index][0] < stamp if ascending else kept[index][0] > stamp):
+            merged.append(kept[index][1])
+            index += 1
+        merged.append(item)
+    merged.extend(obj for _, obj in kept[index:])
+    return merged
+
+
+async def _favorites_page(request: Request, upstream_json: dict, official_list: list,
+                          online_tracks: list, online_stamps: list, user_guid: str) -> list:
+    """官方当前页 + 在线收藏。按收藏时间穿插；条件不具备时保持原来的接在官方页之后。"""
+    if not online_tracks:
+        return official_list
+    appended = official_list + online_tracks
+    window = _favorite_list_window(request)
+    if window is None:
+        return appended
+    data = upstream_json.get("data")
+    ascending = _favorite_time_sort(request, data.get("sort") if isinstance(data, dict) else None)
+    if ascending is None:
+        return appended
+    timeline = await asyncio.to_thread(_official_favorite_timeline, user_guid)
+    if timeline is None:
+        return appended
+    merged = _merge_favorites_by_time(
+        official_list, online_tracks, online_stamps, timeline, window[0], window[1], ascending)
+    return appended if merged is None else merged
 
 
 @app.get("/music/api/v1/favorite-track/list")
@@ -14177,19 +14484,25 @@ async def favorite_track_list(request: Request):
     template = official_track_template(official_list)
 
     # 按 createdAt 倒序
-    fav_items_sorted = sorted(fav_items, key=lambda x: x.get("createdAt", 0), reverse=True)
+    fav_items_sorted = sorted(fav_items, key=lambda x: _epoch_seconds(x.get("createdAt")), reverse=True)
     online_tracks = []
+    online_stamps: "list[int]" = []
     for it in fav_items_sorted:
         g = str(it.get("guid") or "")
         if not g:
             continue
         snapshot = it.get("track") if isinstance(it.get("track"), dict) else None
-        obj = build_favorite_track_obj(g, _snapshot_to_info(snapshot) if snapshot else None, created_at=it.get("createdAt"), template=template)
+        created = _epoch_seconds(it.get("createdAt"))
+        obj = build_favorite_track_obj(g, _snapshot_to_info(snapshot) if snapshot else None, created_at=created or None, template=template)
         obj["isFavorite"] = True
         online_tracks.append(disguise_client_json(obj))
+        online_stamps.append(created)
     register_online_meta(online_tracks)
 
-    data["list"] = official_list + online_tracks
+    # issue #180：在线收藏按收藏时间穿插进官方当前页，新收藏与官方的新收藏一样排在
+    # 最前；此前一律接在整页官方条目之后，而且每一页都重复一遍。
+    data["list"] = await _favorites_page(
+        request, upstream_json, official_list, online_tracks, online_stamps, user_guid)
     data["total"] = official_total + len(online_tracks)
 
     return JSONResponse(content=upstream_json, status_code=upstream_resp.status_code, headers=resp_headers)
