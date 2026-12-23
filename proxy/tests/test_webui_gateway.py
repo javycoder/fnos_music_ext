@@ -636,7 +636,8 @@ def test_maintenance_real_unix_delegation(tmp_path, monkeypatch, prefix):
 
 
 def test_maintenance_llm_test_gateway_security_and_timeout(tmp_path, monkeypatch):
-    assert _MOD.LLM_TEST_TIMEOUT >= 75
+    # issue #182：单次超时上限 180 秒，网关须等满完整结果
+    assert _MOD.LLM_TEST_TIMEOUT >= 195
     sock = _start_gateway(tmp_path, 1)
     assert _request(sock, _maintenance_request(
         "POST", "/api/maintenance/llm-test", b"{}", admin="false")).startswith(b"HTTP/1.1 403")

@@ -5201,17 +5201,18 @@ test("搜索结果显示来源：HTML 结构、默认勾选、标脏提交与旧
 test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后端兼容", async () => {
   const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
   const llmSection = html.split('id="page-llm"')[1].split("</section>")[0];
-  assert.ok(llmSection.includes('id="llm-timeout" type="number" min="5" max="60" step="any" value="60"'), "大模型超时默认 60 秒，范围仍为 5–60 秒");
+  assert.ok(llmSection.includes('id="llm-timeout" type="number" min="5" max="180" step="any" value="60"'), "大模型超时默认 60 秒，上限放宽到 180 秒（issue #182）");
   assert.ok(llmSection.includes('id="llm-test"'), "大模型页应包含 #llm-test 测试按钮");
   assert.ok(llmSection.includes('id="llm-test-report"'), "大模型页应包含 #llm-test-report 报告区");
   const help = html.match(/<template data-help-id="llm">[\s\S]*?<\/template>/);
-  assert.ok(help && help[0].includes("5–60 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
+  assert.ok(help && help[0].includes("5–180 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
   assert.ok(help[0].includes("默认 60 秒") && help[0].includes("默认 120 秒"), "帮助应说明新的单次超时与构建总预算");
+  assert.ok(help[0].includes("自动按「单次超时 + 60 秒」抬高"), "帮助应说明总预算随单次超时自动抬高（issue #182）");
 
   reset();
   enqueue("/app/fnmusic-ext/api/config", {
     values: {},
-    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 180 } },
   });
   await global.loadConfig();
   assert.strictEqual(els.get("#llm-timeout").value, "60");
@@ -5220,7 +5221,7 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
   reset();
   enqueue("/app/fnmusic-ext/api/config", {
     values: { FNMUSIC_LLM_TIMEOUT_S: "20" },
-    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 180 } },
   });
   await global.loadConfig();
   assert.strictEqual(els.get("#llm-timeout").value, "20");
@@ -5229,7 +5230,7 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
   reset();
   enqueue("/app/fnmusic-ext/api/config", {
     values: { FNMUSIC_LLM_TIMEOUT_S: "45" },
-    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 180 } },
   });
   await global.loadConfig();
   global.clearDirty();
@@ -5250,12 +5251,16 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
     assert.strictEqual(els.get("#save-bar").classList.contains("show"), true, sel);
   }
 
-  for (const bad of ["", "4.9", "60.1", "20abc", "NaN", "Infinity"]) {
+  for (const bad of ["", "4.9", "180.1", "20abc", "NaN", "Infinity"]) {
     els.get("#llm-timeout").value = bad;
-    assert.throws(() => global.collectConfig(), /单次请求超时必须是 5–60 秒的数字/, bad);
+    assert.throws(() => global.collectConfig(), /单次请求超时必须是 5–180 秒的数字/, bad);
   }
+  els.get("#llm-timeout").value = "120";
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 120, "60 秒以上应可保存（issue #182）");
   els.get("#llm-timeout").value = "35.5";
   assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 35.5);
+  // 「大模型测试」浏览器端等待须覆盖 180 秒上限并留余量，否则慢模型先被前端掐断
+  assert.ok(src.includes("}, 195000);"), "大模型测试浏览器端等待应为 195 秒");
 
   // 旧后端缺 schema 时禁用且不提交未知键
   reset();

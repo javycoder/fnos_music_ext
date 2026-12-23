@@ -391,8 +391,8 @@ def test_stop_preserves_replacement_and_closes_clients(tmp_path):
 
 
 def test_llm_test_route_body_validation_and_extended_timeout(tmp_path, monkeypatch):
-    """llm-test 仅允许空 POST 请求，并使用 75 秒独立回调超时以免截断 60 秒慢模型。"""
-    assert m.LLM_TEST_CALLBACK_TIMEOUT >= 75
+    """llm-test 仅允许空 POST 请求，并使用 195 秒独立回调超时以免截断 180 秒慢模型（issue #182）。"""
+    assert m.LLM_TEST_CALLBACK_TIMEOUT >= 195
     assert m._route("POST", m.LLM_TEST_PATH)
     assert not m._route("GET", m.LLM_TEST_PATH)
     assert m._validate_body("POST", m.LLM_TEST_PATH, {}) == {}

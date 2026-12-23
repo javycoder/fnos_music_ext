@@ -278,8 +278,8 @@ function lxTimeoutNumber(selector, label) {
 function llmTimeoutNumber() {
   const text = $("#llm-timeout").value.trim();
   const value = Number(text);
-  if (!text || !Number.isFinite(value) || value < 5 || value > 60) {
-    throw new Error("单次请求超时必须是 5–60 秒的数字");
+  if (!text || !Number.isFinite(value) || value < 5 || value > 180) {
+    throw new Error("单次请求超时必须是 5–180 秒的数字");
   }
   return value;
 }
@@ -314,7 +314,7 @@ async function testLlmConfig() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{}",
-    }, 90000);
+    }, 195000);
     if (!response || typeof response !== "object") {
       throw new Error("大模型测试响应无效");
     }

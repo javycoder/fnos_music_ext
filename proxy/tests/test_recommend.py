@@ -1399,6 +1399,8 @@ async def test_llm_timeout_falls_back_to_local_random(tmp_path, monkeypatch):
     monkeypatch.setenv("FNMUSIC_LLM_API_KEY", "sk-test")
     # 本用例验证"超时→回退"语义，不需要真实等满生产预算。
     monkeypatch.setattr(dailyrec, "build_budget_s", lambda: 0.3)
+    # issue #182：大模型层按「单次超时 + 搜歌余量」取时间片，这里同样压到 0.3 秒
+    monkeypatch.setattr(dailyrec, "llm_tier_budget_s", lambda: 0.3)
     from proxy.app import build_online_track
 
     slow_llm = _SlowTransport(30.0, httpx.Response(200, json={"choices": [{"message": {"content": "[]"}}]}))
@@ -1423,6 +1425,66 @@ async def test_llm_timeout_falls_back_to_local_random(tmp_path, monkeypatch):
     # healthz 摘要同样带上失败原因
     info = dailyrec.last_recommend_summary().get("u1:daily") or {}
     assert info.get("tierFailures")
+
+
+@pytest.mark.anyio
+async def test_llm_tier_outlives_build_budget_when_timeout_raised(tmp_path, monkeypatch):
+    """issue #182：单次超时调大后，大模型层不再被构建总预算提前截断。
+
+    同一个慢模型（0.6 秒返回）：总预算 0.1 秒、单次超时 0.8 秒时，大模型层按
+    「超时 + 搜歌余量」拿到 1.3 秒并完整返回；换回只看总预算的旧口径则被截断。
+    """
+    db = tmp_path / "music.db"
+    _make_local_db(db, n_tracks=25)
+    monkeypatch.setenv("FNMUSIC_MUSIC_DB", str(db))
+    monkeypatch.setenv("FNMUSIC_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("FNMUSIC_LLM_DAILY_ENABLED", "true")
+    monkeypatch.setenv("FNMUSIC_LLM_API_KEY", "sk-test")
+    monkeypatch.setattr(dailyrec, "build_budget_s", lambda: 0.1)
+    monkeypatch.setattr(dailyrec, "llm_timeout_s", lambda: 0.8)
+    monkeypatch.setattr(dailyrec, "LLM_TIER_SEARCH_MARGIN_S", 0.5)
+    from proxy.app import build_online_track
+
+    def musicdl_handler(request: httpx.Request) -> httpx.Response:
+        # 搜索结果标题回显候选标题，便于断言曲目确实来自大模型候选
+        if request.url.path == "/stream":
+            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+        kw = request.url.params.get("keyword") or ""
+        return httpx.Response(
+            200,
+            json={"items": [{"id": f"migu:{abs(hash(kw)) % 100000}", "source": "migu",
+                             "title": kw.split()[-1] if kw else "x", "artist": "A", "duration_s": 180, "ext": "mp3"}]},
+        )
+
+    async def build(user: str) -> dict:
+        content = json.dumps([
+            {"title": f"LLM歌{i}", "artist": f"LLM歌手{i}", "dimension": "llm", "reason": "test"}
+            for i in range(6)
+        ])
+        slow_llm = _SlowTransport(0.6, httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}))
+        async with httpx.AsyncClient(transport=slow_llm, base_url="http://127.0.0.1:9") as llm_client, \
+                httpx.AsyncClient(
+                    transport=httpx.MockTransport(musicdl_handler), base_url="http://127.0.0.1:8768",
+                ) as mdl, httpx.AsyncClient(
+                    transport=httpx.MockTransport(lambda r: httpx.Response(404)), base_url="http://127.0.0.1:8770",
+                ) as mb:
+            return await dailyrec.get_or_build_daily(
+                user_guid=user, musicdl_client=mdl, musicbox_client=mb, llm_http=llm_client,
+                build_track=build_online_track, netease_enabled=False,
+            )
+
+    assert dailyrec.llm_tier_budget_s() == pytest.approx(1.3)
+    lifted = await build("u-tier-lift")
+    assert "llm" in lifted["tiers"]
+    assert not any(f.startswith("llm:") for f in lifted.get("tierFailures") or [])
+    assert "LLM歌" in " ".join(str(t.get("title") or "") for t in lifted["tracks"])
+
+    # 对照：只看总预算的旧口径下，同一个慢模型被截断
+    monkeypatch.setattr(dailyrec, "llm_tier_budget_s", dailyrec.build_budget_s)
+    cut = await build("u-tier-cut")
+    assert "llm" not in cut["tiers"]
+    assert "llm:timeout" in (cut.get("tierFailures") or [])
 
 
 @pytest.mark.anyio

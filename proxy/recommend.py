@@ -83,7 +83,9 @@ LLM_CANDIDATE_COUNT = _env_int("FNMUSIC_RECOMMEND_CANDIDATES", 36, 10, 60)
 # issue #55：歌单曲目数可配（每日推荐/热门推荐两链同口径）
 PLAYLIST_SIZE = _env_int("FNMUSIC_RECOMMEND_SIZE", 20, 5, 100)
 RECOMMEND_COUNT = PLAYLIST_SIZE  # 兼容旧引用
-LLM_TIMEOUT_S = _env_float("FNMUSIC_LLM_TIMEOUT_S", 60.0, 5.0, 60.0)
+# issue #182：单次请求超时上限 180 秒（默认 60）；管理页范围与测试通道超时与此同步
+LLM_TIMEOUT_MAX_S = 180.0
+LLM_TIMEOUT_S = _env_float("FNMUSIC_LLM_TIMEOUT_S", 60.0, 5.0, LLM_TIMEOUT_MAX_S)
 BUILD_BUDGET_S = _env_float("FNMUSIC_RECOMMEND_BUDGET_S", 120.0, 10.0, 180.0)
 # local-random 层候选池读取量：排除集（最近播放/收藏）在 SQL 后过滤，
 # 池子放大几倍避免排除后不足 20 首；本地曲库本身很小时按库存返回
@@ -138,7 +140,16 @@ def llm_candidate_count() -> int:
 
 
 def llm_timeout_s() -> float:
-    return _env_float("FNMUSIC_LLM_TIMEOUT_S", LLM_TIMEOUT_S, 5.0, 60.0)
+    return _env_float("FNMUSIC_LLM_TIMEOUT_S", LLM_TIMEOUT_S, 5.0, LLM_TIMEOUT_MAX_S)
+
+
+# issue #182：每日推荐中大模型层的时间片下限。单次超时调大后若仍受构建总预算约束，
+# 模型还没返回就被截断（「大模型测试」却照常通过），故总预算不够时按「超时 + 搜歌余量」抬高。
+LLM_TIER_SEARCH_MARGIN_S = 60.0
+
+
+def llm_tier_budget_s() -> float:
+    return max(build_budget_s(), llm_timeout_s() + LLM_TIER_SEARCH_MARGIN_S)
 
 
 def llm_protocol() -> str:
@@ -1710,7 +1721,8 @@ async def test_llm_config(http_client: httpx.AsyncClient) -> dict[str, Any]:
     budget_s = build_budget_s()
     budget_warning = (
         f"当前单次超时（{timeout_s:g} 秒）大于每日推荐默认总预算（{budget_s:g} 秒）；"
-        "若用于每日推荐，请同步留意 .env 中的 FNMUSIC_RECOMMEND_BUDGET_S。"
+        f"用于每日推荐时，大模型层的可用时间会自动抬高到 {llm_tier_budget_s():g} 秒"
+        "（单次超时 + 搜歌余量），无需调整 .env 中的 FNMUSIC_RECOMMEND_BUDGET_S。"
         if timeout_s > budget_s else ""
     )
     config_snapshot = {
@@ -2886,7 +2898,8 @@ async def get_or_build_daily(
         nonlocal tracks
         if not current() or len(tracks) >= PLAYLIST_SIZE:
             return
-        budget = build_budget_s()
+        # issue #182：大模型层至少分到「单次超时 + 搜歌余量」，总预算不够时自动抬高
+        budget = llm_tier_budget_s() if name == "llm" else build_budget_s()
         remaining = budget - (time.monotonic() - t0)
         if remaining <= 0:
             tier_failures.append(f"{name}:no-budget")
