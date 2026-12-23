@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import random
+import re
 import time
 import uuid
 
@@ -17,9 +18,23 @@ _GATEWAY_URL = "http://127.0.0.1:5666"
 
 
 class ScanAuthError(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str, detail: str = ""):
         super().__init__(code)
         self.code = code
+        # 供日志与管理页说明的补充信息：HTTP 状态或官方业务码。不含凭据，也不回显原始响应体。
+        self.detail = detail
+
+    def describe(self) -> str:
+        return f"{self.code}（{self.detail}）" if self.detail else self.code
+
+
+def _business_detail(payload: object) -> str:
+    """官方拒绝请求时的业务码与提示（单行、截断），用于区分密码错误与接口异常。"""
+    if not isinstance(payload, dict):
+        return "响应不是 JSON 对象"
+    msg = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(payload.get("msg") or "").strip())[:80]
+    code = re.sub(r"[\x00-\x1f\x7f\s]+", " ", str(payload.get("code")).strip())[:40]
+    return f"code={code}" + (f" {msg}" if msg else "")
 
 
 def authx_header(path: str, body: str = "") -> str:
@@ -93,8 +108,10 @@ class ScanAdminSession:
             if 'response' in locals():
                 await response.aclose()
             raise ScanAuthError("login_unavailable") from None
+        if response.status_code != 200:
+            raise ScanAuthError("login_rejected", f"HTTP {response.status_code}")
         if not (isinstance(payload, dict) and payload.get("code") == 0):
-            raise ScanAuthError("login_rejected")
+            raise ScanAuthError("login_rejected", _business_detail(payload))
         token = str(((payload.get("data") or {}) if isinstance(payload.get("data"), dict) else {}).get("userToken") or "").strip()
         if not token:
             raise ScanAuthError("token_missing")
@@ -112,8 +129,10 @@ class ScanAdminSession:
             if 'response' in locals():
                 await response.aclose()
             raise ScanAuthError("verify_unavailable") from None
+        if response.status_code != 200:
+            raise ScanAuthError("verify_rejected", f"HTTP {response.status_code}")
         if not (isinstance(payload, dict) and payload.get("code") == 0):
-            raise ScanAuthError("verify_rejected")
+            raise ScanAuthError("verify_rejected", _business_detail(payload))
         if str(self._user(payload).get("role") or "").lower() not in ("admin", "administrator"):
             raise ScanAuthError("not_admin")
 

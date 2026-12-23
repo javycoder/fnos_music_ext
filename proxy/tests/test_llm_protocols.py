@@ -8,8 +8,10 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import stat
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -224,7 +226,7 @@ async def test_http_error_timeout_and_bad_json_reasons(monkeypatch):
     ("20", "40", 20.0, 40.0),
     ("12.5", "90.5", 12.5, 90.5),
     ("1", "1", 5.0, 10.0),
-    ("999", "999", 60.0, 180.0),
+    ("999", "999", 180.0, 180.0),
 ])
 def test_timeout_and_build_budget_defaults_and_overrides(
     monkeypatch, timeout, budget, expected_timeout, expected_budget,
@@ -245,6 +247,43 @@ def test_timeout_and_build_budget_defaults_and_overrides(
     monkeypatch.setenv("FNMUSIC_RECOMMEND_BUDGET_S", "100.5")
     assert module.llm_timeout_s() == 25.5
     assert module.build_budget_s() == 100.5
+
+
+@pytest.mark.parametrize(("timeout", "budget", "expected"), [
+    (None, None, 120.0),  # 默认 60 + 60 秒搜歌余量 = 总预算 120，默认行为不变
+    ("90", None, 150.0),  # issue #182：超时调大后总预算自动跟随
+    ("180", "120", 240.0),
+    ("60", "180", 180.0),  # 总预算更宽时保持总预算
+    ("25.5", "40.5", 85.5),
+])
+def test_llm_tier_budget_follows_request_timeout(monkeypatch, timeout, budget, expected):
+    """issue #182：每日推荐的大模型层至少分到「单次超时 + 60 秒搜歌余量」。"""
+    for key, value in (("FNMUSIC_LLM_TIMEOUT_S", timeout), ("FNMUSIC_RECOMMEND_BUDGET_S", budget)):
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    assert dailyrec.LLM_TIMEOUT_MAX_S == 180.0
+    assert dailyrec.llm_tier_budget_s() == expected
+
+
+def test_llm_test_channel_timeouts_cover_request_timeout_cap():
+    """issue #182：测试通道（代理回调 / 桌面网关 / WebUI 直连转发 / 浏览器等待）的等待须覆盖单次超时上限并留 15 秒余量。"""
+    proxies = Path(dailyrec.__file__).resolve().parent
+    for name, attr in (("maintenance_socket", "LLM_TEST_CALLBACK_TIMEOUT"), ("webui_gateway", "LLM_TEST_TIMEOUT")):
+        spec = importlib.util.spec_from_file_location(f"_llm_channel_{name}", proxies / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert getattr(module, attr) >= dailyrec.LLM_TIMEOUT_MAX_S + 15, name
+    # WebUI 直连转发与浏览器等待写的是字面量，没有可导入的常量：从源码里取出来一并核对，
+    # 免得上限再调时这两处被漏掉。
+    floor = dailyrec.LLM_TIMEOUT_MAX_S + 15
+    webui_src = (proxies.parent / "webui-service" / "app.py").read_text(encoding="utf-8")
+    match = re.search(r'"/api/maintenance/llm-test", \{\}, timeout=([0-9.]+)\)', webui_src)
+    assert match and float(match.group(1)) >= floor, "WebUI 直连转发超时未覆盖上限"
+    js_src = (proxies.parent / "webui-service" / "static" / "app.js").read_text(encoding="utf-8")
+    match = re.search(r'api\("/api/maintenance/llm-test",\s*\{[\s\S]*?\},\s*([0-9]+)\);', js_src)
+    assert match and float(match.group(1)) / 1000 >= floor, "浏览器端等待未覆盖上限"
 
 
 @pytest.mark.anyio
@@ -849,6 +888,8 @@ async def test_test_llm_config_reports_timeout_phase(
     assert result["reason"] == "timeout"
     assert result["timeout_s"] == 45.0
     assert "FNMUSIC_RECOMMEND_BUDGET_S" in result["budget_warning"]
+    # issue #182：总预算 40 秒不够时，提示改为说明大模型层自动抬高到 45 + 60 秒
+    assert "自动抬高到 105 秒" in result["budget_warning"]
     log_text = "\n".join(r.getMessage() for r in caplog.records)
     assert f"[llm] timeout caller=manual-test stage={expected_stage}" in log_text
 

@@ -535,6 +535,18 @@ def test_search_endpoint_ignores_probe_and_skips_pre_probe(test_app_client, fake
     assert fake_lx.url_calls == []
 
 
+def test_search_concatenates_in_requested_platform_order(test_app_client, fake_lx):
+    """#181：结果按 sources 参数的先后拼接（平台优先），管理页把酷我调到最后后它就排最后。"""
+    def row(source: str, mid: str) -> dict:
+        return {"name": f"{source}版", "singer": "甲", "albumName": "", "source": source, "songmid": mid,
+                "interval": "04:00", "img": "", "types": [{"type": "128k", "size": "1 MB"}]}
+
+    fake_lx.search_results_by_source = {"kw": [row("kw", "1")], "wy": [row("wy", "2")], "tx": [row("tx", "3")]}
+    res = test_app_client.get("/api/v1/search?q=晴天&sources=wy,tx,kw&limit=10")
+    assert res.status_code == 200
+    assert [item["id"] for item in res.json()["items"]] == ["lx:wy:2", "lx:tx:3", "lx:kw:1"]
+
+
 def test_recommend_endpoint(test_app_client):
     res = test_app_client.get("/api/v1/recommend?sources=kw&limit=5")
     assert res.status_code == 200

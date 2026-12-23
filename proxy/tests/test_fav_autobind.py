@@ -1,4 +1,5 @@
 """Tests for favorite / playlist track auto bind to local library (v2.4.0)."""
+import asyncio
 import os
 import time
 
@@ -60,6 +61,9 @@ def setup_fav_autobind_env(tmp_path, monkeypatch):
     appmod._bind_pending.clear()
     appmod._bind_tasks.clear()
     appmod._bind_retry_last.clear()
+    appmod._bind_retry_cursor.clear()
+    appmod._bind_retry_backoff.clear()
+    appmod._bind_scan_last.clear()
     appmod._tee_active.clear()
     appmod._tee_handoff_active.clear()
     appmod._bind_registry.clear()
@@ -132,6 +136,9 @@ def setup_fav_autobind_env(tmp_path, monkeypatch):
     appmod._bind_pending.clear()
     appmod._bind_tasks.clear()
     appmod._bind_retry_last.clear()
+    appmod._bind_retry_cursor.clear()
+    appmod._bind_retry_backoff.clear()
+    appmod._bind_scan_last.clear()
     appmod._tee_active.clear()
     appmod._tee_handoff_active.clear()
 
@@ -394,3 +401,134 @@ def test_issue120_favorite_create_unaffected(monkeypatch):
 
     assert recorded == [FAKE_KUWO1]
     assert appmod._bind_pending.get(FAKE_KUWO1, {}).get("user-a", {}).get("fav") is True
+
+
+# === issue #180：收藏 pending 自愈重试的公平性 ===
+# 旧实现每个节流窗口固定取队头 5 条：队头几条一直绑不上（文件在、官方未收录）时，
+# 后面的条目永远轮不到；盘上没有文件的条目也占名额。
+
+
+def _retry_window(monkeypatch, pending, dispatched, downloads):
+    """跑一轮自愈重试，返回本轮派发绑定的 guid。
+
+    只清节流时间戳（等效于 60 秒后的下一次读取）；轮转游标要跨窗口保留。
+    """
+    from starlette.requests import Request
+
+    monkeypatch.setitem(CONF, "fav_auto_bind", True)
+    request = Request({"type": "http", "headers": []})
+    monkeypatch.setattr(appmod, "_register_background_fetch", lambda *args: downloads.append(args))
+    monkeypatch.setattr(appmod, "_dispatch_official_binding",
+                        lambda guid, *args: dispatched.append(guid))
+    appmod._bind_retry_last.clear()
+    before = len(dispatched)
+    asyncio.run(appmod._maybe_retry_official_binds(request, "user-a", pending))
+    return dispatched[before:]
+
+
+def _pending(count: int) -> list[dict]:
+    return [{"guid": f"online:kuwo:{228908 + n}", "bind": "pending"} for n in range(count)]
+
+
+def test_issue180_retry_rotates_past_stuck_entries(monkeypatch):
+    """队头一批一直绑不上时，后续窗口从上次停下的位置继续：12 条三个窗口内全部轮到。"""
+    pending = _pending(12)
+    guids = [item["guid"] for item in pending]
+    dispatched, downloads = [], []
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: "/isolated/existing.mp3")
+
+    windows = [_retry_window(monkeypatch, pending, dispatched, downloads) for _ in range(3)]
+
+    assert downloads == []
+    # 旧行为：每个窗口都重复派发队头 5 条
+    assert windows[0] == guids[:appmod._BIND_RETRY_BATCH]
+    assert all(len(window) == appmod._BIND_RETRY_BATCH for window in windows)
+    assert set(windows[0]) | set(windows[1]) | set(windows[2]) == set(guids)
+    for window in windows:
+        assert len(set(window)) == len(window)
+
+
+def test_issue180_missing_files_do_not_consume_retry_slots(monkeypatch):
+    """盘上没有文件的 pending：跳过且不占名额、不补下载；超过单轮检查上限的留给下一窗口。"""
+    pending = _pending(30)
+    guids = [item["guid"] for item in pending]
+    present = {guids[3], guids[7], guids[26], guids[27], guids[28], guids[29]}
+    dispatched, downloads = [], []
+    monkeypatch.setattr(appmod, "find_cache_file",
+                        lambda guid: "/isolated/existing.mp3" if guid in present else None)
+
+    # 第一轮只检查前 20 条（_BIND_RETRY_SCAN_LIMIT）：盘上有文件的只有 2 条
+    assert _retry_window(monkeypatch, pending, dispatched, downloads) == [guids[3], guids[7]]
+    # 第二轮从第 21 条继续：先轮到剩下的 4 条，名额未满时回绕到开头（第 3 条仍 pending）
+    assert _retry_window(monkeypatch, pending, dispatched, downloads) == guids[26:] + [guids[3]]
+    assert downloads == []
+
+
+def test_issue180_timed_out_bind_backs_off(monkeypatch):
+    """等待入库超时的条目按 60s×2^(n-1)（封顶 15 分钟）退避：退避中不占名额，到期后重新轮到。"""
+    appmod._note_bind_wait_timeout("user-b", "g")
+    first = appmod._bind_retry_backoff["user-b"]["g"][1] - time.monotonic()
+    appmod._note_bind_wait_timeout("user-b", "g")
+    second = appmod._bind_retry_backoff["user-b"]["g"][1] - time.monotonic()
+    assert appmod._BIND_RETRY_BACKOFF_BASE_S - 1 <= first <= appmod._BIND_RETRY_BACKOFF_BASE_S
+    assert appmod._BIND_RETRY_BACKOFF_BASE_S * 2 - 1 <= second <= appmod._BIND_RETRY_BACKOFF_BASE_S * 2
+
+    pending = _pending(6)
+    guids = [item["guid"] for item in pending]
+    for _ in range(6):
+        appmod._note_bind_wait_timeout("user-a", guids[0])
+    fails, retry_at = appmod._bind_retry_backoff["user-a"][guids[0]]
+    assert fails == 6
+    assert appmod._BIND_RETRY_BACKOFF_MAX_S - 1 <= retry_at - time.monotonic() <= appmod._BIND_RETRY_BACKOFF_MAX_S
+
+    dispatched, downloads = [], []
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: "/isolated/existing.mp3")
+    # 队头一条在退避中：跳过它，名额让给后面的 5 条
+    assert _retry_window(monkeypatch, pending, dispatched, downloads) == guids[1:6]
+    assert _retry_window(monkeypatch, pending, dispatched, downloads) == guids[1:6]
+
+    # 退避到期：重新参与轮转
+    appmod._bind_retry_backoff["user-a"][guids[0]] = (fails, time.monotonic() - 1)
+    assert _retry_window(monkeypatch, pending, dispatched, downloads) == guids[:5]
+    assert downloads == []
+
+
+def test_issue180_refavorite_and_unfavorite_clear_backoff(monkeypatch):
+    """重新收藏、取消收藏都清掉该条目的退避记录。"""
+    monkeypatch.setitem(CONF, "fav_auto_bind", True)
+    async def noop_download(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(appmod, "_full_fetch_download", noop_download)
+
+    with TestClient(app) as client:
+        appmod._note_bind_wait_timeout("user-a", FAKE_KUWO1)
+        resp = client.post(
+            "/music/api/v1/favorite-track/create",
+            json={"trackGUID": FAKE_KUWO1},
+            cookies={"music-token": "valid_token"},
+        )
+        assert resp.status_code == 200
+        assert not appmod._bind_in_backoff("user-a", FAKE_KUWO1)
+
+        appmod._note_bind_wait_timeout("user-a", FAKE_KUWO1)
+        resp = client.post(
+            "/music/api/v1/favorite-track/delete",
+            json={"trackGUID": fake_official_guid(FAKE_KUWO1)},
+        )
+        assert resp.status_code == 200
+    assert not appmod._bind_in_backoff("user-a", FAKE_KUWO1)
+    assert appmod._bind_retry_backoff == {}
+
+
+def test_issue180_bind_scan_fallback_hot_reload(tmp_path, monkeypatch):
+    """内置补扫开关 FNMUSIC_BIND_SCAN_FALLBACK 纳入热加载。"""
+    assert _ENV_WATCH_KEYS["FNMUSIC_BIND_SCAN_FALLBACK"] == ("bind_scan_fallback", "bool")
+    env_file = str(tmp_path / ".env")
+    with open(env_file, "w", encoding="utf-8") as f:
+        f.write("FNMUSIC_BIND_SCAN_FALLBACK=false\n")
+    monkeypatch.setitem(CONF, "bind_scan_fallback", True)
+
+    changed = apply_env_hot_reload(env_file)
+    assert "bind_scan_fallback" in changed
+    assert CONF["bind_scan_fallback"] is False

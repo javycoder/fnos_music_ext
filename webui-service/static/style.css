@@ -435,7 +435,10 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .lx-item-url { font-size: 11.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lx-item-note { font-size: 12px; color: var(--warn); line-height: 1.5; overflow-wrap: anywhere; }
 .lx-item-btns { display: flex; align-items: center; gap: 8px; flex: none; }
-#lx-source-order-card.is-disabled .lx-order-item { pointer-events: none; touch-action: none; opacity: .7; }
+/* 自动切换关闭时只禁用源拖动；展开按钮与平台显示顺序仍可操作 */
+#lx-source-order-card.is-disabled .lx-order-item { opacity: .7; }
+#lx-source-order-card.is-disabled .lx-order-handle { pointer-events: none; }
+.lx-order-entry { display: flex; flex-direction: column; gap: 6px; }
 .lx-order-item {
   display: flex; align-items: center; gap: 10px;
   padding: 9px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm);
@@ -445,9 +448,33 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .lx-order-item[draggable="true"]:active { cursor: grabbing; }
 .lx-order-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .lx-order-handle { color: var(--muted); user-select: none; touch-action: none; letter-spacing: -2px; }
-.lx-order-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
+.lx-order-toggle {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px;
+  padding: 0; border: 0; background: transparent; color: inherit;
+  font: inherit; text-align: left; cursor: pointer; touch-action: manipulation;
+}
+.lx-order-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.lx-order-arrow { flex: none; width: 1.1em; color: var(--muted); font-size: 13px; line-height: 1; text-align: center; transition: transform .15s ease; }
+.lx-order-toggle[aria-expanded="false"] .lx-order-arrow { transform: rotate(-90deg); }
+.lx-order-name { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; font-weight: 500; }
 .lx-order-buttons { display: flex; flex: none; gap: 6px; }
 .lx-order-buttons .btn { min-width: 52px; min-height: 36px; padding: 5px 8px; }
+.lx-platform-list {
+  display: flex; flex-direction: column; gap: 6px;
+  margin: 0 0 4px 22px; padding-left: 10px; border-left: 1.5px solid var(--line);
+}
+.lx-platform-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 5px 10px; border: 1px dashed var(--line); border-radius: var(--radius-sm);
+  background: transparent; font-size: 12.5px;
+}
+.lx-platform-item[draggable="true"] { cursor: grab; }
+.lx-platform-item[draggable="true"]:active { cursor: grabbing; }
+.lx-platform-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.lx-platform-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.lx-platform-code { flex: none; color: var(--muted); font-size: 11.5px; }
+.lx-platform-hint { font-size: 12px; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .lx-order-arrow { transition: none; } }
 
 /* 目录校验状态 */
 .dir-check { font-size: 12.5px; overflow-wrap: anywhere; }

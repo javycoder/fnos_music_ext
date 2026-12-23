@@ -553,8 +553,51 @@ def test_search_merge_lx_items():
         guid_set = {item.get("guid") for item in data["data"]["list"]}
         # 上游本地曲库条目保留
         assert "local:101" in guid_set
-        # lx 条目合并进列表（与上游 (title, artist) 重复的 kg 条目被去重，Live 版保留）
-        assert fake_official_guid("online:lx:wy:186016") in guid_set
+    # lx 条目合并进列表（与上游 (title, artist) 重复的 kg 条目被去重，Live 版保留）
+    assert fake_official_guid("online:lx:wy:186016") in guid_set
+
+
+def test_search_forwards_lx_sources_order(monkeypatch):
+    """#181：LX_SOURCES 的先后原样进入洛雪搜索的 sources 参数，结果才能按平台先后显示。"""
+    seen = []
+
+    def upstream_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={
+            "code": 0, "msg": "OK",
+            "data": {"list": [{"guid": "local:101", "title": "晴天", "artist": "周杰伦", "album": "叶惠美"}],
+                     "total": 1},
+        })
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    def lx_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/healthz":
+            return httpx.Response(200, json={"ok": True, "service": "fnmusic-lxmusic"})
+        if request.url.path == "/api/v1/search":
+            seen.append(request.url.params.get("sources"))
+            return httpx.Response(200, json={"ok": True, "items": [], "errors": {}})
+        return httpx.Response(200, json={"ok": True})
+
+    app.state.upstream_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(upstream_handler), base_url="http://unix"
+    )
+    app.state.musicdl_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(fail_handler), base_url="http://127.0.0.1:8768"
+    )
+    app.state.musicbox_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(fail_handler), base_url="http://127.0.0.1:8770"
+    )
+    app.state.lx_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lx_handler), base_url="http://127.0.0.1:8772"
+    )
+    # 酷我排最后：管理页「平台显示顺序」保存后的值
+    monkeypatch.setitem(CONF, "lx_sources", ["wy", "kg", "mg", "tx", "kw"])
+
+    with TestClient(app) as client:
+        resp = client.get("/music/api/v1/search/track?keyword=晴天&size=50")
+        assert resp.status_code == 200
+    assert seen and all(value == "wy,kg,mg,tx,kw" for value in seen), seen
 
 
 # =========================================================================

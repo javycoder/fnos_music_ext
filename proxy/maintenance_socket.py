@@ -15,8 +15,8 @@ MAX_HEADER = 16 * 1024
 MAX_BODY = 4096
 REQUEST_TIMEOUT = 5
 CALLBACK_TIMEOUT = 30
-# 大模型测试允许配置最长 60 秒请求，留出热重载与解析余量避免通道先超时
-LLM_TEST_CALLBACK_TIMEOUT = 75
+# 大模型测试允许配置最长 180 秒请求（recommend.LLM_TIMEOUT_MAX_S），留出热重载与解析余量避免通道先超时
+LLM_TEST_CALLBACK_TIMEOUT = 195
 CLEANUP_PATH = "/api/maintenance/cleanup"
 PLAYBACK_CLEAR_PATH = "/api/maintenance/playback-cache/clear"
 ORGANIZE_PATH = "/api/maintenance/organize"

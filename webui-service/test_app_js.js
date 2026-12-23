@@ -4291,6 +4291,344 @@ test("洛雪排序：关闭自动切换时禁止 touchstart 触屏默认动作",
   assert.strictEqual(prevented, true, "自动切换关闭时 touchstart 必须被阻止默认行为");
 });
 
+/* ------------------------------ 洛雪平台显示顺序（#181） ------------------------------ */
+// 源甲声明 kw/wy/mg，源乙声明全部五个平台；运行状态只在洛雪主音源下带 platforms。
+function lxPlatformOrderFixture({ autoSwitch = "true", lxSources = "kw,kg,tx,wy,mg", statusCount = 1, withSchema = true,
+  platforms = null } = {}) {
+  const schema = {
+    FNMUSIC_LX_AUTO_SWITCH: { kind: "bool" }, FNMUSIC_LX_PLATFORM_PREFERRED: { kind: "bool" },
+    FNMUSIC_LX_SOURCE_ORDER: { kind: "str" },
+    ...(withSchema ? { LX_SOURCES: { kind: "csv" } } : {}),
+  };
+  enqueue("/app/fnmusic-ext/api/config", { schema, values: {
+    FNMUSIC_LX_AUTO_SWITCH: autoSwitch, FNMUSIC_LX_PLATFORM_PREFERRED: "false",
+    FNMUSIC_LX_SOURCE_ORDER: '["source-a","source-b"]',
+    LX_SOURCE_LIST: JSON.stringify([
+      { id: "source-a", name: "源甲", url: "https://s/a.js", active: true },
+      { id: "source-b", name: "源乙", url: "https://s/b.js", active: true },
+    ]),
+    LX_SOURCES: lxSources,
+  } });
+  const status = { version: "t", current_provider: "lxmusic", processes: {}, services: {},
+    lx_source: { state: "ready", sources: platforms || [
+      { id: "source-a", status: "success", url: "https://s/a.js", platforms: ["kw", "wy", "mg"] },
+      { id: "source-b", status: "success", url: "https://s/b.js", platforms: ["kw", "kg", "tx", "wy", "mg"] },
+    ] } };
+  for (let index = 0; index < statusCount; index += 1) enqueue("/app/fnmusic-ext/api/status", status);
+}
+
+// 取第 listIndex 个源已渲染的平台代码（按显示先后）。
+function renderedLxPlatforms(html, listIndex) {
+  const begin = html.indexOf(`id="lx-platforms-${listIndex}"`);
+  assert.ok(begin >= 0, `未渲染第 ${listIndex} 个源的平台列表`);
+  const next = Array.from(html.matchAll(/id="lx-platforms-(\d+)"/g), (match) => match.index).find((at) => at > begin);
+  const block = html.slice(begin, next === undefined ? html.length : next);
+  return Array.from(block.matchAll(/class="lx-platform-item"[^>]*data-platform="([^"]+)"/g), (match) => match[1]);
+}
+
+test("洛雪平台顺序：点源名展开该源平台并按 LX_SOURCES 先后显示，未收录的平台排在后面（#181）", async () => {
+  reset();
+  lxPlatformOrderFixture({ lxSources: " kg，tx, wy,tx ", statusCount: 3 });
+  await global.loadConfig();
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kg", "tx", "wy"], "中英文逗号、空白与重复项归一");
+  let html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(!html.includes("lx-platform-item"), "默认收起，不渲染平台");
+  assert.ok(html.includes('class="lx-order-toggle"') && html.includes('aria-expanded="false"'));
+  await global.loadStatus();
+  assert.deepStrictEqual(global.lxSourcePlatforms("source-a"), ["wy", "kw", "mg"]);
+  global.toggleLxSourcePlatforms("source-a");
+  html = els.get("#lx-source-order-list").innerHTML;
+  assert.deepStrictEqual(renderedLxPlatforms(html, 0), ["wy", "kw", "mg"]);
+  assert.ok(html.includes("酷我") && html.includes('<span class="lx-platform-code">kw</span>'));
+  assert.ok(html.includes('aria-expanded="true"') && html.includes('aria-controls="lx-platforms-0"'));
+  assert.ok(!html.includes('id="lx-platforms-1"'), "其它源保持收起");
+  await global.loadStatus();
+  html = els.get("#lx-source-order-list").innerHTML;
+  assert.deepStrictEqual(renderedLxPlatforms(html, 0), ["wy", "kw", "mg"], "轮询重绘保留展开状态");
+  global.toggleLxSourcePlatforms("source-a");
+  assert.ok(!els.get("#lx-source-order-list").innerHTML.includes("lx-platform-item"), "再点一次收起");
+  assert.ok(!("LX_SOURCES" in global.collectConfig()), "只展开不调整时不提交");
+});
+
+test("洛雪平台顺序：调整只调换该源可见平台的相对位置，标脏并随保存提交 LX_SOURCES（#181）", async () => {
+  reset();
+  qsaRegistry.set("input[name=provider]", [{ value: "lxmusic", checked: true }]);
+  lxPlatformOrderFixture({ statusCount: 3 });
+  await global.loadConfig();
+  await global.loadStatus();
+  assert.ok(!("LX_SOURCES" in global.collectConfig()), "未调整时不提交，避免覆盖别处改动的值");
+  assert.strictEqual(global.moveLxPlatform("source-a", "wy", -1), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["wy", "kg", "tx", "kw", "mg"], "kw 与 wy 对调，其余平台位置不动");
+  assert.strictEqual(vm.runInThisContext("lxPlatformOrderDirty"), true);
+  assert.strictEqual(els.get("#save-note").textContent, "洛雪平台顺序已修改，保存后生效");
+  assert.deepStrictEqual(global.getLxSourceOrder(), ["source-a", "source-b"], "平台调整不改动源顺序");
+  // 声明全部平台的源上等价于普通拖动排序：kw 拖到末尾
+  assert.strictEqual(global.reorderLxPlatformTo("source-b", "kw", 4), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["wy", "kg", "tx", "mg", "kw"]);
+  assert.strictEqual(global.reorderLxPlatformTo("source-b", "kw", 4), false, "位置不变不算修改");
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "tx", 0), false, "不属于该源的平台拒绝");
+  assert.strictEqual(global.reorderLxPlatformTo("source-b", "kw", 5), false, "越界目标拒绝");
+  assert.strictEqual(global.collectConfig().LX_SOURCES, "wy,kg,tx,mg,kw");
+  enqueue("/app/fnmusic-ext/api/config", { ok: true, changed: ["LX_SOURCES"], actions: [],
+    values: { LX_SOURCES: "wy,kg,tx,mg,kw" } });
+  global.switchPage("lx");
+  await global.saveConfig();
+  const configPut = fetchCalls.find((call) => call.path.endsWith("/api/config") && call.method === "PUT");
+  const configValues = JSON.parse(configPut.body).values;
+  assert.strictEqual(configValues.LX_SOURCES, "wy,kg,tx,mg,kw", "平台顺序并入同一次保存");
+  assert.ok(!("LX_SOURCE_LIST" in configValues), "平台顺序保存不得重做源列表激活");
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["wy", "kg", "tx", "mg", "kw"], "按返回值回填");
+  assert.strictEqual(vm.runInThisContext("lxPlatformOrderDirty"), false);
+  assert.ok(!("LX_SOURCES" in global.collectConfig()), "保存后未再调整则不再提交");
+  assert.strictEqual(els.get("#toast").className, "toast ok");
+});
+
+test("洛雪平台顺序：源里还有没收录的平台时，调整只动该源平台的相对位置，不挤走别的平台（#181）", async () => {
+  // LX_SOURCES 还是默认的四个平台；源甲运行时还声明了 tx，源乙只声明 mg。
+  const platforms = [
+    { id: "source-a", status: "success", url: "https://s/a.js", platforms: ["kg", "wy", "kw", "tx"] },
+    { id: "source-b", status: "success", url: "https://s/b.js", platforms: ["mg"] },
+  ];
+  const load = async () => {
+    reset();
+    qsaRegistry.set("input[name=provider]", [{ value: "lxmusic", checked: true }]);
+    lxPlatformOrderFixture({ lxSources: "kg,wy,mg,kw", platforms });
+    await global.loadConfig();
+    await global.loadStatus();
+    assert.deepStrictEqual(global.lxSourcePlatforms("source-a"), ["kg", "wy", "kw", "tx"]);
+  };
+  await load();
+  // 没收录的 tx 拖到源甲最前：排在源甲第一个已收录平台之前，其余四个平台的相对位置不变
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "tx", 0), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["tx", "kg", "wy", "mg", "kw"]);
+  assert.strictEqual(global.collectConfig().LX_SOURCES, "tx,kg,wy,mg,kw", "新收录的平台随保存一起提交");
+  await load();
+  // 已收录的 kw 拖到源甲最前：回到源甲已收录平台的槽位；tx 后面没有已收录平台，排到末尾
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "kw", 0), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kw", "kg", "mg", "wy", "tx"]);
+  await load();
+  // wy 拖到源甲末尾：只和源甲自己的 kw 对调，源乙的 mg 仍在原处，tx 排在它后面那个已收录平台（wy）之前
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "wy", 3), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kg", "kw", "mg", "tx", "wy"]);
+  assert.deepStrictEqual(global.lxSourcePlatforms("source-a"), ["kg", "kw", "tx", "wy"], "展开列表与拖动结果一致");
+});
+
+test("洛雪平台顺序：上一次拖动没收到 dragend 时不残留，下一次源行与平台拖动照常（#181）", async () => {
+  reset();
+  const container = els.get("#lx-source-order-list");
+  const itemEl = stubEl(); const rowEl = stubEl();
+  itemEl.dataset.sourceId = "source-a"; itemEl.dataset.platform = "kw";
+  rowEl.dataset.sourceId = "source-b";
+  container.querySelectorAll = (sel) => (sel === ".lx-platform-item" ? [itemEl] : sel === ".lx-order-item" ? [rowEl] : []);
+  lxPlatformOrderFixture();
+  await global.loadConfig();
+  await global.loadStatus();
+  // 轮询重绘换掉了正在拖的平台元素，dragend 没送达：残留的平台拖动标记不能挡住源行
+  vm.runInThisContext('draggingLxPlatform = { sourceId: "source-a", code: "kw" };');
+  await rowEl.dispatch("dragstart", { preventDefault: () => {}, dataTransfer: { setData: () => {} } });
+  assert.strictEqual(vm.runInThisContext("draggingLxPlatform"), null, "源行开始拖动时清掉残留的平台拖动标记");
+  let rowAllowed = false;
+  await rowEl.dispatch("dragover", { preventDefault: () => { rowAllowed = true; } });
+  assert.strictEqual(rowAllowed, true, "源行 dragover 重新放行");
+  // 反过来：残留的源拖动标记不跟着平台拖动走
+  vm.runInThisContext('draggingLxSourceId = "source-b";');
+  await itemEl.dispatch("dragstart", { preventDefault: () => {}, dataTransfer: { setData: () => {} } });
+  assert.strictEqual(vm.runInThisContext("draggingLxSourceId"), "", "平台开始拖动时清掉残留的源拖动标记");
+});
+
+test("洛雪平台顺序：平台拖放只调整平台、不动源顺序，源行 drop 忽略平台拖动（#181）", async () => {
+  reset();
+  const container = els.get("#lx-source-order-list");
+  const kwEl = stubEl(); const wyEl = stubEl(); const otherEl = stubEl(); const rowEl = stubEl();
+  [kwEl, wyEl].forEach((el) => { el.dataset.sourceId = "source-a"; });
+  kwEl.dataset.platform = "kw"; wyEl.dataset.platform = "wy";
+  otherEl.dataset.sourceId = "source-b"; otherEl.dataset.platform = "kg";
+  rowEl.dataset.sourceId = "source-a";
+  container.querySelectorAll = (sel) => (sel === ".lx-platform-item" ? [kwEl, wyEl, otherEl]
+    : sel === ".lx-order-item" ? [rowEl] : []);
+  lxPlatformOrderFixture();
+  await global.loadConfig();
+  await global.loadStatus();
+  let prevented = false; const data = {};
+  await wyEl.dispatch("dragstart", { preventDefault: () => { prevented = true; },
+    dataTransfer: { setData: (key, value) => { data[key] = value; }, effectAllowed: "" } });
+  assert.strictEqual(prevented, false);
+  assert.deepStrictEqual(JSON.parse(vm.runInThisContext("JSON.stringify(draggingLxPlatform)")),
+    { sourceId: "source-a", code: "wy" });
+  assert.strictEqual(data["text/plain"], "wy");
+  let rowPrevented = false;
+  await rowEl.dispatch("drop", { preventDefault: () => { rowPrevented = true; }, dataTransfer: { getData: () => "source-b" } });
+  assert.strictEqual(rowPrevented, false, "拖的是平台，源行不接受");
+  // dragover 与 drop 同口径：同源平台可放置，源行与别的源的平台显示不可放置
+  rowPrevented = false;
+  await rowEl.dispatch("dragover", { preventDefault: () => { rowPrevented = true; } });
+  assert.strictEqual(rowPrevented, false, "拖平台时源行 dragover 不放行");
+  let otherPrevented = false;
+  await otherEl.dispatch("dragover", { preventDefault: () => { otherPrevented = true; } });
+  assert.strictEqual(otherPrevented, false, "别的源的平台 dragover 不放行");
+  let kwPrevented = false;
+  await kwEl.dispatch("dragover", { preventDefault: () => { kwPrevented = true; } });
+  assert.strictEqual(kwPrevented, true, "同源平台 dragover 放行");
+  assert.deepStrictEqual(global.getLxSourceOrder(), ["source-a", "source-b"]);
+  // 落到别的源的平台项上：不接受
+  await otherEl.dispatch("drop", { preventDefault: () => {}, stopPropagation: () => {} });
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kw", "kg", "tx", "wy", "mg"], "跨源拖放不生效");
+  await wyEl.dispatch("dragstart", { preventDefault: () => {}, dataTransfer: { setData: () => {} } });
+  // 落到同源的 kw 上：wy 插到 kw 的位置
+  await kwEl.dispatch("drop", { preventDefault: () => {}, stopPropagation: () => {} });
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["wy", "kg", "tx", "kw", "mg"]);
+  assert.strictEqual(vm.runInThisContext("draggingLxPlatform"), null);
+  assert.deepStrictEqual(global.getLxSourceOrder(), ["source-a", "source-b"], "平台拖放不改动源顺序");
+  // 源拖动照旧：源乙落在源甲上。桩元素会累积每轮重绘的监听（真实 DOM 每次重绘都是新元素），
+  // 这里换一个只绑定了一轮监听的桩，避免同一次 drop 被重复处理把结果翻回去。
+  const rowEl2 = stubEl();
+  rowEl2.dataset.sourceId = "source-a";
+  container.querySelectorAll = (sel) => (sel === ".lx-order-item" ? [rowEl2] : []);
+  global.renderLxSourceOrder();
+  vm.runInThisContext('draggingLxSourceId = "source-b";');
+  let rowAllowed = false;
+  await rowEl2.dispatch("dragover", { preventDefault: () => { rowAllowed = true; } });
+  assert.strictEqual(rowAllowed, true, "拖源行时源行 dragover 照旧放行");
+  await rowEl2.dispatch("drop", { preventDefault: () => {}, dataTransfer: { getData: () => "source-b" } });
+  assert.deepStrictEqual(global.getLxSourceOrder(), ["source-b", "source-a"]);
+});
+
+test("洛雪平台顺序：关闭自动切换时源不可排但平台仍可调整，源行 touchstart 不拦展开按钮（#181）", async () => {
+  reset();
+  const container = els.get("#lx-source-order-list");
+  const rowEl = stubEl();
+  rowEl.dataset.sourceId = "source-a";
+  container.querySelectorAll = (sel) => (sel === ".lx-order-item" ? [rowEl] : []);
+  lxPlatformOrderFixture({ autoSwitch: "false", statusCount: 2 });
+  await global.loadConfig();
+  assert.strictEqual(global.canReorderLxSources(), false);
+  assert.strictEqual(global.canReorderLxPlatforms(), true);
+  let html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(html.includes('class="lx-order-item" draggable="false"'));
+  const toggle = html.match(/<button class="lx-order-toggle"[^>]*>/);
+  assert.ok(toggle && !toggle[0].includes("disabled") && toggle[0].includes('aria-expanded="false"'), "展开按钮保持可用");
+  assert.ok(els.get("#lx-source-order-note").textContent.includes("平台显示顺序仍可调整"));
+  let prevented = false;
+  await rowEl.dispatch("touchstart", { preventDefault: () => { prevented = true; },
+    target: { closest: (sel) => (sel === "button" ? {} : null) } });
+  assert.strictEqual(prevented, false, "按钮上的触屏点击不能被拦");
+  prevented = false;
+  await rowEl.dispatch("touchstart", { preventDefault: () => { prevented = true; } });
+  assert.strictEqual(prevented, true, "源行其余区域保持原有禁用行为");
+  await global.loadStatus();
+  assert.strictEqual(global.moveLxPlatform("source-b", "kw", 4), true);
+  assert.deepStrictEqual(global.getLxPlatformOrder(), ["kg", "tx", "wy", "mg", "kw"]);
+  assert.strictEqual(global.collectConfig().LX_SOURCES, "kg,tx,wy,mg,kw");
+});
+
+test("洛雪平台顺序：重绘后把焦点还给原来的平台项或按钮，按钮变不可用时退回平台项（#181）", async () => {
+  reset();
+  lxPlatformOrderFixture({ statusCount: 2 });
+  await global.loadConfig();
+  await global.loadStatus();
+  global.toggleLxSourcePlatforms("source-b");
+  const container = els.get("#lx-source-order-list");
+  const previousCss = global.CSS;
+  global.CSS = { escape: (value) => value };
+  // 最小焦点桩：closest 只认自己被点名的类，容器按选择器返回“重绘后的新元素”
+  const fake = (classes, dataset) => {
+    const el = stubEl();
+    classes.forEach((name) => el.classList.add(name));
+    el.dataset = dataset;
+    el.closest = (selector) => (selector.split(",").some((name) => el.classList.contains(name.trim().slice(1))) ? el : null);
+    return el;
+  };
+  const wire = (button, chip) => {
+    button.closest = (selector) => (selector === ".lx-platform-item" ? chip : null);
+    chip.querySelector = (selector) => (selector === ".lx-platform-up" ? button : null);
+  };
+  const dataset = { sourceId: "source-b", platform: "kg" };
+  const selectors = [];
+  let freshChip = null;
+  let freshUp = null;
+  container.contains = () => true;
+  container.querySelector = (selector) => { selectors.push(selector); return freshChip; };
+  try {
+    const oldChip = fake(["lx-platform-item"], dataset);
+    global.document.activeElement = oldChip;
+    freshChip = fake(["lx-platform-item"], dataset);
+    global.renderLxSourceOrder();
+    assert.deepStrictEqual(selectors, ['.lx-platform-item[data-source-id="source-b"][data-platform="kg"]']);
+    assert.strictEqual(global.document.activeElement, freshChip, "焦点回到同一平台项的新元素");
+
+    const oldChip2 = fake(["lx-platform-item"], dataset);
+    const oldUp = fake(["lx-platform-up"], dataset);
+    wire(oldUp, oldChip2);
+    global.document.activeElement = oldUp;
+    freshChip = fake(["lx-platform-item"], dataset);
+    freshUp = fake(["lx-platform-up"], dataset);
+    wire(freshUp, freshChip);
+    selectors.length = 0;
+    global.renderLxSourceOrder();
+    assert.strictEqual(global.document.activeElement, freshUp, "焦点在「上移」上且仍可用：回到该按钮");
+
+    freshUp.disabled = true; // 已到顶，重绘后按钮不可用
+    global.document.activeElement = oldUp;
+    global.renderLxSourceOrder();
+    assert.strictEqual(global.document.activeElement, freshChip, "退回所在的平台项");
+
+    // 展开按钮在源行里面：焦点要回到展开按钮而不是源行
+    const oldToggle = fake(["lx-order-toggle", "lx-order-name"], { sourceId: "source-b" });
+    global.document.activeElement = oldToggle;
+    const freshToggle = fake(["lx-order-toggle"], {});
+    container.querySelector = (selector) => { selectors.push(selector); return freshToggle; };
+    selectors.length = 0;
+    global.renderLxSourceOrder();
+    assert.deepStrictEqual(selectors, ['.lx-order-toggle[data-source-id="source-b"]']);
+    assert.strictEqual(global.document.activeElement, freshToggle);
+  } finally {
+    global.document.activeElement = undefined;
+    if (previousCss === undefined) delete global.CSS; else global.CSS = previousCss;
+  }
+});
+
+test("洛雪平台顺序：拿不到运行状态时展开只给提示，不猜测平台（#181）", async () => {
+  reset();
+  lxPlatformOrderFixture({ statusCount: 0 }); // 默认状态桩不带 lx_source
+  await global.loadConfig();
+  await global.loadStatus();
+  global.toggleLxSourcePlatforms("source-a");
+  const html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(html.includes("拿不到运行状态"), "提示切到洛雪主音源");
+  assert.ok(!html.includes("lx-platform-item"));
+  assert.strictEqual(global.reorderLxPlatformTo("source-a", "kw", 0), false);
+});
+
+test("洛雪平台顺序：洛雪是主音源但服务不可用时提示服务不可用，而不是让人去切主音源（#181）", async () => {
+  reset();
+  lxPlatformOrderFixture({ statusCount: 1 });
+  await global.loadConfig();
+  await global.loadStatus();
+  vm.runInThisContext('lxRuntimeSnapshot = { state: "unavailable", sources: [] };');
+  global.toggleLxSourcePlatforms("source-a");
+  let html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(html.includes("洛雪服务暂不可用") && !html.includes("切到洛雪主音源"), "区分服务不可用与未切到洛雪");
+  assert.ok(!html.includes("lx-platform-item"));
+  // 有运行快照但该源初始化失败、没有平台声明
+  vm.runInThisContext('lxRuntimeSnapshot = { state: "failed", sources: [{ id: "source-a", status: "failed" }] };');
+  global.toggleLxSourcePlatforms("source-a");
+  global.toggleLxSourcePlatforms("source-a");
+  html = els.get("#lx-source-order-list").innerHTML;
+  assert.ok(html.includes("该源还没拿到平台声明"), "提示确认脚本初始化成功");
+  assert.strictEqual(global.moveLxPlatform("source-a", "kw", -1), false, "没有平台声明时仍不可调整");
+});
+
+test("洛雪平台顺序：旧后端 schema 没有 LX_SOURCES 时不允许调整也不提交（#181）", async () => {
+  reset();
+  lxPlatformOrderFixture({ withSchema: false });
+  await global.loadConfig();
+  await global.loadStatus();
+  assert.strictEqual(global.canReorderLxPlatforms(), false);
+  assert.strictEqual(global.reorderLxPlatformTo("source-b", "kw", 4), false);
+  assert.ok(!("LX_SOURCES" in global.collectConfig()));
+  assert.deepStrictEqual(global.filterConfigBySchema({ LX_SOURCES: "kw,kg" }), {});
+});
+
 test("Schema 过滤与构建指纹：只发送支持键并提示 HTML/API 版本错配", async () => {
   reset();
   global.window.FNMUSIC_WEBUI_BUILD = "static-1";
@@ -4340,6 +4678,12 @@ test("HTML/CSS：高级洛雪子页、七档官方标签与排序可访问性完
   assert.ok(js.includes("上移") && js.includes("下移"), "排序必须提供键盘可达按钮");
   assert.ok(!js.includes("FNMUSIC_QUALITY_MODE") && !js.includes("FNMUSIC_DL_QUALITY"));
   assert.ok(js.includes('FNMUSIC_LX_AUTO_SWITCH') && js.includes('FNMUSIC_LX_SOURCE_ORDER'));
+  // #181：平台显示顺序——可展开的平台列表、键盘可达按钮，且不随自动切换整体禁用
+  assert.ok(js.includes('class="lx-platform-list"') && js.includes('class="lx-platform-item"'), "排序卡片需渲染可展开的平台列表");
+  assert.ok(js.includes("lx-platform-up") && js.includes("lx-platform-down"), "平台排序必须提供键盘可达按钮");
+  assert.ok(js.includes('LX_SOURCES: lxPlatformOrder.join(",")'), "平台顺序随保存提交 LX_SOURCES");
+  assert.ok(html.includes("平台显示顺序"), "帮助需说明平台显示顺序");
+  assert.ok(!/<div class="card" id="lx-source-order-card" aria-disabled/.test(html), "平台顺序与自动切换无关，卡片不能整体 aria-disabled");
 });
 
 test("HTML/CSS 规范：?视觉与触屏规范、大模型页面标题、APP下载音质及LLM卡片完整接口", () => {
@@ -4930,17 +5274,18 @@ test("搜索结果显示来源：HTML 结构、默认勾选、标脏提交与旧
 test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后端兼容", async () => {
   const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
   const llmSection = html.split('id="page-llm"')[1].split("</section>")[0];
-  assert.ok(llmSection.includes('id="llm-timeout" type="number" min="5" max="60" step="any" value="60"'), "大模型超时默认 60 秒，范围仍为 5–60 秒");
+  assert.ok(llmSection.includes('id="llm-timeout" type="number" min="5" max="180" step="any" value="60"'), "大模型超时默认 60 秒，上限放宽到 180 秒（issue #182）");
   assert.ok(llmSection.includes('id="llm-test"'), "大模型页应包含 #llm-test 测试按钮");
   assert.ok(llmSection.includes('id="llm-test-report"'), "大模型页应包含 #llm-test-report 报告区");
   const help = html.match(/<template data-help-id="llm">[\s\S]*?<\/template>/);
-  assert.ok(help && help[0].includes("5–60 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
+  assert.ok(help && help[0].includes("5–180 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
   assert.ok(help[0].includes("默认 60 秒") && help[0].includes("默认 120 秒"), "帮助应说明新的单次超时与构建总预算");
+  assert.ok(help[0].includes("自动按「单次超时 + 60 秒」抬高"), "帮助应说明总预算随单次超时自动抬高（issue #182）");
 
   reset();
   enqueue("/app/fnmusic-ext/api/config", {
     values: {},
-    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 180 } },
   });
   await global.loadConfig();
   assert.strictEqual(els.get("#llm-timeout").value, "60");
@@ -4949,7 +5294,7 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
   reset();
   enqueue("/app/fnmusic-ext/api/config", {
     values: { FNMUSIC_LLM_TIMEOUT_S: "20" },
-    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 180 } },
   });
   await global.loadConfig();
   assert.strictEqual(els.get("#llm-timeout").value, "20");
@@ -4958,7 +5303,7 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
   reset();
   enqueue("/app/fnmusic-ext/api/config", {
     values: { FNMUSIC_LLM_TIMEOUT_S: "45" },
-    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 60 } },
+    schema: { FNMUSIC_LLM_TIMEOUT_S: { kind: "float", min: 5, max: 180 } },
   });
   await global.loadConfig();
   global.clearDirty();
@@ -4979,12 +5324,16 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
     assert.strictEqual(els.get("#save-bar").classList.contains("show"), true, sel);
   }
 
-  for (const bad of ["", "4.9", "60.1", "20abc", "NaN", "Infinity"]) {
+  for (const bad of ["", "4.9", "180.1", "20abc", "NaN", "Infinity"]) {
     els.get("#llm-timeout").value = bad;
-    assert.throws(() => global.collectConfig(), /单次请求超时必须是 5–60 秒的数字/, bad);
+    assert.throws(() => global.collectConfig(), /单次请求超时必须是 5–180 秒的数字/, bad);
   }
+  els.get("#llm-timeout").value = "120";
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 120, "60 秒以上应可保存（issue #182）");
   els.get("#llm-timeout").value = "35.5";
   assert.strictEqual(global.collectConfig().FNMUSIC_LLM_TIMEOUT_S, 35.5);
+  // 「大模型测试」浏览器端等待须覆盖 180 秒上限并留余量，否则慢模型先被前端掐断
+  assert.ok(src.includes("}, 210000);"), "大模型测试浏览器端等待应比 195 秒通道超时多留 15 秒");
 
   // 旧后端缺 schema 时禁用且不提交未知键
   reset();

@@ -9,6 +9,7 @@
 - 收藏列表读取触发 bind=pending 自愈重试
 - 新增配置键热重载
 """
+import asyncio
 import json
 import os
 import pathlib
@@ -40,6 +41,9 @@ def setup_official_bind_env(tmp_path, monkeypatch):
     appmod._bind_pending.clear()
     appmod._bind_tasks.clear()
     appmod._bind_retry_last.clear()
+    appmod._bind_retry_cursor.clear()
+    appmod._bind_retry_backoff.clear()
+    appmod._bind_scan_last.clear()
     appmod._tee_active.clear()
     appmod._tee_handoff_active.clear()
     appmod._bind_registry.clear()
@@ -117,6 +121,9 @@ def setup_official_bind_env(tmp_path, monkeypatch):
     appmod._bind_pending.clear()
     appmod._bind_tasks.clear()
     appmod._bind_retry_last.clear()
+    appmod._bind_retry_cursor.clear()
+    appmod._bind_retry_backoff.clear()
+    appmod._bind_scan_last.clear()
     appmod._tee_active.clear()
     appmod._tee_handoff_active.clear()
     appmod._bind_registry.clear()
@@ -1017,3 +1024,306 @@ def test_bind_reads_db_inside_privileged_lease(env, monkeypatch):
 
     posts = upstream_posts(env["upstream_calls"], "/playlist/add-track")
     assert posts[0]["json"] == {"guid": PL_CUSTOM, "trackGUIDs": [OFFICIAL_GUID]}
+
+
+# === issue #180：文件已落盘但官方迟迟未收录 ===
+# 默认配置没有扫描路径：绑定任务只能空等到 path-not-indexed 超时，收藏一直是
+# pending。修复后等过宽限期仍未入库，就用触发用户自己的登录态请求官方补扫一次。
+
+_STUCK_SCAN = "/music/api/v1/shared-library/scan"
+
+
+@pytest.fixture
+def scan_env(env, monkeypatch):
+    """补扫用例共用：扫描状态逐例隔离，等待参数调到测试节奏。"""
+    appmod._scan_state_by_user.clear()
+    monkeypatch.setitem(CONF, "scan_delay_s", 0.0)
+    monkeypatch.setitem(CONF, "official_bind_timeout_s", 1.0)
+    yield env
+    for state in appmod._scan_state_by_user.values():
+        task = state.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+    appmod._scan_state_by_user.clear()
+
+
+def _recording_upstream(calls: list[dict], on_scan=None) -> None:
+    """记录完整请求（含请求头）的上游；收到扫描请求时调用 on_scan。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        try:
+            body = json.loads(request.content) if request.content else None
+        except Exception:
+            body = request.content.decode("utf-8", "replace")
+        calls.append({
+            "method": request.method, "path": request.url.path, "json": body,
+            "headers": {key.lower(): value for key, value in request.headers.items()},
+            "at": time.monotonic(),
+        })
+        if request.url.path.endswith("/user/me"):
+            return httpx.Response(200, json={"code": 0, "msg": "ok", "data": {"guid": "user-a"}})
+        if request.url.path.endswith("/scan"):
+            if on_scan is not None:
+                on_scan()
+            return httpx.Response(200, json={"code": 0, "msg": "", "data": None})
+        return httpx.Response(200, json={"code": 0, "msg": "", "data": None})
+
+    app.state.upstream_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://unix")
+
+
+def _scan_calls(calls: list[dict]) -> list[dict]:
+    return [call for call in calls if call["path"].endswith("/scan")]
+
+
+def _favorite_track(calls: list[dict]) -> None:
+    with TestClient(app) as client:
+        resp = client.post(
+            "/music/api/v1/favorite-track/create",
+            json={"trackGUID": FAKE_KUWO1},
+            cookies={"music-token": "valid_token"},
+        )
+        assert resp.status_code == 200
+        assert wait_for(lambda: not appmod._bind_tasks)
+        time.sleep(0.2)
+
+
+def test_issue180_stuck_bind_requests_builtin_scan_then_binds(scan_env, monkeypatch):
+    """文件已落盘、官方迟迟未收录 → 过宽限期后请求官方补扫 → 收录后完成绑定。
+
+    补扫走内置接口、请求体 {"guid":""}，只带该用户自己的 cookie：不带 authx，
+    也不走管理员会话。
+    """
+    saved = _write_audio(os.path.join(scan_env["dirs"]["library"], "stuck.mp3"), 80)
+    make_scanned_library(scan_env["db_path"], [])
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: saved)
+    monkeypatch.setattr(appmod, "_BIND_SCAN_GRACE_S", 0.3)
+    calls: list[dict] = []
+
+    def index_on_scan():
+        # 官方补扫后把落盘文件收录进库
+        make_scanned_library(scan_env["db_path"], [{
+            "guid": OFFICIAL_GUID, "title": "晴天", "artist": "周杰伦",
+            "album": "叶惠美", "path": saved, "size": 80,
+        }])
+
+    _recording_upstream(calls, on_scan=index_on_scan)
+    _favorite_track(calls)
+
+    scans = _scan_calls(calls)
+    assert len(scans) == 1
+    assert scans[0]["method"] == "POST"
+    assert scans[0]["path"] == _STUCK_SCAN
+    assert scans[0]["json"] == {"guid": ""}
+    assert scans[0]["headers"]["cookie"] == "music-token=valid_token"
+    assert scans[0]["headers"].get("content-type") == "application/json"
+    assert "authx" not in scans[0]["headers"]
+    # 宽限期内不催官方：落盘后先给官方文件事件留时间
+    assert scans[0]["at"] - calls[0]["at"] >= appmod._BIND_SCAN_GRACE_S - 0.1
+    assert not [call for call in calls if call["path"].endswith("/password-login")]
+    assert upstream_posts(calls, "/favorite-track/create")[0]["json"] == {"trackGUID": OFFICIAL_GUID}
+    assert appmod.load_online_favorites("user-a") == []
+    assert appmod._bind_retry_backoff == {}
+
+
+def test_issue180_indexed_within_grace_needs_no_scan(scan_env, monkeypatch):
+    """官方在宽限期内自行收录：照常绑定，不发补扫，也不记退避。"""
+    saved = _write_audio(os.path.join(scan_env["dirs"]["library"], "quick.mp3"), 80)
+    make_scanned_library(scan_env["db_path"], [{
+        "guid": OFFICIAL_GUID, "title": "晴天", "artist": "周杰伦",
+        "album": "叶惠美", "path": saved, "size": 80,
+    }])
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: saved)
+    monkeypatch.setattr(appmod, "_BIND_SCAN_GRACE_S", 30.0)
+    real_lookup = appmod._lookup_official_track_guid
+    lookups = []
+
+    def lookup(*args, **kwargs):
+        # 首次轮询时官方还没收录（文件事件稍后才到）
+        lookups.append(1)
+        if len(lookups) == 1:
+            return None, "path-not-indexed"
+        return real_lookup(*args, **kwargs)
+
+    monkeypatch.setattr(appmod, "_lookup_official_track_guid", lookup)
+    calls: list[dict] = []
+    _recording_upstream(calls)
+    _favorite_track(calls)
+
+    assert _scan_calls(calls) == []
+    assert upstream_posts(calls, "/favorite-track/create")[0]["json"] == {"trackGUID": OFFICIAL_GUID}
+    assert appmod.load_online_favorites("user-a") == []
+    assert appmod._bind_retry_backoff == {}
+
+
+@pytest.mark.parametrize("case", ["switch_off", "user_disabled", "file_missing"])
+def test_issue180_no_builtin_scan_unless_enabled_and_file_present(scan_env, monkeypatch, case):
+    """开关关闭 / 用户显式禁用 / 文件已不在盘上：不请求补扫，照旧超时保留本地映射。
+
+    超时的条目记入退避，暂不占用自愈重试名额。
+    """
+    make_scanned_library(scan_env["db_path"], [])
+    saved = os.path.join(scan_env["dirs"]["library"], "gone.mp3")
+    if case != "file_missing":
+        saved = _write_audio(saved, 80)
+    if case == "switch_off":
+        monkeypatch.setitem(CONF, "bind_scan_fallback", False)
+    elif case == "user_disabled":
+        monkeypatch.setitem(CONF, "library_scan_by_user", json.dumps({"user-a": ""}))
+        assert appmod._scan_config("user-a", allow_default=True) == ("", "")
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: saved)
+    monkeypatch.setattr(appmod, "_BIND_SCAN_GRACE_S", 0.2)
+    calls: list[dict] = []
+    _recording_upstream(calls)
+    _favorite_track(calls)
+
+    assert _scan_calls(calls) == []
+    assert upstream_posts(calls, "/favorite-track/create") == []
+    items = appmod.load_online_favorites("user-a")
+    assert len(items) == 1 and items[0]["guid"] == FAKE_KUWO1 and items[0]["bind"] == "pending"
+    assert appmod._bind_in_backoff("user-a", FAKE_KUWO1)
+
+
+def test_issue180_configured_scan_path_still_wins(scan_env, monkeypatch):
+    """已配置扫描路径：落盘扫描与补扫都走配置的接口和请求体，内置接口不参与。"""
+    saved = _write_audio(os.path.join(scan_env["dirs"]["library"], "configured.mp3"), 80)
+    make_scanned_library(scan_env["db_path"], [])
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: saved)
+    monkeypatch.setattr(appmod, "_BIND_SCAN_GRACE_S", 0.2)
+    monkeypatch.setitem(CONF, "scan_cooldown_s", 0.0)
+    monkeypatch.setitem(CONF, "library_scan_path", "/custom/scan|{\"lib\":\"mine\"}")
+    calls: list[dict] = []
+    _recording_upstream(calls)
+    _favorite_track(calls)
+
+    scans = _scan_calls(calls)
+    assert scans
+    assert {call["path"] for call in scans} == {"/custom/scan"}
+    assert all(call["json"] == {"lib": "mine"} for call in scans)
+    assert appmod.load_online_favorites("user-a")[0]["bind"] == "pending"
+
+
+def test_issue180_nudge_body_targets_library_containing_the_file(scan_env):
+    """官方客户端调扫描接口时带曲库 guid：按落盘文件所在曲库取，取不到退回空 guid。"""
+    con = sqlite3.connect(scan_env["db_path"])
+    con.executescript("""
+        CREATE TABLE shared_library (id INTEGER PRIMARY KEY, guid TEXT, path TEXT);
+    """)
+    for guid, folder in (("lib-guid-1", scan_env["dirs"]["library"]),
+                         ("lib-guid-2", scan_env["dirs"]["cache"])):
+        con.execute("INSERT INTO shared_library VALUES (?, ?, ?)",
+                    (guid[-1], guid, os.path.join(folder, "music")))
+    con.commit()
+    con.close()
+
+    inside = _write_audio(os.path.join(scan_env["dirs"]["library"], "music", "周杰伦", "晴天.mp3"))
+    assert json.loads(appmod._default_scan_body(inside)) == {"guid": "lib-guid-1"}
+    assert json.loads(appmod._default_scan_body(
+        os.path.join(scan_env["dirs"]["cache"], "music", "a.mp3"))) == {"guid": "lib-guid-2"}
+    # 库目录之外、以及官方库读不了（文件不存在）时退回空 guid
+    other = os.path.join(scan_env["dirs"]["playlist_tracks"], "music", "a.mp3")
+    assert json.loads(appmod._default_scan_body(other)) == {"guid": ""}
+    assert json.loads(appmod._default_scan_body("")) == {"guid": ""}
+    monkey_db = os.path.join(scan_env["dirs"]["cache"], "missing.db")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setitem(CONF, "music_db", monkey_db)
+        assert json.loads(appmod._default_scan_body(inside)) == {"guid": ""}
+
+
+@pytest.mark.anyio
+async def test_issue180_nudge_at_most_once_per_user_window(scan_env, monkeypatch):
+    """同一用户 300 秒内至多补扫一次；不同用户互不影响。"""
+    posts: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posts.append((request.headers.get("cookie", ""), request.url.path, request.content.decode()))
+        return httpx.Response(200, json={"code": 0})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://unix") as client:
+        monkeypatch.setattr(appmod, "get_upstream_client", lambda app: client)
+        appmod._nudge_stuck_library_scan({"cookie": "music-token=a"}, "user-a", "")
+        appmod._nudge_stuck_library_scan({"cookie": "music-token=a"}, "user-a", "")
+        appmod._nudge_stuck_library_scan({"cookie": "music-token=b"}, "user-b", "")
+        tasks = [state["task"] for state in appmod._scan_state_by_user.values() if state.get("task")]
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5.0)
+    assert sorted(posts) == [("music-token=a", _STUCK_SCAN, '{"guid":""}'),
+                             ("music-token=b", _STUCK_SCAN, '{"guid":""}')]
+
+    # 未配置扫描路径且开关关闭：不发补扫，只等官方自行扫描
+    monkeypatch.setitem(CONF, "bind_scan_fallback", False)
+    appmod._nudge_stuck_library_scan({"cookie": "music-token=c"}, "user-c", "")
+    assert "user-c" not in appmod._scan_state_by_user
+    # 已配置扫描路径时与开关无关，照旧走配置
+    monkeypatch.setitem(CONF, "library_scan_path", "/custom/scan|{}")
+    appmod._nudge_stuck_library_scan({"cookie": "music-token=c"}, "user-c", "")
+    assert appmod._scan_state_by_user["user-c"]["pending_headers"] == {"cookie": "music-token=c"}
+
+
+def test_issue180_nudge_still_happens_when_bind_timeout_is_short(scan_env, monkeypatch):
+    """等待入库的上限不到两个宽限期（FNMUSIC_OFFICIAL_BIND_TIMEOUT_S 最低 10 秒）时，
+    宽限期缩到上限的一半：补扫照常发出并来得及生效，不会因为先超时而永远轮不到。"""
+    saved = _write_audio(os.path.join(scan_env["dirs"]["library"], "short.mp3"), 80)
+    make_scanned_library(scan_env["db_path"], [])
+    monkeypatch.setattr(appmod, "find_cache_file", lambda guid: saved)
+    monkeypatch.setitem(CONF, "official_bind_timeout_s", 10)
+    assert appmod._BIND_SCAN_GRACE_S == 15.0
+    calls: list[dict] = []
+
+    def index_on_scan():
+        make_scanned_library(scan_env["db_path"], [{
+            "guid": OFFICIAL_GUID, "title": "晴天", "artist": "周杰伦",
+            "album": "叶惠美", "path": saved, "size": 80,
+        }])
+
+    _recording_upstream(calls, on_scan=index_on_scan)
+    started = time.monotonic()
+    _favorite_track(calls)
+
+    scans = _scan_calls(calls)
+    assert len(scans) == 1 and scans[0]["path"] == _STUCK_SCAN
+    assert calls[0]["at"] + 2.0 <= scans[0]["at"] <= calls[0]["at"] + 7.5, "约在上限一半处补扫"
+    assert upstream_posts(calls, "/favorite-track/create")[0]["json"] == {"trackGUID": OFFICIAL_GUID}
+    assert appmod.load_online_favorites("user-a") == []
+    assert appmod._bind_retry_backoff == {}
+    assert time.monotonic() - started < 9.5, "补扫后在上限内完成绑定，没有等到超时"
+
+
+@pytest.mark.anyio
+async def test_shared_library_bind_keeps_each_users_own_headers(monkeypatch):
+    """共享曲库下一首歌对应多个用户的收藏意图：派发时只刷新触发者自己的登录态。
+
+    其他用户沿用各自登记时的登录态——不能拿别人的 cookie 去写对方的官方收藏或请求补扫。
+    """
+    monkeypatch.setitem(CONF, "fav_auto_bind", True)
+    monkeypatch.setitem(CONF, "tee_save_by_user", False)
+    seen: dict[str, dict] = {}
+
+    async def record(guid, user_guid, meta):
+        intent = (appmod._bind_pending.get(guid) or {}).get(user_guid) or {}
+        seen[user_guid] = dict(intent.get("headers") or {})
+
+    monkeypatch.setattr(appmod, "_bind_official_task", record)
+
+    def register():
+        seen.clear()
+        appmod._register_bind_intent(FAKE_KUWO1, "user-b", {"cookie": "music-token=b"})
+        appmod._register_bind_intent(FAKE_KUWO1, "user-a", {"cookie": "music-token=old"})
+
+    own = {"user-a": {"cookie": "music-token=old"}, "user-b": {"cookie": "music-token=b"}}
+    register()
+    # 触发者不明（转存完成等路径不带 user_guid）：谁也不刷新
+    appmod._dispatch_official_binding(FAKE_KUWO1, {"cookie": "music-token=a"}, None)
+    await asyncio.gather(*appmod._bind_tasks.values())
+    assert seen == own
+
+    register()
+    # 触发者是 A：只刷新 A 的意图
+    appmod._dispatch_official_binding(FAKE_KUWO1, {"cookie": "music-token=a-new"}, {"user_guid": "user-a"})
+    await asyncio.gather(*appmod._bind_tasks.values())
+    assert seen == {"user-a": {"cookie": "music-token=a-new"}, "user-b": {"cookie": "music-token=b"}}
+
+    register()
+    # 按用户目录模式照旧：同样只刷新触发者自己的
+    monkeypatch.setitem(CONF, "tee_save_by_user", True)
+    appmod._dispatch_official_binding(FAKE_KUWO1, {"cookie": "music-token=a-new"}, {"user_guid": "user-a"})
+    await asyncio.gather(*appmod._bind_tasks.values())
+    assert seen == {"user-a": {"cookie": "music-token=a-new"}, "user-b": {"cookie": "music-token=b"}}

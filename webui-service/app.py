@@ -145,6 +145,12 @@ async def _try_maintenance_socket(method: str, path: str, body: dict | None = No
                 return payload
             # 保留宿主门禁/忙状态等真实错误，不能伪装成 socket 不可用。
             return JSONResponse(content=payload, status_code=resp.status_code)
+    except httpx.TimeoutException:
+        # 等宿主超时不是「直连不支持」：如实报告等了多久，别让用户以为入口不对。
+        return JSONResponse(status_code=504, content={
+            "ok": False, "reason": "channel_timeout",
+            "detail": f"等待宿主响应超时（{int(timeout)} 秒），请稍后重试",
+        })
     except Exception:  # noqa: BLE001
         pass
     return None
@@ -234,7 +240,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LX_AUTO_SWITCH": {"kind": "bool", "default": "true", "group": "lx_policy", "reload": "hot", "label": "洛雪自动切源"},
     "FNMUSIC_LX_PLATFORM_PREFERRED": {"kind": "bool", "default": "false", "group": "lx_policy", "reload": "hot", "label": "洛雪跨平台优选"},
     "FNMUSIC_LX_SOURCE_ORDER": {"kind": "source_order", "default": "[]", "group": "lx_policy", "reload": "hot", "label": "洛雪源顺序（稳定 ID JSON 数组）"},
-    "LX_SOURCES": {"kind": "csv", "default": "kg,wy,mg,kw", "group": "lx", "reload": "hot", "label": "lx 平台（按源声明推导）"},
+    "LX_SOURCES": {"kind": "csv", "default": "kg,wy,mg,kw", "group": "lx", "reload": "hot", "label": "lx 平台显示顺序（搜索结果先后，取自已激活源声明）"},
     "LX_RESOLVER_TIMEOUT": {"kind": "float", "default": "8.0", "min": 1, "max": 300, "step": "any", "group": "lx", "reload": "hot", "label": "单次解析超时（秒）"},
     "LX_URL_TIMEOUT": {"kind": "float", "default": "15.0", "min": 1, "max": 300, "step": "any", "group": "lx", "reload": "hot", "label": "取链总超时（秒）"},
     "LX_PROBE_TIMEOUT": {"kind": "float", "default": "3.0", "min": 1, "max": 300, "step": "any", "group": "lx", "reload": "hot", "label": "直链探活超时（秒）"},
@@ -269,7 +275,7 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LLM_API_KEY": {"kind": "secret", "default": "", "group": "llm", "reload": "hot", "label": "API Key"},
     "FNMUSIC_LLM_MODEL": {"kind": "str", "default": "gpt-4o-mini", "group": "llm", "reload": "hot", "label": "模型"},
     "FNMUSIC_LLM_PROTOCOL": {"kind": "enum", "values": ["chat", "responses"], "default": "chat", "group": "llm", "reload": "hot", "label": "接口协议"},
-    "FNMUSIC_LLM_TIMEOUT_S": {"kind": "float", "default": "60", "min": 5, "max": 60, "step": "any", "group": "llm", "reload": "hot", "label": "单次请求超时（秒）"},
+    "FNMUSIC_LLM_TIMEOUT_S": {"kind": "float", "default": "60", "min": 5, "max": 180, "step": "any", "group": "llm", "reload": "hot", "label": "单次请求超时（秒）"},
     "FNMUSIC_LLM_MAX_TOKENS": {"kind": "int", "default": "8192", "min": 256, "max": 131072, "group": "llm", "reload": "hot", "label": "单次输出上限（token）"},
     "FNMUSIC_LLM_DAILY_TOKEN_LIMIT": {"kind": "int", "default": "1000000", "min": 0, "max": 1000000000, "group": "llm", "reload": "hot", "label": "每日 token 上限（0=不限制）"},
     "FNMUSIC_LLM_EXTRA_BODY": {"kind": "str", "default": "", "group": "llm", "reload": "hot", "label": "附加请求参数（JSON 对象）"},
@@ -2198,8 +2204,13 @@ async def _save_lx_updates(request: Request, before: dict, updates: dict,
             for platform in declared:
                 if platform not in platforms:
                     platforms.append(platform)
+        # 平台先后即搜索结果显示顺序：沿用已保存或本次提交的顺序，新声明的平台排在后面（#181）。
+        preferred = [p.strip() for p in str(
+            updates.get("LX_SOURCES") or before.get("LX_SOURCES") or "").split(",") if p.strip()]
+        ordered = [p for p in preferred if p in platforms]
+        ordered += [p for p in platforms if p not in preferred]
         if platforms or not active:
-            updates["LX_SOURCES"] = ",".join(platforms)
+            updates["LX_SOURCES"] = ",".join(ordered)
     order = json.loads(updates.get("FNMUSIC_LX_SOURCE_ORDER", before.get("FNMUSIC_LX_SOURCE_ORDER") or "[]"))
     for item in active:
         if item.get("id") and item["id"] not in order:
@@ -3082,8 +3093,8 @@ async def api_maintenance_llm_test(request: Request):
         body = None
     if body != {}:
         raise HTTPException(status_code=400, detail="大模型测试不允许请求参数")
-    # 通道超时设为 75 秒，确保配置最高 60 秒的大模型请求不被提前截断。
-    result = await _try_maintenance_socket("POST", "/api/maintenance/llm-test", {}, timeout=75.0)
+    # 通道超时设为 195 秒，确保配置最高 180 秒的大模型请求不被提前截断。
+    result = await _try_maintenance_socket("POST", "/api/maintenance/llm-test", {}, timeout=195.0)
     if result is not None:
         return result
     raise HTTPException(status_code=501, detail="直连模式不支持大模型测试，请在飞牛桌面内打开管理台")

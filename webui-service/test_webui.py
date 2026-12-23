@@ -1223,6 +1223,84 @@ def test_lx_multi_source_save_confirms_initialization_and_derives_union(env_file
     assert [i["active"] for i in saved] == [True, True]
 
 
+def _lx_platform_runtime_handler(calls=None):
+    """两个已就绪的源：源甲声明 kw/kg/tx，源乙声明 wy。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append((request.method, request.url.path))
+        if request.url.path == "/api/v1/source" and request.method == "GET":
+            return httpx.Response(200, json={"ok": True, "data": {"sources": [
+                {"id": "a.js", "url": "https://s/a.js", "status": "success", "platforms": ["kw", "kg", "tx"]},
+                {"id": "b.js", "url": "https://s/b.js", "status": "success", "platforms": ["wy"]},
+            ]}})
+        return httpx.Response(200, json={"ok": True})
+    return handler
+
+
+def test_lx_platform_order_only_save_writes_value_without_source_calls(env_file, svctl, monkeypatch):
+    """#181：只提交 LX_SOURCES（平台显示顺序）时直接落盘，不触碰洛雪源的激活与排序。"""
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    env_file.write_text(BASE_ENV.replace("FNMUSIC_NETEASE_ENABLED='true'", "FNMUSIC_NETEASE_ENABLED='false'")
+                        .replace("FNMUSIC_LX_ENABLED='false'", "FNMUSIC_LX_ENABLED='true'"), encoding="utf-8")
+    before = env_file.read_text(encoding="utf-8")
+    calls = []
+    _mock_http(_lx_platform_runtime_handler(calls))
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {"LX_SOURCES": " wy，kg, mg,tx,kw,wy "}})
+        assert r.status_code == 200, r.text
+        body = r.json()
+    after = env_file.read_text(encoding="utf-8")
+    assert [line for line in after.splitlines() if line not in before.splitlines()] == [
+        "LX_SOURCES='wy,kg,mg,tx,kw'"]  # 全角逗号、空白与重复项归一；其余配置原样
+    assert body["changed"] == ["LX_SOURCES"]
+    assert body["complete"] is True
+    assert body["restart_keys"] == []  # 代理热加载，无需重启
+    assert body["values"]["LX_SOURCES"] == "wy,kg,mg,tx,kw"
+    assert not [call for call in calls if call[0] == "POST"], calls
+
+
+def test_lx_multi_source_save_keeps_saved_platform_order(env_file, svctl, monkeypatch):
+    """#181：保存源列表时沿用已保存的平台显示顺序；新声明的平台排在后面，不再声明的被移除。"""
+    import json as _json
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    env_file.write_text(BASE_ENV + "LX_SOURCES='kg,mg,kw'\n", encoding="utf-8")
+    calls = []
+    _mock_http(_lx_platform_runtime_handler(calls))
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false",
+            "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": _json.dumps([
+                {"name": "源A", "url": "https://s/a.js", "active": True},
+                {"name": "源B", "url": "https://s/b.js", "active": True},
+            ]),
+        }})
+        assert r.status_code == 200, r.text
+    assert not [call for call in calls if call[0] == "POST"], calls  # 两源已就绪，不重复激活
+    # 声明并集为 kw,kg,tx,wy：已保存顺序里 kg 在 kw 前照旧，tx、wy 追加；mg 已无源声明，移除
+    assert "LX_SOURCES='kg,kw,tx,wy'" in env_file.read_text(encoding="utf-8")
+
+
+def test_lx_multi_source_save_prefers_submitted_platform_order(env_file, svctl, monkeypatch):
+    """#181：同一请求同时提交源列表与平台顺序时，以本次提交的顺序为准。"""
+    import json as _json
+    monkeypatch.setitem(webui.CONF, "lx_url", "http://lx.test")
+    env_file.write_text(BASE_ENV + "LX_SOURCES='kw,kg'\n", encoding="utf-8")
+    _mock_http(_lx_platform_runtime_handler())
+    with authed_client() as client:
+        r = client.put("/api/config", json={"values": {
+            "FNMUSIC_NETEASE_ENABLED": "false",
+            "FNMUSIC_LX_ENABLED": "true",
+            "LX_SOURCE_LIST": _json.dumps([
+                {"name": "源A", "url": "https://s/a.js", "active": True},
+                {"name": "源B", "url": "https://s/b.js", "active": True},
+            ]),
+            "LX_SOURCES": "wy,tx",
+        }})
+        assert r.status_code == 200, r.text
+    assert "LX_SOURCES='wy,tx,kw,kg'" in env_file.read_text(encoding="utf-8")
+
+
 def test_lx_multi_source_save_blocked_when_no_active(env_file, svctl, monkeypatch):
     """lxmusic 下全部取消激活：400 拒绝，不落盘。"""
     import json as _json
@@ -3927,7 +4005,7 @@ def test_search_show_source_defaults_and_saves(env_file):
 
 
 def test_llm_timeout_schema_roundtrip_and_rejects_invalid(env_file):
-    """Issue #167：FNMUSIC_LLM_TIMEOUT_S 属于 llm 分组热重载，范围 5–60 秒、默认 60 秒。"""
+    """Issue #167 / #182：FNMUSIC_LLM_TIMEOUT_S 属于 llm 分组热重载，范围 5–180 秒、默认 60 秒。"""
     with authed_client() as client:
         view = client.get("/api/config").json()
         assert view["values"]["FNMUSIC_LLM_TIMEOUT_S"] == "60"
@@ -3935,18 +4013,26 @@ def test_llm_timeout_schema_roundtrip_and_rejects_invalid(env_file):
         assert spec["kind"] == "float"
         assert spec["group"] == "llm"
         assert spec["reload"] == "hot"
-        assert spec["min"] == 5 and spec["max"] == 60
+        assert spec["min"] == 5 and spec["max"] == 180
 
-        for raw, expected in [(5, "5.0"), (20, "20.0"), (35.5, "35.5"), ("60", "60.0")]:
+        for raw, expected in [(5, "5.0"), (20, "20.0"), (35.5, "35.5"), ("90", "90.0"), ("180", "180.0")]:
             saved = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": raw}})
             assert saved.status_code == 200, saved.json()
             assert client.get("/api/config").json()["values"]["FNMUSIC_LLM_TIMEOUT_S"] == expected
 
         before = env_file.read_bytes()
-        for bad in (4.9, 60.1, 0, -5, "", "abc", "nan", "inf", None):
+        for bad in (4.9, 180.1, 0, -5, "", "abc", "nan", "inf", None):
             bad_resp = client.put("/api/config", json={"values": {"FNMUSIC_LLM_TIMEOUT_S": bad}})
             assert bad_resp.status_code == 400, bad
             assert env_file.read_bytes() == before
+
+
+def test_llm_timeout_html_range_matches_schema():
+    """Issue #182：管理页输入框的 min/max 须与 SCHEMA 同步（放宽上限时两处一起改）。"""
+    html = (HERE / "static" / "index.html").read_text(encoding="utf-8")
+    tag = html.split('id="llm-timeout"', 1)[1].split(">", 1)[0]
+    spec = webui.SCHEMA["FNMUSIC_LLM_TIMEOUT_S"]
+    assert f'min="{spec["min"]}" max="{spec["max"]}"' in tag
 
 
 def test_llm_timeout_preserves_saved_value(env_file):
@@ -3959,8 +4045,27 @@ def test_llm_timeout_preserves_saved_value(env_file):
     assert env_file.read_bytes() == before
 
 
+def test_maintenance_channel_timeout_is_not_reported_as_unsupported(env_file, monkeypatch, tmp_path):
+    """直连等宿主超时要如实报 504，不能说成「直连模式不支持」（issue #182 审查发现）。"""
+    sock = tmp_path / "maintenance.sock"
+    sock.write_bytes(b"")
+    monkeypatch.setattr(webui, "MAINTENANCE_SOCKET", str(sock))
+
+    class StalledTransport(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            raise httpx.ReadTimeout("stalled", request=request)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", StalledTransport)
+    with authed_client() as client:
+        response = client.post("/api/maintenance/llm-test", json={})
+    assert response.status_code == 504
+    body = response.json()
+    assert body["ok"] is False and body["reason"] == "channel_timeout"
+    assert "195" in body["detail"] and "不支持" not in body["detail"]
+
+
 def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeypatch):
-    """WebUI /api/maintenance/llm-test 仅允许空体 POST，并转发到 maintenance socket（75 秒超时）。"""
+    """WebUI /api/maintenance/llm-test 仅允许空体 POST，并转发到 maintenance socket（195 秒超时，issue #182）。"""
     calls = []
 
     async def fake_socket(method, path, body=None, *, timeout=35.0):
@@ -3972,7 +4077,7 @@ def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeyp
         ok_resp = client.post("/api/maintenance/llm-test", json={})
         assert ok_resp.status_code == 200
         assert ok_resp.json()["ok"] is True
-        assert calls == [("POST", "/api/maintenance/llm-test", {}, 75.0)]
+        assert calls == [("POST", "/api/maintenance/llm-test", {}, 195.0)]
 
         bad_resp = client.post("/api/maintenance/llm-test", json={"model": "override"})
         assert bad_resp.status_code == 400
