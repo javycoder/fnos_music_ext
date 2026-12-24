@@ -2954,10 +2954,11 @@ def test_experimental_features_are_grouped_under_dedicated_menu():
     assert 'id="musicdl-official-search"' in musicdl_search
     assert 'data-help="musicdl-official-search"' in musicdl_search
     assert 'id="musicdl-official-search"' not in page("search")
-    # 问号帮助说明新旧区别，并声明不影响网易与洛雪
-    assert "官方" in html.split('data-help-id="musicdl-official-search"', 1)[1].split("</template>", 1)[0]
-    assert "自己实现" in html.split('data-help-id="musicdl-official-search"', 1)[1].split("</template>", 1)[0]
-    assert "不影响网易云和洛雪" in html
+    # 问号帮助说明两种搜索的区别，并声明不影响网易与洛雪
+    help_text = html.split('data-help-id="musicdl-official-search"', 1)[1].split("</template>", 1)[0]
+    assert "自带的搜索" in help_text
+    assert "原来的搜索" in help_text
+    assert "不影响网易云和洛雪" in help_text
 
     layout = page("exp-layout")
     assert 'id="download-layout"' in layout
