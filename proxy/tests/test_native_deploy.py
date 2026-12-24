@@ -2,7 +2,8 @@
 
 覆盖 v2.8.0a 引入的三块：
 - lxmusic-service：LXSERVER_DATA_DIR 路径可配置化 + 跨形态 file:// 源路径归一
-- webui-service：WEBUI_SUPERVISORCTL 携带参数（shlex 拆分）
+- webui-service：WEBUI_SUPERVISORCTL 携带参数（shlex 拆分）；原生形态管理页进程的
+  数据目录与插件槽位地址各自是独立的环境变量
 - install.sh / proxy/install_common.sh / ensure_sources_native.sh 的原生形态
   shell 函数：部署形态解析、supervisord 配置渲染、洛雪源 file:// 迁移、
   lxserver 离线落位（预置包 + sha256 + sed 补丁 + 幂等）
@@ -16,6 +17,7 @@ import configparser
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -608,8 +610,12 @@ def test_native_render_special_paths_and_webui_command(tmp_path, monkeypatch, na
     conf.read(repo / "sources-native/supervisord.conf")
     assert conf["program:musicdl"]["directory"] == str(repo / "musicdl-service")
     assert shlex.split(conf["program:musicdl"]["command"])[0] == str(repo / ".venv-sources/bin/uvicorn")
-    env = conf["program:webui"]["environment"]
-    ctl = env.split('WEBUI_SUPERVISORCTL="', 1)[1].rsplit('"', 1)[0]
+    # 环境行里 WEBUI_SUPERVISORCTL 后面还有别的变量：取到下一个双引号为止，不能取到行尾
+    entries = dict(re.findall(r'([A-Z_]+)="([^"]*)"', conf["program:webui"]["environment"]))
+    # 原生形态的管理页同样要拿到数据目录（扫描已安装的第三方音乐源）与插件槽位地址
+    assert entries["SOURCES_DATA_DIR"] == str(repo / "sources-data")
+    assert entries["WEBUI_SOURCE_PLUGIN_URL"] == "http://127.0.0.1:8776"
+    ctl = entries["WEBUI_SUPERVISORCTL"]
     bindir = tmp_path / "bin"
     bindir.mkdir()
     stub = bindir / "supervisorctl"
