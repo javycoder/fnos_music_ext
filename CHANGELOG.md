@@ -3,6 +3,19 @@
 本项目所有显著变更均记录于此文件。
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+### 新增
+- 音乐源改为插件化：新增[音乐源实现规范 v1](docs/MUSIC_SOURCE_SPEC.md)，约定 `manifest.json` 清单、`/source/v1` 线协议（`search` / `track` / `stream` / `lyric` / `catalog` / `account` 等能力）、统一错误码与安装位置；应用主体的搜索、详情、取流与歌词只经抽象层调用音乐源（榜单、歌单、推荐、账号等扩展能力的接口已在规范中预留，宿主暂不调用），内置的 musicdl、网易云、洛雪作为内置插件遵循同一规范，原有行为不变。
+- 音乐源接口新增「是否支持储存」（`storable`）：原厂加密格式等不可存的流照常播放，但不会边听边存、写入播放缓存或登记曲库；APP 下载与收藏自动下载只在可存档位中选择，歌词/封面自动下载随音频跳过。内置三源原有可存行为不变。
+- 支持安装第三方音乐源插件：`sudo ./sourcectl.sh install <zip | 目录 | URL>`、`uninstall <id> [--purge]`、`list`、`info <id>`（原生部署加 `--native`）。安装不自动启用，装后在管理页「音乐源（单选）」出现对应卡片，卸载后自动隐藏，无需重启；卸载当前音源时自动停用，内置三源不可卸载。
+- 管理页「音乐源」改由注册表动态生成，插件可声明自己的设置项（`PLUGIN_*` 写入 `.env`）；文案「音乐源（三选一）」改为「音乐源（单选）」。
+- 新增 `FNMUSIC_SOURCE` 作为当前音乐源（单选）的权威配置键，三个旧开关继续可读兼容；新增第三方音乐源插件槽位 `127.0.0.1:8776`（容器内 8006）。
+- 新增第三方音乐源示例仓库 [javycoder/fnmusic-qqmusic-source](https://github.com/javycoder/fnmusic-qqmusic-source)（QQ 音乐，基于 qqmusic-api-python；仅供演示，只提供明文档位，权益跟随登录账号，不请求也不解密任何加密格式）。
+
+### 安装与维护
+- 第三方音乐源的安装、卸载与扫码登录说明见 [安装指南](docs/INSTALL.md#third-party-source)。
+
 ## [3.4.2] - 2026-12-23
 
 本版本为正式版本。

@@ -58,6 +58,7 @@ PROXY_EXCLUSIVE = (
     "test_netease_sky_quality.py",
     "test_organize_review.py",
     "test_reverse_proxy.py",
+    "test_source_plugins.py",
     "test_transcode_compat.py",
     "test_version_env.py",
     "test_webui_gateway.py",

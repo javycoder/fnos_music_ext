@@ -15,7 +15,7 @@ logfile_maxbytes=0
 pidfile=@RUN@/supervisord.pid
 ; 全部子进程的公共环境：PATH 前置 venv（uvicorn/supervisorctl/musicbox CLI）、
 ; 数据目录对齐容器卷映射（sources-data = 容器 /data，仓库 = 容器 /repo）
-environment=PATH="@SOURCES_PATH@",PYTHONUNBUFFERED="1",FNMUSIC_ENV_FILE="@REPO@/.env",XDG_DATA_HOME="@DATA@",XDG_CACHE_HOME="@DATA@/cache",XDG_CONFIG_HOME="@DATA@/config",LX_DATA_DIR="@DATA@/lxmusic",LXSERVER_DATA_DIR="@DATA@/lxserver",LXSERVER_META_DATA_DIR="@DATA@/lxserver-meta",FNMUSIC_FFMPEG_BIN="@FFMPEG@",FNMUSIC_FFPROBE_BIN="@FFPROBE@"
+environment=PATH="@SOURCES_PATH@",PYTHONUNBUFFERED="1",FNMUSIC_ENV_FILE="@REPO@/.env",XDG_DATA_HOME="@DATA@",XDG_CACHE_HOME="@DATA@/cache",XDG_CONFIG_HOME="@DATA@/config",LX_DATA_DIR="@DATA@/lxmusic",LXSERVER_DATA_DIR="@DATA@/lxserver",LXSERVER_META_DATA_DIR="@DATA@/lxserver-meta",FNMUSIC_FFMPEG_BIN="@FFMPEG@",FNMUSIC_FFPROBE_BIN="@FFPROBE@",SOURCES_DATA_DIR="@DATA@"
 
 [unix_http_server]
 file=@RUN@/supervisor.sock
@@ -93,6 +93,20 @@ stdout_logfile=@RUN@/lxmusic.log
 stdout_logfile_maxbytes=0
 redirect_stderr=true
 
+[program:source-plugin]
+directory=@REPO@/container
+command="@VENV@/bin/python" run_source_plugin.py --env-file @REPO@/.env --data-dir @DATA@ --host 127.0.0.1 --port 8776
+environment=SOURCES_DATA_DIR="@DATA@"
+autostart=false
+autorestart=true
+startretries=5
+stopsignal=TERM
+stopasgroup=true
+killasgroup=true
+stdout_logfile=@RUN@/source-plugin.log
+stdout_logfile_maxbytes=0
+redirect_stderr=true
+
 [program:webui]
 directory=@REPO@/webui-service
 command="@VENV@/bin/uvicorn" app:app --host 127.0.0.1 --port 8774
@@ -105,4 +119,4 @@ killasgroup=true
 stdout_logfile=@RUN@/webui.log
 stdout_logfile_maxbytes=0
 redirect_stderr=true
-environment=WEBUI_REPO_DIR="@REPO@",WEBUI_MUSICDL_URL="http://127.0.0.1:8768",WEBUI_MUSICBOX_URL="http://127.0.0.1:8770",WEBUI_LX_URL="http://127.0.0.1:8772",WEBUI_SUPERVISORCTL="supervisorctl -c @RUN@/supervisord.conf"
+environment=WEBUI_REPO_DIR="@REPO@",WEBUI_MUSICDL_URL="http://127.0.0.1:8768",WEBUI_MUSICBOX_URL="http://127.0.0.1:8770",WEBUI_LX_URL="http://127.0.0.1:8772",WEBUI_SUPERVISORCTL="supervisorctl -c @RUN@/supervisord.conf",SOURCES_DATA_DIR="@DATA@",WEBUI_SOURCE_PLUGIN_URL="http://127.0.0.1:8776"

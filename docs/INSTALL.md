@@ -31,8 +31,8 @@ chmod +x install.sh extend.sh restore.sh proxy/run_proxy.sh
 v2.8.0 起支持两种音源部署形态（`.env` 的 `FNMUSIC_DEPLOY_MODE`），核心代理始终在宿主机 systemd 运行：
 
 1. **核心代理（宿主机 systemd，两形态相同）**：`fnmusic-ext.service` 运行在项目内独立虚拟环境 `.venv-proxy`，负责零侵入接管 `/var/run/trim_music.socket`。核心代理必须在宿主机运行——塞入容器会面临跨容器 socket 权限穿透问题。
-2. **音源 · Docker 单容器（默认）**：`fnmusic-sources` 一个容器内含 musicdl / musicbox / lxmusic / WebUI 四个程序（supervisor 管理），**按 `.env` 只启动当前所选音源进程**，其余不驻留内存。运行期切源在 WebUI 内完成（写配置 + 同容器秒级 stop/start），无需重建容器。
-3. **音源 · 原生宿主机（无 Docker）**：同四个程序由宿主机 systemd unit `fnmusic-sources.service` 内的 supervisord 按需拉起，代码直接运行在仓库目录，Python 依赖装在 `.venv-sources`，lxserver 预编译包落位 `.lxserver/`，进程套接字与日志在 `sources-native/`。音源直接监听与容器发布一致的 `127.0.0.1` 端口，对外契约（端口/接口/`.env`/数据目录）与 Docker 形态完全一致。
+2. **音源 · Docker 单容器（默认）**：`fnmusic-sources` 一个容器内含 musicdl / musicbox / lxmusic / source-plugin（第三方音乐源槽位）/ WebUI（supervisor 管理），**按 `.env` 只启动当前所选音源进程**（内置音源或已安装的第三方插件），其余不驻留内存。运行期切源在 WebUI 内完成（写配置 + 同容器秒级 stop/start），无需重建容器。
+3. **音源 · 原生宿主机（无 Docker）**：同一组程序由宿主机 systemd unit `fnmusic-sources.service` 内的 supervisord 按需拉起，代码直接运行在仓库目录，Python 依赖装在 `.venv-sources`，lxserver 预编译包落位 `.lxserver/`，进程套接字与日志在 `sources-native/`。音源直接监听与容器发布一致的 `127.0.0.1` 端口，对外契约（端口/接口/`.env`/数据目录）与 Docker 形态完全一致。
 
 两种形态共用同一份 `.env` 与 `sources-data/` 数据目录；**同机互斥**，切换形态用 `./install.sh --deploy docker|native`（跨目录追加 `--adopt`）。
 
@@ -42,6 +42,7 @@ v2.8.0 起支持两种音源部署形态（`.env` 的 `FNMUSIC_DEPLOY_MODE`）�
 | 8770 | 127.0.0.1 | musicbox 音源（仅本机；扫码走已登录的管理页） |
 | 8772 | 127.0.0.1 | lxmusic 音源（仅代理访问） |
 | 8774 | 127.0.0.1 | 管理 WebUI（仅本机；浏览器走飞牛网关，仅管理员） |
+| 8776 | 127.0.0.1 | 第三方音乐源插件槽位（仅代理访问；同一时刻最多一个插件进程） |
 
 数据卷：项目目录 `sources-data/`（网易登录态、洛雪源脚本缓存与状态）；仓库目录挂载到容器 `/repo`（WebUI 读写 `.env` 用）。容器无特权、不挂 docker.sock。
 
@@ -292,7 +293,47 @@ FNMUSIC_VERIFY_SEARCH=1 ./extend.sh
 
 ---
 
-## 6. 推荐歌单工作机制
+<a id="third-party-source"></a>
+
+## 6. 第三方音乐源（插件）
+
+除内置的 musicdl、网易云、洛雪外，可按 [音乐源实现规范 v1](MUSIC_SOURCE_SPEC.md) 实现并安装第三方音乐源。第三方音乐源**不打包成 fpk**，统一通过部署目录下的 `sourcectl.sh` 安装/卸载；管理页「音乐源（单选）」按已安装清单自动显示或隐藏，无需重启：
+
+```bash
+# 安装（zip / 目录 / URL 均可）：校验清单 → 装依赖到插件目录 .lib/ → 冒烟检查 → 失败自动回滚
+sudo ./sourcectl.sh install <zip | 目录 | URL>
+# 卸载（--purge 同时删除状态目录；默认保留登录态，重装可沿用）
+sudo ./sourcectl.sh uninstall <id> [--purge]
+# 查看内置与已安装音乐源
+./sourcectl.sh list
+./sourcectl.sh info <id>
+# 原生部署（无 Docker）追加 --native
+sudo ./sourcectl.sh --native install <目录>
+```
+
+- **安装位置**：代码与依赖在 `sources-data/music-sources/<id>/`，状态（登录凭据等）在 `sources-data/source-state/<id>/`，随数据卷持久化、迁移与备份；
+- **不会自动启用**：安装后在管理页「音乐源（单选）」出现新卡片，选中并「保存并生效」才启用（保持单选）；点选未启用的第三方音乐源只提示「保存后生效」，不会临时启动进程；
+- **搜索结果来源标记**：第三方音乐源在清单里声明 `titlePrefix` 才会在搜索结果标题前显示来源标记（如 `[QQ]`），不声明则不加任何标记；
+- **升级**：对已安装的音乐源重新执行 `install` 即覆盖升级，状态目录（登录态）保留；升级的正是当前音源时，安装命令在冒烟检查通过后自动重启插件进程，新版本立即生效；
+- **卸载当前音源**：自动改为未启用并停止插件进程；内置三个音源不能卸载（只能停用）；
+- **插件槽位**：同一时刻最多运行一个第三方音乐源进程（容器内 `8006` → 宿主 `127.0.0.1:8776`），切源时由宿主负责停旧起新；
+- **是否支持储存**：清单档位与取流结果都必须如实申报 `storable`；申报不可存的流（如原厂加密格式）照常播放，但不会边听边存、写入缓存或登记曲库，APP 下载与收藏自动下载只使用可存档位；内置三源现有行为不变。
+
+**示例：QQ 音乐**（[javycoder/fnmusic-qqmusic-source](https://github.com/javycoder/fnmusic-qqmusic-source)，**仅供演示**，有其他音乐源需求请自行实现）。该仓库自带安装/卸载封装，需 fnmusic-ext 3.5.0 及以上：
+
+```bash
+git clone https://github.com/javycoder/fnmusic-qqmusic-source.git
+cd fnmusic-qqmusic-source
+sudo ./install.sh              # 自动定位部署目录并转调 sourcectl.sh install；可加 --prefix/--native/--base
+sudo ./uninstall.sh [--purge]  # 转调 sourcectl.sh uninstall qqmusic
+python3 tools/qq_login.py --type qq   # 插件 account 能力扫码登录（默认连 127.0.0.1:8776）
+```
+
+QQ 音乐示例只使用明文档位，权益跟随登录账号，不请求也不解密任何加密格式；未登录时可搜索与试听免费曲目，付费/高音质内容按账号权益返回。安装后管理页多出「QQ 音乐」卡片，卸载后自动隐藏。
+
+---
+
+## 7. 推荐歌单工作机制
 
 用户登录飞牛音乐后，左侧歌单顶部显示每日、热门推荐及满足条件的猜你喜欢。每日与热门各有独立总开关（默认开启）；大模型的两个用途默认关闭，仅填写 API 接口不会自动启用。
 
@@ -327,7 +368,7 @@ FNMUSIC_VERIFY_SEARCH=1 ./extend.sh
 
 ---
 
-## 7. 健康检查与验收
+## 8. 健康检查与验收
 
 ```bash
 # 代理端点健康状态
@@ -338,6 +379,7 @@ curl -s http://127.0.0.1:8768/healthz   # musicdl（若启用）
 curl -s http://127.0.0.1:8770/healthz   # musicbox（若启用）
 curl -s http://127.0.0.1:8772/healthz   # lxmusic（若启用；含 user_source 状态）
 curl -s http://127.0.0.1:8774/healthz   # WebUI（若启用）
+curl -s http://127.0.0.1:8776/healthz   # 第三方音乐源插件槽位（启用插件时 200；空闲时 503 idle）
 
 # 本地自动化测试集（无需 Docker/飞牛环境）
 python3 -m pytest
@@ -345,7 +387,7 @@ python3 -m pytest
 
 ---
 
-## 8. 常见问题排查
+## 9. 常见问题排查
 
 ### 外网反向代理访问（issue #49）
 

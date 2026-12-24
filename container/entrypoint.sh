@@ -141,8 +141,30 @@ wait_ready() {
     return 1
 }
 
-# 三选一音源：只启动 .env 选中的那个（多开视为异常，全部忽略只取第一个命中）
-if [ "$(env_flag FNMUSIC_MUSICDL_ENABLED)" = "true" ]; then
+# 当前音源（单选）：权威键 FNMUSIC_SOURCE 优先——内置 id 直接生效、已安装的第三方
+# 插件拉起插件槽位 source-plugin；未配置时沿用三个旧开关（兼容存量部署）。
+CURRENT_SOURCE_VALUE="$(grep -E "^[[:space:]]*(export[[:space:]]+)?FNMUSIC_SOURCE=" "$ENV_FILE" 2>/dev/null \
+    | tail -n1 | cut -d= -f2- | sed -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
+SOURCES_DATA_DIR="${SOURCES_DATA_DIR:-/data}"
+if [ -n "$CURRENT_SOURCE_VALUE" ]; then
+    case "$CURRENT_SOURCE_VALUE" in
+        musicdl) start_prog musicdl ;;
+        netease|musicbox) start_prog netease ;;
+        lxmusic|lx)
+            start_prog lxserver
+            start_prog lxmusic
+            # 有界等待整条链路就绪；失败只记录，不停进程也不清空用户音源。
+            wait_ready lxmusic "$LXMUSIC_HEALTH_URL" || true
+            ;;
+        *)
+            if [ -d "${SOURCES_DATA_DIR}/music-sources/${CURRENT_SOURCE_VALUE}" ]; then
+                start_prog source-plugin
+            else
+                log "FNMUSIC_SOURCE=${CURRENT_SOURCE_VALUE} 既不是内置音源也不是已安装的第三方音乐源，未启动任何音源"
+            fi
+            ;;
+    esac
+elif [ "$(env_flag FNMUSIC_MUSICDL_ENABLED)" = "true" ]; then
     start_prog musicdl
 elif [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" = "true" ]; then
     start_prog netease
@@ -152,7 +174,7 @@ elif [ "$(env_flag FNMUSIC_LX_ENABLED)" = "true" ]; then
     # 有界等待整条链路就绪；失败只记录，不停进程也不清空用户音源。
     wait_ready lxmusic "$LXMUSIC_HEALTH_URL" || true
 else
-    log "未配置任何音源（FNMUSIC_MUSICDL_ENABLED/FNMUSIC_NETEASE_ENABLED/FNMUSIC_LX_ENABLED 均未启用）"
+    log "未配置任何音源（FNMUSIC_SOURCE 为空，且 FNMUSIC_MUSICDL_ENABLED/FNMUSIC_NETEASE_ENABLED/FNMUSIC_LX_ENABLED 均未启用）"
 fi
 
 # 网易云歌单常驻（issue #38）：当前音源不是 musicbox 但勾选常驻，且有网易

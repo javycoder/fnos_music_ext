@@ -5632,6 +5632,109 @@ test("扫描管理员：未改动时不提交凭据，静默自动填充成对�
   assert.strictEqual(cfg.FNMUSIC_SCAN_ADMIN_PASSWORD, "");
 });
 
+test("第三方音乐源：/api/sources 渲染卡片与设置面板、切换提交权威键、装/卸自动刷新", async () => {
+  reset();
+  const plugin = {
+    id: "qqmusic", kind: "plugin", builtin: false, name: "QQ 音乐", version: "0.1.0",
+    description: "示例源", selectable: true, error: "",
+    settings: [
+      { key: "PLUGIN_QQ_CACHE_DIR", kind: "str", label: "缓存目录", default: "" },
+      { key: "PLUGIN_QQ_TOKEN", kind: "secret", label: "令牌", default: "" },
+      { key: "PLUGIN_QQ_TIMEOUT", kind: "int", label: "超时", default: "10" },
+      { key: "PLUGIN_QQ_DEBUG", kind: "bool", label: "调试", default: "false" },
+      { key: "PLUGIN_QQ_MODE", kind: "enum", label: "模式", values: ["a", "b"], default: "a" },
+    ],
+  };
+  const builtins = [
+    { id: "lxmusic", builtin: true, name: "洛雪自定义源" },
+    { id: "musicdl", builtin: true, name: "musicdl 聚合音源" },
+    { id: "netease", builtin: true, name: "网易云音乐" },
+  ];
+  enqueue("/app/fnmusic-ext/api/config", {
+    values: {
+      FNMUSIC_SOURCE: "qqmusic",
+      FNMUSIC_MUSICDL_ENABLED: "false", FNMUSIC_NETEASE_ENABLED: "false", FNMUSIC_LX_ENABLED: "false",
+      PLUGIN_QQ_CACHE_DIR: "/vol1/cache", PLUGIN_QQ_TOKEN: "", PLUGIN_QQ_TIMEOUT: "30",
+      PLUGIN_QQ_DEBUG: "true", PLUGIN_QQ_MODE: "b",
+    },
+    schema: {
+      FNMUSIC_SOURCE: { kind: "source_id" },
+      PLUGIN_QQ_CACHE_DIR: { kind: "str" }, PLUGIN_QQ_TOKEN: { kind: "secret" },
+      PLUGIN_QQ_TIMEOUT: { kind: "int" }, PLUGIN_QQ_DEBUG: { kind: "bool" },
+      PLUGIN_QQ_MODE: { kind: "enum", values: ["a", "b"] },
+    },
+    sources: [...builtins, plugin],
+    sources_revision: "rev-1",
+  });
+  await global.loadConfig();
+  const cards = els.get("#plugin-cards").innerHTML;
+  assert.ok(cards.includes('data-plugin-provider="qqmusic"'), "插件卡片必须渲染");
+  assert.ok(cards.includes("QQ 音乐"), "插件名称必须显示");
+  const panels = els.get("#plugin-panels").innerHTML;
+  assert.ok(panels.includes("PLUGIN_QQ_CACHE_DIR") && panels.includes("QQ 音乐 设置"));
+  assert.strictEqual(els.get("#plugin-setting-PLUGIN_QQ_CACHE_DIR").value, "/vol1/cache");
+  assert.strictEqual(els.get("#plugin-setting-PLUGIN_QQ_TOKEN").value, "", "密钥不回显");
+  assert.strictEqual(els.get("#plugin-setting-PLUGIN_QQ_TIMEOUT").value, "30");
+  assert.strictEqual(els.get("#plugin-setting-PLUGIN_QQ_DEBUG").checked, true);
+  assert.strictEqual(els.get("#plugin-setting-PLUGIN_QQ_MODE").value, "b");
+  assert.strictEqual(vm.runInThisContext("PROVIDER_LABEL.qqmusic"), "QQ 音乐");
+  assert.strictEqual(vm.runInThisContext('providerFromValues({ FNMUSIC_SOURCE: "qqmusic" })'), "qqmusic");
+  assert.strictEqual(vm.runInThisContext('providerFromValues({ FNMUSIC_SOURCE: "netease" })'), "musicbox");
+  assert.strictEqual(vm.runInThisContext('providerFromValues({ FNMUSIC_NETEASE_ENABLED: "true" })'), "musicbox");
+
+  // 模拟用户选中插件卡片
+  qsaRegistry.set("input[name=provider]", [{ value: "qqmusic", checked: true }]);
+  const values = global.collectConfig();
+  assert.strictEqual(values.FNMUSIC_SOURCE, "qqmusic");
+  assert.strictEqual(values.FNMUSIC_NETEASE_ENABLED, false);
+  assert.strictEqual(values.PLUGIN_QQ_CACHE_DIR, "/vol1/cache");
+  assert.strictEqual(values.PLUGIN_QQ_TIMEOUT, 30);
+  assert.strictEqual(values.PLUGIN_QQ_DEBUG, true);
+  assert.strictEqual(values.PLUGIN_QQ_MODE, "b");
+  assert.ok(!("PLUGIN_QQ_TOKEN" in values), "留空的密钥不提交，保持已保存值");
+  els.get("#plugin-setting-PLUGIN_QQ_TOKEN").value = "new-token";
+  assert.strictEqual(global.collectConfig().PLUGIN_QQ_TOKEN, "new-token");
+
+  // 状态轮询发现 sources_revision 变化：重载 /api/sources 并隐藏已卸载的插件
+  reset();
+  qsaRegistry.delete("input[name=provider]");
+  enqueue("/app/fnmusic-ext/api/status", {
+    version: "t", current_provider: "musicbox", processes: {}, services: {},
+    sources_revision: "rev-2",
+  });
+  enqueue("/app/fnmusic-ext/api/sources", {
+    ok: true, current: "musicbox", revision: "rev-2", sources: builtins, schema: {},
+  });
+  await global.loadStatus();
+  assert.ok(fetchCalls.some((c) => c.path === "/app/fnmusic-ext/api/sources"));
+  assert.ok(!els.get("#plugin-cards").innerHTML.includes("qqmusic"), "卸载后卡片自动隐藏");
+  assert.ok(!els.get("#plugin-panels").innerHTML.includes("qqmusic"));
+});
+
+test("第三方音乐源：点选未启用的卡片不拉起进程，直接提示保存后生效", async () => {
+  reset();
+  // 已保存的音源是 musicdl；用户点选未启用的第三方音乐源
+  vm.runInThisContext('PROVIDER_LABEL.qqmusic = "QQ 音乐"; configValues = { FNMUSIC_SOURCE: "musicdl" };');
+  // 后端不再临时启动插件进程（保存前启动了也是空闲状态），直接返回「保存后生效」
+  enqueue("/app/fnmusic-ext/api/preview", { ok: true, preview: false, deferred: true, note: "保存后生效" });
+  await global.handleProviderRadioChange("qqmusic");
+  assert.strictEqual(els.get("#toast").textContent, "QQ 音乐：保存后生效");
+  assert.strictEqual(els.get("#toast").className, "toast ");
+  // 保存栏照常提示未保存
+  assert.strictEqual(els.get("#save-note").textContent, "音源切换需保存后生效");
+  // 只发一次预览请求，且不去拉 musicdl 的平台列表
+  const previews = fetchCalls.filter((c) => c.path.endsWith("/api/preview"));
+  assert.strictEqual(previews.length, 1);
+  assert.deepStrictEqual(JSON.parse(previews[0].body), { provider: "qqmusic" });
+  assert.strictEqual(fetchCalls.filter((c) => c.path.endsWith("/api/platforms")).length, 0);
+
+  // 已启用的音源：后端返回「已启用」时不额外弹提示
+  els.get("#toast").textContent = "";
+  enqueue("/app/fnmusic-ext/api/preview", { ok: true, preview: false, note: "该音源已启用，进程常驻" });
+  assert.strictEqual(await global.startPreview("qqmusic"), true);
+  assert.strictEqual(els.get("#toast").textContent, "");
+});
+
 /* ------------------------------------------------ 运行 --------------------- */
 (async () => {
   let failed = 0;
