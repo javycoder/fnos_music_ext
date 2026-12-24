@@ -299,6 +299,12 @@ select.input {
 .field > span { font-weight: 500; }
 .field > span b { color: var(--muted); font-weight: 500; font-variant-numeric: tabular-nums; }
 .field .hint { margin-top: 0; }
+/* 自定义提示词：多行文本框，等宽字体便于对照模板 */
+textarea.input {
+  resize: vertical; min-height: 9.5em; font-family: var(--font-mono); font-size: 13px; line-height: 1.65;
+  white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2;
+}
+.llm-prompt-editor { margin: 2px 0 12px; padding: 2px 0 2px 14px; border-left: 2px solid var(--line); }
 
 /* 开关：原生 checkbox 升级为胶囊滑块，DOM 与 checked/disabled 语义完全不变 */
 .switch-row {
@@ -715,6 +721,7 @@ body.is-public-reordering #public-selected .public-selected {
 .modal-mask[hidden], .report[hidden], .toast[hidden], .hint[hidden],
 .update-changelog[hidden], .dir-check[hidden], .about-donate-item[hidden],
 .adv-fold[hidden], .radio-list[hidden], .lx-item[hidden], .chip[hidden], .switch-row[hidden],
+.llm-prompt-editor[hidden],
 #llm-liked-settings[hidden], .help-modal[hidden],
 .btn-row[hidden], .pt-panel[hidden], .pt-progress[hidden], .pt-table-wrap[hidden],
 .update-prompt[hidden], .update-progress-block[hidden], .update-error-block[hidden] { display: none; }

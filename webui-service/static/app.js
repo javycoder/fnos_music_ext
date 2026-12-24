@@ -271,6 +271,84 @@ function likedNumber(selector, label, min, max, integer = false) {
   return num;
 }
 
+/* -------------------------------------------------------------- 自定义提示词 */
+// 系统默认提示词：第一次勾选自定义时用它预填文本框，「恢复默认模板」也用它
+let llmPromptTemplates = { liked: "", daily: "" };
+const LLM_PROMPT_FIELDS = [
+  {
+    name: "liked", on: "#llm-liked-prompt-on", editor: "#llm-liked-prompt-editor",
+    text: "#llm-liked-prompt", reset: "#llm-liked-prompt-reset",
+    enabledKey: "FNMUSIC_LLM_LIKED_PROMPT_ENABLED", textKey: "FNMUSIC_LLM_LIKED_PROMPT",
+  },
+  {
+    name: "daily", on: "#llm-daily-prompt-on", editor: "#llm-daily-prompt-editor",
+    text: "#llm-daily-prompt", reset: "#llm-daily-prompt-reset",
+    enabledKey: "FNMUSIC_LLM_DAILY_PROMPT_ENABLED", textKey: "FNMUSIC_LLM_DAILY_PROMPT",
+  },
+];
+
+async function loadLlmPromptTemplates() {
+  try {
+    const data = await api("/api/llm/prompt-templates");
+    const templates = (data && data.templates) || {};
+    llmPromptTemplates = { liked: String(templates.liked || ""), daily: String(templates.daily || "") };
+  } catch (err) {
+    // 拿不到默认模板不影响保存：文本框留空，用户照样可以自己写
+    console.warn("加载默认提示词异常", err);
+  }
+  return llmPromptTemplates;
+}
+
+function updateLlmPromptEditors() {
+  LLM_PROMPT_FIELDS.forEach((field) => { $(field.editor).hidden = !$(field.on).checked; });
+}
+
+function applyLlmPromptsToForm(values) {
+  LLM_PROMPT_FIELDS.forEach((field) => {
+    $(field.on).checked = values[field.enabledKey] === "true";
+    // 存过的显示最后一次编辑的内容；没存过的显示默认模板，方便照着改
+    $(field.text).value = values[field.textKey] || llmPromptTemplates[field.name] || "";
+  });
+  updateLlmPromptEditors();
+}
+
+function fillLlmPromptTemplates() {
+  // 默认模板比配置晚到时补进空文本框；已经有内容的不碰
+  LLM_PROMPT_FIELDS.forEach((field) => {
+    if (!(configValues || {})[field.textKey] && !$(field.text).value) {
+      $(field.text).value = llmPromptTemplates[field.name] || "";
+    }
+  });
+}
+
+function llmPromptValues() {
+  const values = {};
+  LLM_PROMPT_FIELDS.forEach((field) => {
+    const text = $(field.text).value;
+    values[field.enabledKey] = $(field.on).checked;
+    // 与默认模板一字不差就存空：以后默认模板升级，没改过的用户自动用新的
+    values[field.textKey] = text === llmPromptTemplates[field.name] ? "" : text;
+  });
+  return values;
+}
+
+LLM_PROMPT_FIELDS.forEach((field) => {
+  // 取消勾选只收起文本框，内容留着：再勾选时接着上次编辑
+  $(field.on).addEventListener("change", () => {
+    updateLlmPromptEditors();
+    markDirty();
+  });
+  $(field.text).addEventListener("input", () => markDirty());
+  $(field.reset).addEventListener("click", () => {
+    if (!llmPromptTemplates[field.name]) {
+      toast("默认模板还没加载出来，请刷新页面后再试", "warn");
+      return;
+    }
+    $(field.text).value = llmPromptTemplates[field.name];
+    markDirty();
+  });
+});
+
 function lxTimeoutNumber(selector, label) {
   const value = Number.parseFloat($(selector).value);
   if (!Number.isFinite(value) || value < 1 || value > 300) {
@@ -1058,6 +1136,7 @@ function applyConfigToForm() {
   $("#llm-daily").checked = v.FNMUSIC_LLM_DAILY_ENABLED === "true";
   $("#liked-refresh-hours").value = v.FNMUSIC_LIKED_REFRESH_HOURS ?? "0.5";
   $("#liked-size").value = v.FNMUSIC_LIKED_SIZE ?? "20";
+  applyLlmPromptsToForm(v);
   updateLlmLikedSettings();
   refreshLlmUsage();
   $("#search-timeout").value = v.FNMUSIC_SEARCH_TIMEOUT || "30";
@@ -1205,6 +1284,7 @@ function collectConfig() {
     FNMUSIC_LLM_EXTRA_BODY: $("#llm-extra-body").value.trim(),
     FNMUSIC_LLM_LIKED_ENABLED: $("#llm-liked").checked,
     FNMUSIC_LLM_DAILY_ENABLED: $("#llm-daily").checked,
+    ...(configSchema.FNMUSIC_LLM_LIKED_PROMPT ? llmPromptValues() : {}),
     FNMUSIC_SEARCH_TIMEOUT: parseInt($("#search-timeout").value || "30", 10) || 30,
     FNMUSIC_SEARCH_DEEP_PAGE: $("#search-deep").checked,
     ...(configSchema.FNMUSIC_SEARCH_SHOW_SOURCE
@@ -6026,7 +6106,10 @@ $("#organize-modal").addEventListener("click", (ev) => {
 /* -------------------------------------------------------------- 启动 */
 (async function boot() {
   initTheme().catch(() => {});  // 外观先应用（内部等宿主 SDK，不阻塞配置加载）
+  const promptTemplates = loadLlmPromptTemplates();  // 与配置并行取，晚到时再补进空文本框
   await loadConfig();
+  await promptTemplates;
+  fillLlmPromptTemplates();
   await loadStatus();
   await loadOrganizeStatus();
   checkActiveSelfUpdateJob().catch(() => {});  // 恢复可能仍在执行的自更新任务

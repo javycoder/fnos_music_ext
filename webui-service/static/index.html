@@ -86,7 +86,7 @@
         <div class="page-head">
           <div>
             <h2><span>概览</span><button class="help-btn" type="button" data-help="overview" aria-label="概览帮助">?</button></h2>
-            <p class="page-sub">一眼看清当前音源、后台组件与飞牛音乐服务的实时状态。未启用的音源不会常驻，按需运行节省资源。</p>
+            <p class="page-sub"></p>
           </div>
         </div>
         <div class="card" id="ov-provider">
@@ -419,7 +419,7 @@
           </div>
         </div>
         <div class="card">
-          <div class="card-title"><span>播放直连（302 重定向 · Beta）</span><button class="help-btn" type="button" data-help="direct-play" aria-label="播放直连帮助">?</button></div>
+          <div class="card-title"><span>播放直连（Beta）</span><button class="help-btn" type="button" data-help="direct-play" aria-label="播放直连帮助">?</button></div>
           <div class="direct-list">
             <div class="direct-option">
               <label for="direct-netease">网易云音乐<span class="sub">优先 HTTPS，不可升级时地址仍是 HTTP</span></label>
@@ -467,8 +467,8 @@
           </details>
         </div>
         <div class="card">
-          <div class="card-title"><span>收藏绑定与续传</span><button class="help-btn" type="button" data-help="tee-binding" aria-label="收藏绑定与续传帮助">?</button></div>
-          <label class="switch-row"><span>点红心/加歌单时自动下载到本地<span class="sub">收藏或加入歌单后后台下载并关联本地文件；只浏览列表不会触发下载</span></span><input type="checkbox" id="fav-autobind"></label>
+          <div class="card-title"><span>收藏自动下载</span><button class="help-btn" type="button" data-help="tee-binding" aria-label="收藏自动下载帮助">?</button></div>
+          <label class="switch-row"><span>点红心时自动下载到本地<span class="sub">在飞牛音乐里点红心收藏的在线歌曲，会在后台下载并保存到本地曲库</span></span><input type="checkbox" id="fav-autobind"></label>
           <details class="adv-fold">
             <summary>高级：入库等待、断点续传与自动扫库</summary>
             <div class="adv-body">
@@ -636,7 +636,7 @@
         <div class="card">
           <div class="card-title"><span>AI 推荐用途</span><button class="help-btn" type="button" data-help="llm" aria-label="大模型帮助">?</button></div>
           <label class="switch-row"><span>启用 AI「猜你喜欢」<span class="sub">根据听歌偏好定期生成专属歌单</span></span><input type="checkbox" id="llm-liked"></label>
-          <label class="switch-row"><span>启用 AI「每日推荐」<span class="sub">每日生成；原生推荐优先，其次模型，最后本地曲库兜底</span></span><input type="checkbox" id="llm-daily"></label>
+          <label class="switch-row"><span>启用 AI「每日推荐」<span class="sub">每天按你的口味生成一份歌单；开启后不再使用网易云自带的每日推荐</span></span><input type="checkbox" id="llm-daily"></label>
           <p class="hint warning" id="llm-api-warning" role="status" hidden>已勾选大模型用途，但 Base URL 或 API Key 未填完整：不会调用模型，暂用未启用大模型时的推荐链路；勾选状态和参数仍可保存。</p>
           <div id="llm-liked-settings" hidden>
             <label class="field"><span>猜你喜欢刷新间隔（小时）</span><input class="input" id="liked-refresh-hours" type="number" min="0.5" step="any" value="0.5"></label>
@@ -667,6 +667,22 @@
             <button class="btn" id="llm-test" type="button">大模型测试</button>
           </div>
           <div class="report" id="llm-test-report" role="status" aria-live="polite" hidden></div>
+        </div>
+        <div class="card" id="llm-prompt-card">
+          <div class="card-title"><span>自定义提示词</span></div>
+          <p class="hint">不勾选时用系统自带的提示词。想换个推荐思路（比如只推老歌、多来点某种曲风），勾选后照着默认模板改就可以。你改的只是「推荐要求」，收听记录、候选歌曲这些仍会自动带给大模型。</p>
+          <label class="switch-row"><span>自定义「猜你喜欢」提示词<span class="sub">告诉大模型按什么口味为你挑歌</span></span><input type="checkbox" id="llm-liked-prompt-on"></label>
+          <div class="llm-prompt-editor" id="llm-liked-prompt-editor" hidden>
+            <label class="field"><span>「猜你喜欢」提示词</span><textarea class="input" id="llm-liked-prompt" rows="9" spellcheck="false" maxlength="6000" aria-label="「猜你喜欢」提示词"></textarea></label>
+            <p class="hint">可以用 <code>{target}</code> 表示歌单一共几首，<code>{online_need}</code> 表示需要从网上补几首。改动保存后，下一次生成歌单时生效。</p>
+            <div class="btn-row"><button class="btn small" id="llm-liked-prompt-reset" type="button">恢复默认模板</button></div>
+          </div>
+          <label class="switch-row"><span>自定义「每日推荐」提示词<span class="sub">告诉大模型每天给你推荐什么样的歌</span></span><input type="checkbox" id="llm-daily-prompt-on"></label>
+          <div class="llm-prompt-editor" id="llm-daily-prompt-editor" hidden>
+            <label class="field"><span>「每日推荐」提示词</span><textarea class="input" id="llm-daily-prompt" rows="14" spellcheck="false" maxlength="6000" aria-label="「每日推荐」提示词"></textarea></label>
+            <p class="hint">可以用 <code>{count}</code> 表示推荐几首。改动保存后，下一次生成歌单时生效。</p>
+            <div class="btn-row"><button class="btn small" id="llm-daily-prompt-reset" type="button">恢复默认模板</button></div>
+          </div>
         </div>
         <div class="card" id="llm-usage-card">
           <div class="card-title">
@@ -811,7 +827,7 @@
     <p><b>服务连通性检查</b>会实际访问各组件的健康接口。若某项显示不可达，先看卡片里的原因，再检查对应音源是否配置正确。</p>
   </template>
   <template data-help-id="providers">
-    <p><b>一句话：</b>主音源单选，决定平时搜歌、听歌走哪个渠道。切换后点底部「保存并生效」，系统会自动切换对应进程。通过 <code>sourcectl.sh</code> 安装的第三方音乐源会自动出现在这里，卸载后自动隐藏。</p>
+    <p>主音源只能选一个，决定平时搜歌、听歌走哪个渠道。切换后点底部「保存并生效」，系统会自动切换对应进程。另外安装的第三方音乐源会自动出现在这里，卸载后自动隐藏。</p>
     <p><b>怎么选？</b><br>· <b>网易云音乐</b>：有网易账号/会员，想同步歌单与每日推荐。<br>· <b>多平台聚合 (musicdl)</b>：不想登录，一次搜酷我、酷狗、QQ 等多个平台。<br>· <b>洛雪自定义源</b>：手里有洛雪 <code>.js</code> 音源脚本的进阶玩家。</p>
   </template>
   <template data-help-id="netease-login">
@@ -830,8 +846,7 @@
     <p>可粘贴 http/https 源脚本地址、上传 .js 文件，或在桌面环境从 NAS 选择。可填写自定义名称后点击“添加”，保存时确认目标脚本初始化状态并加入源列表。</p>
   </template>
   <template data-help-id="lx-source-list">
-    <p>支持多个洛雪源同时激活，解析失败时自动接力。保存仅快速确认启停和初始化，整次等待不超过一分钟；正常且未变化的源不重复激活。完整测试独立执行搜索、解析和音频前缀探活，初始化成功不代表已验证播放。</p>
-    <p>部分失败时保留已确认的修改，并分别提示失败、未执行或结果待核实。超时不会重放写请求；请先刷新运行状态再决定是否重试。</p>
+    <p>支持多个洛雪源同时激活，解析失败时自动接力。</p>
   </template>
   <template data-help-id="lx-source-cpu">
     <p><b>源名称：</b><span data-cpu-help="source">未知</span><br>
@@ -859,24 +874,24 @@
     <p><b>平台显示顺序：</b>点源名可展开它支持的平台，拖动或用「上移/下移」调整先后。搜索结果按这个顺序显示，对全部洛雪源生效；只改变所调平台之间的相对位置，不受自动切换开关影响。</p>
   </template>
   <template data-help-id="direct-play">
-    <p><b>是什么：</b>默认在线歌曲由 NAS 代理下载再转发给播放器。开启直连后，本地与缓存都未命中时，NAS 用 <code>302</code> 把音乐平台的原始音频地址直接交给播放器，减轻 NAS 带宽与 CPU。</p>
-    <p><b>哪些仍走 NAS：</b>本地/已缓存歌曲、标准音质 HLS、App 下载、收藏与歌单协议。开启边听边存时，客户端直连的同时 NAS 仍会在后台下载保存。</p>
-    <p><b>为什么会失败：</b>部分平台会校验 UA/Referer 或限制跨网络 IP。点歌不响或报错时，关掉对应音源开关并重新起播即可恢复。</p>
-    <p><b>隐私提醒：</b>客户端 IP 与播放请求会直接暴露给音乐源，NAS 仍承担搜索、鉴权、取链与有限探活。目标为 HTTP 时不提供传输加密和防篡改保护，路径上的观察者可能看到临时链接或篡改音频。</p>
+    <p>默认在线歌曲由 NAS 下载后再转给播放器。开启直连后，本地没有这首歌时，播放器直接连音乐平台取音频，NAS 更省带宽。</p>
+    <p>本地已有的歌、App 里点的下载、收藏和歌单不受影响。开了边听边存时，播放器直连的同时 NAS 仍会在后台下载保存。</p>
+    <p>部分平台不允许播放器直接连接。点歌没声音或报错时，关掉对应音源的开关再重新播放即可恢复。</p>
+    <p><b>隐私提醒：</b>直连时，你的设备和播放请求会直接连到音乐平台，不再经过 NAS。地址是 HTTP 时没有加密，路径上可能被看到或被改动。</p>
   </template>
   <template data-help-id="direct-netease">
-    <p>登录、会员鉴权与取链仍由 NAS 上的网易服务完成，302 只交付解析后的媒体地址。链接有效期、跨出口可用性取决于网易 CDN；外网播不动就关掉此项。</p>
+    <p>登录和取链接仍由 NAS 上的网易服务完成，播放器只拿到最终的音频地址。外网播不动就关掉这一项。</p>
   </template>
   <template data-help-id="direct-musicdl">
-    <p>各聚合平台防盗链差异大：有的要求特定请求头，有的限制 IP，客户端直连可能被拒。某个平台播不出来就关掉这一项，改回 NAS 代理转发。</p>
+    <p>各平台对直连的限制不一样，有的平台播放器直接连会被拒绝。某个平台播不出来就关掉这一项，改回由 NAS 转发。</p>
   </template>
   <template data-help-id="musicdl-official-search">
-    <p><b>新版：</b>使用 musicdl 官方的聚合搜索，可能更稳定。</p>
-    <p><b>旧版：</b>使用本项目作者自己实现的聚合搜索。取消勾选即回到旧版。</p>
-    <p>鉴于常有反馈 musicdl 搜索不好用，因此引入新版。此选项不影响网易云和洛雪的音乐源。</p>
+    <p><b>开启（默认）：</b>用多平台聚合自带的搜索，一般更稳。</p>
+    <p><b>关闭：</b>用原来的搜索。搜出来的结果不合意时可以来回切换对比。</p>
+    <p>只影响多平台聚合，不影响网易云和洛雪。</p>
   </template>
   <template data-help-id="direct-lx">
-    <p>兼容性取决于你用的洛雪脚本与目标 CDN。换脚本后若出现「能搜到但播不出」，优先关闭此项。</p>
+    <p>能不能播取决于你用的洛雪脚本。换了脚本之后能搜到却播不出，优先关掉这一项。</p>
   </template>
   <template data-help-id="direct-allow-http">
     <p><b>关闭（默认）：</b>只把 HTTPS 直链交给播放器。拿到的地址是 HTTP 时不走直连，改由 NAS 中转，拖动进度也按 NAS 中转处理。</p>
@@ -885,11 +900,11 @@
   </template>
   <template data-help-id="quality">
     <p><b>在线播放音质</b>只影响在线听歌取哪个档位（保存后立即生效）：从「标准」到「沉浸声」共七档，默认「无损」。</p>
-    <p>所选档位缺失时<b>只向下逐级降档，不会回升</b>。实际音质受账号权益与音源能力限制；musicdl 不保证每个平台都提供全部档位，也绝不会把低品质音频重新编码后标成 Hi-Res 或母带。</p>
+    <p>所选档位缺失时<b>只向下逐级降档，不会回升</b>。实际音质受账号权益与音源能力限制；多平台聚合不保证每个平台都提供全部档位。</p>
   </template>
   <template data-help-id="download-quality">
     <p><b>APP下载音质</b>独立于在线播放设置，只影响在飞牛音乐 App 里点「下载」拿到的文件。</p>
-    <p>默认「跟随 App」按 App 请求的档位交付；固定档位缺失时只向下选择，不会把低品质文件包装成高品质。实际交付仍取决于账号权益与音源能力。</p>
+    <p>默认「跟随 App」按 App 请求的档位交付。实际交付仍取决于账号权益与音源能力。</p>
   </template>
   <template data-help-id="recommend">
     <p>热门榜单与每日推荐是两个独立歌单，可分别开关。</p>
@@ -906,10 +921,11 @@
     <p><b>封面与歌词：</b>只在歌曲音频成功保存后才下载封面（内嵌到音频文件）与同名 <code>.lrc</code>，不会产生只有素材、没有歌曲的碎片文件。</p>
   </template>
   <template data-help-id="tee-binding">
-    <p>显式收藏后，后台下载并绑定本地歌曲；浏览列表不会触发音频下载，已有文件会重试绑定。默认关闭。</p>
-    <p>官方客户端搜索点播后会把整份搜索结果批量加入其自动创建的播放列表，该操作与用户主动保存无法区分，因此加入歌单不会触发自动下载，歌单内容本身照常保存（issue #120）。</p>
-    <p>绑定等待是下载落库后等待官方收录并完成写入的上限，超时保留映射并自动重试。切歌续传让未完成下载转后台；并行数 0 表示关闭续传。重扫接口可用日志取证后填写以加速入库。</p>
-    <p>等待收录期间歌曲先以在线收藏显示，与官方收藏按收藏时间混排；一直没有收录的条目会在每次打开收藏列表时重试，间隔逐次加长（最长 15 分钟）。</p>
+    <p>打开后，在飞牛音乐里点红心收藏的在线歌曲会在后台下载，保存到本地曲库。只是打开收藏列表看一看，不会下载。默认关闭。</p>
+    <p>加入歌单不会自动下载：在飞牛音乐里搜索点播时，搜索结果也会被自动加进播放列表，没法区分是你主动加的还是系统加的，所以只认点红心。</p>
+    <p><b>飞牛曲库收录等待上限：</b>歌曲下载完后，最多等飞牛音乐收录多久。超时后下次打开收藏列表会再试。</p>
+    <p><b>切歌后后台继续下载任务数：</b>听歌时切走了，没下完的歌最多还能有几首在后台接着下。填 0 表示一切歌就停。</p>
+    <p><b>自定义曲库扫描接口：</b>一般留空。留空时由飞牛音乐自己扫描入库；实在等不到收录，会用你自己的登录状态补扫一次。</p>
   </template>
   <template data-help-id="tee-scan">
     <p><b>自定义曲库扫描接口（选填）：</b>格式为「接口路径|JSON参数」，例如 <code>/music/api/v1/shared-library/scan|{"guid":"你的共享库id"}</code>，guid 可在飞牛音乐网页端手动扫库时按 F12 从请求参数中获取。留空则由官方自动扫描入库。</p>
@@ -940,9 +956,10 @@
     <p>「跟随系统」会优先跟随飞牛 OS 的浅色/深色设置（飞牛 Web 桌面内实时联动）；在手机 App 内嵌页或独立浏览器中则跟随设备系统设置。</p>
   </template>
   <template data-help-id="llm">
-    <p><b>用途：</b>接入 OpenAI 兼容大模型（如 DeepSeek、GPT-4o-mini），按你的曲库与收听偏好生成推荐歌单。填好接口<b>不会自动启用</b>推荐用途，需分别勾选「猜你喜欢」与「每日推荐」。每日推荐优先级：网易原生推荐 &gt; 大模型 &gt; 本地曲库兜底。</p>
-    <p><b>生成规则：</b>猜你喜欢间隔至少 0.5 小时，数量 0–100；数量为 0 时<b>停止生成且不展示猜你喜欢</b>。首批生成后从<b>首次被客户端获取</b>开始计时，尚未被获取的批次<b>不会到期或轮换</b>，间隔不是缓存失效时间。取消用途或当日 Token 用尽会回到本地推荐，本地推荐门槛不变：<b>本地有效、未收藏候选至少 20 首</b>。</p>
-    <p><b>接口参数：</b>模型留空使用 <code>gpt-4o-mini</code>；单次请求超时支持 5–180 秒（默认 60 秒），模型响应慢时可调大；每日/热门推荐整条构建链的总预算 <code>FNMUSIC_RECOMMEND_BUDGET_S</code> 默认 120 秒，为模型生成、歌曲搜索与可播放性验证留出余量；单次超时调大后，每日推荐中大模型层的可用时间自动按「单次超时 + 60 秒」抬高，无需改总预算。已有 <code>.env</code> 中显式设置的超时和总预算保持不变，可按需调整。每日 Token 上限填 <code>0</code> 表示不限制，达到上限当天暂停调用、次日重置。单次最大输出默认 8192，包含推理 token。</p>
+    <p><b>用途：</b>接入 OpenAI 兼容大模型（如 DeepSeek、GPT-4o-mini），按你的曲库与收听偏好生成推荐歌单。填好接口<b>不会自动启用</b>，需分别勾选「猜你喜欢」与「每日推荐」。</p>
+    <p><b>猜你喜欢：</b>优先从本地曲库挑，本地不够再按你的口味从网上找歌补足。刷新间隔至少 0.5 小时，数量 0–100；数量为 0 时<b>停止生成且不展示猜你喜欢</b>。首批生成后从<b>首次被客户端获取</b>开始计时，还没被打开过的歌单不会提前换掉。取消勾选或当天额度用完后，猜你喜欢改由本地曲库生成，那时需要本地至少有 20 首可推荐的歌。</p>
+    <p><b>每日推荐：</b>开启后由大模型按你的口味生成，本地曲库补上缺的歌；不再使用网易云自带的每日推荐。关闭后恢复网易云自带的每日推荐。</p>
+    <p><b>接口参数：</b>模型留空使用 <code>gpt-4o-mini</code>。单次请求超时 5–180 秒（默认 60 秒），模型响应慢时可以调大。每日 Token 上限填 <code>0</code> 表示不限制，达到上限当天暂停调用、次日恢复。单次最大输出默认 8192。</p>
     <p><b>大模型测试：</b>使用当前<b>已保存</b>的接口地址、密钥、模型、协议、单次最大输出与超时设置，发起一次固定样例歌曲推荐与 JSON 解析验证，用于暴露连通、鉴权、模型名、输出超限、内容审查、实际耗时、是否超时、Token 用量及 JSON 不可解析等问题；测试消耗会如实计入当日用量。</p>
     <p><b>DeepSeek 读取响应超时或正文为空：</b>可在「附加请求参数」中实际填入 <code>{"thinking":{"type":"disabled"}}</code> 并保存，再触发一次推荐对比。框里的灰色文字只是示例，留空不会关闭思考。若显示连接超时，请先检查 NAS 到接口地址的网络，不必反复换密钥。</p>
     <p>如果推理模型仍返回空正文，可尝试调大单次最大输出。保存后代理热重载生效；启用后会后台预生成首批，不必先打开歌单。</p>

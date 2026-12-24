@@ -60,6 +60,7 @@ from proxy.fnlog import (  # noqa: E402
     setup_logging,
 )
 from proxy import llm_usage  # noqa: E402  # 每日大模型 token 账本（纯 stdlib）
+from proxy import llm_prompts  # noqa: E402  # 大模型推荐提示词的默认模板与存取（纯 stdlib）
 from proxy import publicplaylists as pubpl
 from proxy import playback_cache_policy as pbc_policy
 from proxy.music_source.registry import SourceRegistry  # noqa: E402
@@ -293,6 +294,10 @@ SCHEMA: dict[str, dict] = {
     "FNMUSIC_LLM_DAILY_ENABLED": {"kind": "bool", "default": "false", "group": "llm", "reload": "hot", "label": "大模型用于每日推荐"},
     "FNMUSIC_LIKED_REFRESH_HOURS": {"kind": "float", "default": "0.5", "min": 0.5, "step": "any", "group": "llm", "reload": "hot", "label": "猜你喜欢生成间隔（小时）"},
     "FNMUSIC_LIKED_SIZE": {"kind": "int", "default": "20", "min": 0, "max": 100, "strict": True, "group": "llm", "reload": "hot", "label": "猜你喜欢歌曲数量"},
+    "FNMUSIC_LLM_LIKED_PROMPT_ENABLED": {"kind": "bool", "default": "false", "group": "llm", "reload": "hot", "label": "自定义「猜你喜欢」提示词"},
+    "FNMUSIC_LLM_LIKED_PROMPT": {"kind": "prompt", "default": "", "group": "llm", "reload": "hot", "label": "「猜你喜欢」提示词"},
+    "FNMUSIC_LLM_DAILY_PROMPT_ENABLED": {"kind": "bool", "default": "false", "group": "llm", "reload": "hot", "label": "自定义「每日推荐」提示词"},
+    "FNMUSIC_LLM_DAILY_PROMPT": {"kind": "prompt", "default": "", "group": "llm", "reload": "hot", "label": "「每日推荐」提示词"},
     "FNMUSIC_SEARCH_TIMEOUT": {"kind": "int", "default": "30", "min": 1, "max": 60, "group": "search", "reload": "hot", "label": "搜索超时时间"},
     "FNMUSIC_SEARCH_DEEP_PAGE": {"kind": "bool", "default": "true", "group": "search", "reload": "hot", "label": "搜索深分页"},
     "FNMUSIC_SEARCH_SHOW_SOURCE": {"kind": "bool", "default": "true", "group": "search", "reload": "hot", "label": "搜索结果显示来源"},
@@ -1328,6 +1333,9 @@ def _normalize_value(key: str, raw) -> str:
         if text not in spec["values"]:
             raise ValueError(f"{key}: 可选值 {'/'.join(spec['values'])}，收到 {raw!r}")
         return text
+    if kind == "prompt":
+        # 多行提示词在 .env 里存成单行 JSON 字符串；长度与控制字符在这里把关
+        return llm_prompts.encode_prompt(llm_prompts.clean_prompt(spec.get("label", key), raw))
     if kind == "csv":
         items: list[str] = []
         if isinstance(raw, list):
@@ -2034,6 +2042,9 @@ async def api_config():
     for key, spec in schema.items():
         if spec.get("kind") == "secret":
             config_values[key] = ""
+        elif spec.get("kind") == "prompt":
+            # .env 里是单行 JSON 字符串，给页面看的是多行原文
+            config_values[key] = llm_prompts.decode_prompt(config_values[key])
     return {
         "ok": True,
         "values": config_values,
@@ -2654,6 +2665,12 @@ async def api_llm_usage(limit: int = Query(30, ge=1, le=100), offset: int = Quer
     usage = await run_in_threadpool(
         llm_usage.summary, limit=daily_limit, history_limit=limit, history_offset=offset, read_only=True)
     return {"ok": True, "usage": usage}
+
+
+@app.get("/api/llm/prompt-templates")
+async def api_llm_prompt_templates():
+    """系统默认提示词：页面在用户第一次勾选自定义时拿它预填文本框。"""
+    return {"ok": True, "templates": dict(llm_prompts.TEMPLATES)}
 
 
 async def _proxy_lx_source_reorder(request: Request, source_ids: list[str]):

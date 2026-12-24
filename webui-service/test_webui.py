@@ -888,6 +888,67 @@ def test_llm_usage_endpoint(tmp_path, monkeypatch):
     assert usage["dailyLimit"] == 1_000_000 and usage["withinLimit"] is True
 
 
+PROMPT_TEXT = '只推老歌 {target} 首给我，\n歌手写 "引号"、反斜杠 \\ 和 {未知占位符} 都要原样'
+
+
+def test_custom_prompt_config_roundtrip(env_file, monkeypatch):
+    """自定义提示词：页面拿到的是多行原文，.env 里存成一行；开关关着时文本照样保留。"""
+    from proxy import llm_prompts as lp
+
+    with authed_client() as client:
+        rj = client.get("/api/config").json()
+        assert rj["values"]["FNMUSIC_LLM_LIKED_PROMPT_ENABLED"] == "false"
+        assert rj["values"]["FNMUSIC_LLM_LIKED_PROMPT"] == ""
+        assert rj["values"]["FNMUSIC_LLM_DAILY_PROMPT_ENABLED"] == "false"
+        assert rj["values"]["FNMUSIC_LLM_DAILY_PROMPT"] == ""
+        for key in ("FNMUSIC_LLM_LIKED_PROMPT", "FNMUSIC_LLM_DAILY_PROMPT"):
+            assert rj["schema"][key]["kind"] == "prompt" and rj["schema"][key]["reload"] == "hot"
+            assert rj["schema"][key]["group"] == "llm"
+        templates = client.get("/api/llm/prompt-templates").json()
+        assert templates["ok"] is True and set(templates["templates"]) == {"liked", "daily"}
+        assert templates["templates"] == lp.TEMPLATES
+        saved = client.put("/api/config", json={"values": {
+            "FNMUSIC_LLM_LIKED_PROMPT_ENABLED": True, "FNMUSIC_LLM_LIKED_PROMPT": PROMPT_TEXT,
+            "FNMUSIC_LLM_DAILY_PROMPT_ENABLED": True, "FNMUSIC_LLM_DAILY_PROMPT": "多来点 {count} 首老歌"}})
+        assert saved.status_code == 200, saved.text
+        values = client.get("/api/config").json()["values"]
+        assert values["FNMUSIC_LLM_LIKED_PROMPT"] == PROMPT_TEXT
+        assert values["FNMUSIC_LLM_DAILY_PROMPT"] == "多来点 {count} 首老歌"
+        # 取消勾选只关开关，文本留着：下次勾选还基于最后一次编辑的内容
+        saved = client.put("/api/config", json={"values": {"FNMUSIC_LLM_LIKED_PROMPT_ENABLED": False}})
+        assert saved.status_code == 200
+        values = client.get("/api/config").json()["values"]
+        assert values["FNMUSIC_LLM_LIKED_PROMPT_ENABLED"] == "false"
+        assert values["FNMUSIC_LLM_LIKED_PROMPT"] == PROMPT_TEXT
+    stored = webui.read_env()
+    assert stored["FNMUSIC_LLM_LIKED_PROMPT"] == lp.encode_prompt(PROMPT_TEXT)
+    lines = [line for line in env_file.read_text(encoding="utf-8").splitlines()
+             if line.startswith("FNMUSIC_LLM_LIKED_PROMPT=")]
+    assert len(lines) == 1 and "\\n" in lines[0]  # .env 按行解析：多行提示词只能占一行
+    # 代理进程读到的就是这个值：开关关着用默认模板，打开后用存下来的原文
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT", stored["FNMUSIC_LLM_LIKED_PROMPT"])
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "false")
+    assert lp.liked_instruction(20, 0)[1] is False
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "true")
+    assert lp.liked_instruction(20, 0) == (
+        "只推老歌 20 首给我，\n歌手写 \"引号\"、反斜杠 \\ 和 {未知占位符} 都要原样", True)
+
+
+def test_custom_prompt_rejects_unusable_text_without_writing(env_file):
+    before = env_file.read_bytes()
+    with authed_client() as client:
+        for key, value in (("FNMUSIC_LLM_LIKED_PROMPT", {"title": "不是文本"}),
+                           ("FNMUSIC_LLM_LIKED_PROMPT", ["列表"]),
+                           ("FNMUSIC_LLM_LIKED_PROMPT", "长" * 6001),
+                           ("FNMUSIC_LLM_DAILY_PROMPT", "含\x00控制字符")):
+            rejected = client.put("/api/config", json={"values": {key: value}})
+            assert rejected.status_code == 400, (key, value)
+        # 手输的开关值必须是明确的 true/false
+        rejected = client.put("/api/config", json={"values": {"FNMUSIC_LLM_DAILY_PROMPT_ENABLED": "maybe"}})
+        assert rejected.status_code == 400
+    assert env_file.read_bytes() == before
+
+
 def test_llm_credentials_do_not_opt_in_and_incomplete_opt_in_is_preserved(env_file):
     with authed_client() as client:
         saved = client.put("/api/config", json={"values": {

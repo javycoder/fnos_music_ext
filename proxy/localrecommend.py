@@ -8,20 +8,22 @@ import inspect
 import logging
 import math
 import os
+import re
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from collections import Counter
-from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
 
 try:
     from . import recommend as rec
+    from . import llm_prompts
 except ImportError:
     import recommend as rec
+    import llm_prompts
 
 
 logger = logging.getLogger("fnmusic_proxy.localrecommend")
@@ -279,9 +281,77 @@ def _load_or_build(user_guid: str, db_path: str) -> dict:
 
 
 # Persisted LLM batches are explicitly distinct from the fixed-size local engine.
-_LLM_ENGINE = "llm-liked-v1"
+_LLM_ENGINE = "llm-liked-v2"
 _GENERATION = 0
 _BUILD_TOKENS: dict[str, str] = {}
+
+# 线上补歌的搜索节流。逐首串行，相邻两次上游请求（搜索、可播校验都算）至少间隔
+# ONLINE_SEARCH_INTERVAL_S；连续搜不到多半是被限流，连续 ONLINE_MAX_CONSECUTIVE_MISSES
+# 首就停；单次构建补歌总时长不超过 ONLINE_RESOLVE_BUDGET_S。
+ONLINE_SEARCH_INTERVAL_S = 1.5
+ONLINE_MAX_CONSECUTIVE_MISSES = 5
+ONLINE_RESOLVE_BUDGET_S = 120.0
+# 同一账号 12 小时内搜过的歌（歌名+歌手）复用结果，不重复搜索。
+ONLINE_CACHE_SECONDS = 12 * 3600
+ONLINE_CACHE_LIMIT = 500
+_ONLINE_REASON = "根据你的口味从网上找到的歌"
+_ONLINE_REASONS = {"preference": "根据你的常听口味筛选", "explore": "拓展你的听歌边界"}
+_ARTIST_SEPARATOR = re.compile(r"\s*[/、,，&＆;；|]\s*")
+_PACER: tuple[object, object] | None = None
+_PACER_NEXT_AT = 0.0
+
+
+def online_attempt_cap(need: int) -> int:
+    """一次构建最多搜多少首：缺得越多备选越多，但封顶 40。"""
+    return min(need * 2, need + 10, 40) if need > 0 else 0
+
+
+async def _pace(interval: float) -> None:
+    """进程级节流：持有者睡到下一个可用时刻再放行，后来者排在它后面。
+
+    多个账号排队构建时共用这一条队列，上游不会同时收到两路请求。"""
+    global _PACER, _PACER_NEXT_AT
+    loop = asyncio.get_running_loop()
+    if _PACER is None or _PACER[0] is not loop:
+        _PACER = (loop, asyncio.Lock())
+    async with _PACER[1]:
+        delay = _PACER_NEXT_AT - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        _PACER_NEXT_AT = time.monotonic() + max(0.0, interval)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or "")).casefold()
+
+
+def _artist_tokens(artist: str) -> set[str]:
+    return {token.strip() for token in _ARTIST_SEPARATOR.split(str(artist or "").casefold()) if token.strip()}
+
+
+def _same_artist(left: str, right: str) -> bool:
+    """两串歌手有交集即视为同一歌手：顺序、分隔符、合作歌手数量都可能不同。缺歌手时不拦截。"""
+    tokens_left, tokens_right = _artist_tokens(left), _artist_tokens(right)
+    if not tokens_left or not tokens_right:
+        return True
+    if tokens_left & tokens_right:
+        return True
+    return any(one in other or other in one for one in tokens_left for other in tokens_right)
+
+
+class _OwnedSongs:
+    """曲库里已有的歌与在线收藏，按歌名索引，用来排除「推荐了用户已有的歌」。"""
+
+    def __init__(self) -> None:
+        self._by_title: dict[str, list[str]] = {}
+
+    def add(self, title: str, artist: str) -> None:
+        key = _squash(title)
+        if key:
+            self._by_title.setdefault(key, []).append(str(artist or ""))
+
+    def __call__(self, title: str, artist: str) -> bool:
+        return any(_same_artist(artist, owned) for owned in self._by_title.get(_squash(title), ()))
 
 
 async def get_bundle(user_guid: str, db_path: str) -> dict:
@@ -360,6 +430,7 @@ def liked_config_fingerprint(source_fingerprint: str | None = None) -> str:
         "engine": _LLM_ENGINE, "enabled": rec.llm_liked_enabled(), "base": rec.llm_base_url(),
         "key": hashlib.sha256(rec.llm_api_key().encode()).hexdigest(),
         "model": rec.llm_model(), "size": rec.llm_liked_size(),
+        "prompt": llm_prompts.active_fingerprint_material()["liked"],
         "source": current_source_fingerprint() if source_fingerprint is None else source_fingerprint,
     }, sort_keys=True)
     return hashlib.sha256(material.encode()).hexdigest()
@@ -382,7 +453,7 @@ def _unlink(path: str) -> None:
 
 
 def _eligible_guids(db_path: str, user_guid: str) -> set[str]:
-    """Read-only snapshot: account existence and independent 20-song gate."""
+    """Read-only snapshot: account existence and currently recommendable local guids."""
     with rec._music_db(db_path) as con:
         con.execute("BEGIN")
         user = con.execute("SELECT id FROM user WHERE guid = ?", (user_guid,)).fetchone()
@@ -398,7 +469,37 @@ def _eligible_guids(db_path: str, user_guid: str) -> set[str]:
         """, (user[0],))}
 
 
-def _valid_batch(cached: dict | None, user_guid: str, fingerprint: str, db_path: str) -> bool:
+def has_recommend_material(db_path: str, user_guid: str) -> bool:
+    """账号存在，且曲库里有可推荐的本地歌，或有任何收听/收藏记录。
+
+    生成猜你喜欢只看这一条，不再要求本地未收藏歌曲满多少首：什么都没有的账号
+    无从判断口味，也不值得调用模型；本地不够的名额由线上歌曲补足。"""
+    if not _account(user_guid):
+        return False
+    with rec._music_db(db_path) as con:
+        con.execute("BEGIN")
+        user = con.execute("SELECT id FROM user WHERE guid = ?", (user_guid,)).fetchone()
+        if user is None:
+            return False
+        if con.execute("""
+            SELECT 1 FROM track t JOIN audio_file af ON af.id = t.audio_file_id
+             WHERE t.guid IS NOT NULL AND t.guid != ''
+               AND t.is_audio_file_deleted = 0 AND t.is_admin_deleted = 0
+               AND af.is_physical_file_deleted = 0
+               AND NOT EXISTS (SELECT 1 FROM favorite_track ft
+                                WHERE ft.track_id = t.id AND ft.user_id = ?)
+             LIMIT 1
+        """, (user[0],)).fetchone():
+            return True
+        if con.execute("SELECT 1 FROM play_history WHERE user_id = ? LIMIT 1", (user[0],)).fetchone():
+            return True
+        if con.execute("SELECT 1 FROM favorite_track WHERE user_id = ? LIMIT 1", (user[0],)).fetchone():
+            return True
+    return bool(rec.seeds_from_online_history(user_guid))
+
+
+def _valid_batch(cached: dict | None, user_guid: str, fingerprint: str, db_path: str, *,
+                 material: bool | None = None) -> bool:
     if (not cached or cached.get("engine") != _LLM_ENGINE
             or cached.get("user") != user_guid or not cached.get("batchId")
             or cached.get("guid") != rec.empty_daily_bundle(user_guid, "liked")["guid"]
@@ -407,9 +508,11 @@ def _valid_batch(cached: dict | None, user_guid: str, fingerprint: str, db_path:
     tracks = cached.get("tracks")
     if not isinstance(tracks, list) or not tracks or len(tracks) > rec.llm_liked_size():
         return False
-    eligible = _eligible_guids(db_path, user_guid)
-    if len(eligible) < PLAYLIST_SIZE:
+    if material is None:
+        material = has_recommend_material(db_path, user_guid)
+    if not material:
         return False
+    eligible = _eligible_guids(db_path, user_guid)
     ids, identities = set(), set()
     for track in tracks:
         if not isinstance(track, dict):
@@ -430,7 +533,10 @@ def _valid_batch(cached: dict | None, user_guid: str, fingerprint: str, db_path:
 
 def load_llm_bundle(user_guid: str, source_fingerprint: str | None = None, *,
                     db_path: str | None = None) -> dict | None:
-    """Validate arbitrary LLM batch lengths, never the local engine's fixed 20."""
+    """Validate arbitrary LLM batch lengths, never the local engine's fixed 20.
+
+    Any account with something to go on (local songs, listens or favorites) qualifies;
+    whatever the local library cannot cover is filled from online."""
     if not _account(user_guid) or not rec.llm_liked_enabled() or rec.llm_liked_size() == 0:
         return None
     path = _liked_path(user_guid)
@@ -438,12 +544,14 @@ def load_llm_bundle(user_guid: str, source_fingerprint: str | None = None, *,
         cached = _read_json(path)
         fingerprint = liked_config_fingerprint(source_fingerprint)
         try:
-            if len(_eligible_guids(db_path or rec.music_db_path(), user_guid)) < PLAYLIST_SIZE:
+            material = has_recommend_material(db_path or rec.music_db_path(), user_guid)
+            if not material:
                 if cached and cached.get("engine") == _LLM_ENGINE:
                     _unlink(path)
                 _unlink(_liked_state_path(user_guid))
                 return None
-            if _valid_batch(cached, user_guid, fingerprint, db_path or rec.music_db_path()):
+            if _valid_batch(cached, user_guid, fingerprint, db_path or rec.music_db_path(),
+                            material=material):
                 return cached
         except sqlite3.Error:
             # 瞬时库读失败（checkpoint/恢复窗口）：保留缓存，待库恢复后再校验。
@@ -485,12 +593,14 @@ def llm_build_due(user_guid: str, fingerprint: str, now: float, *, db_path: str 
     with _lock_for(path):
         cached = _read_json(path)
         try:
-            if len(_eligible_guids(db_path or rec.music_db_path(), user_guid)) < PLAYLIST_SIZE:
+            material = has_recommend_material(db_path or rec.music_db_path(), user_guid)
+            if not material:
                 if cached and cached.get("engine") == _LLM_ENGINE:
                     _unlink(path)
                 _unlink(_liked_state_path(user_guid))
                 return False
-            valid = _valid_batch(cached, user_guid, fingerprint, db_path or rec.music_db_path())
+            valid = _valid_batch(cached, user_guid, fingerprint, db_path or rec.music_db_path(),
+                                 material=material)
         except sqlite3.Error:
             # 瞬时库读失败：保留缓存，不触发重建，待库恢复后再校验。
             return False
@@ -567,92 +677,6 @@ def clear_llm_failure_state() -> int:
     return cleared
 
 
-def _candidate_line(candidate: dict) -> str:
-    return json.dumps(candidate, ensure_ascii=False)
-
-
-async def _live_lx_sources(client, permitted: list[str] | None) -> list[str]:
-    response = await client.get("/healthz", timeout=10.0)
-    payload = response.json() if response.status_code == 200 else {}
-    if not isinstance(payload, dict) or payload.get("ok") is False:
-        return []
-    configured = payload.get("sources") or []
-    caps = payload.get("capabilities") or {}
-    charts = payload.get("charts") or list(caps)
-    if not isinstance(caps, dict) or not isinstance(configured, list):
-        return []
-    return [source for source in configured if source in charts
-            and (permitted is None or source in permitted)
-            and isinstance(caps.get(source), dict) and caps[source].get("playback_available") is True]
-
-
-async def _fetch_new_candidates(musicbox_client, netease_enabled: bool,
-                                lx_client, lx_enabled: bool, lx_sources: list[str] | None,
-                                netease_client=None) -> list[dict]:
-    active_netease = netease_client if netease_client is not None else musicbox_client
-    candidates = []
-    if netease_enabled and active_netease is not None:
-        try:
-            candidates.extend(await rec.fetch_netease_recommend(
-                active_netease, "/api/v1/toplist", {"index": 1, "limit": 100}))
-        except Exception as error:
-            logger.warning("liked netease new-song fetch failed: %s", error)
-    if lx_enabled and lx_client is not None:
-        try:
-            sources = await _live_lx_sources(lx_client, lx_sources)
-        except Exception as error:
-            logger.warning("liked lx discovery failed: %s", error)
-            sources = []
-        for source in sources:
-            try:
-                response = await lx_client.get("/api/v1/public-playlists/categories",
-                                               params={"source": source, "kind": "chart"}, timeout=10.0)
-                payload = response.json() if response.status_code == 200 else {}
-                for board in payload.get("tags") or []:
-                    if not isinstance(board, dict) or "新歌" not in str(board.get("name") or ""):
-                        continue
-                    # Raw boards expose a display id (kg__8888) alongside the
-                    # actual bangid (8888); the tracks endpoint expects bangid.
-                    board_id = str(board.get("bangid") or board.get("id") or "").strip()
-                    board_id = board_id.removeprefix(f"{source}__")
-                    if not board_id:
-                        continue
-                    response = await lx_client.get(
-                        f"/api/v1/public-playlists/{quote(board_id, safe='')}/tracks",
-                        params={"source": source, "kind": "chart"}, timeout=30.0)
-                    payload = response.json() if response.status_code == 200 else {}
-                    for row in payload.get("data") or []:
-                        if not isinstance(row, dict):
-                            continue
-                        item = rec._lx_recommend_item(row)
-                        if item and item["id"].startswith(f"lx:{source}:"):
-                            candidates.append({**row, **item})
-            except Exception as error:
-                logger.warning("liked lx new-song fetch failed: %s", error)
-    out, ids, identities = [], set(), set()
-    for item in candidates:
-        if not isinstance(item, dict):
-            continue
-        identifier = str(item.get("id") or "")
-        key = rec.identity_key(str(item.get("title") or ""), str(item.get("artist") or ""))
-        if (not identifier or not str(item.get("title") or "").strip() or identifier in ids
-                or (key != ("", "") and key in identities)):
-            continue
-        ids.add(identifier)
-        identities.add(key)
-        out.append(dict(item, id=identifier))
-    return out[:300]
-
-
-def _selected_ids(payload: object) -> dict[str, list[str]]:
-    def values(items):
-        return [item if isinstance(item, str) else str(item.get("id") or item.get("candidateId") or "")
-                for item in items if isinstance(item, (str, dict))]
-    if isinstance(payload, dict):
-        return {segment: values(items) for segment, items in payload.items() if isinstance(items, list)}
-    return {"all": values(payload)} if isinstance(payload, list) else {}
-
-
 async def _await_value(value):
     return await value if inspect.isawaitable(value) else value
 
@@ -660,6 +684,210 @@ async def _await_value(value):
 def _local_track(row: dict) -> dict:
     # coverId 沿用 build_local_track 的 album_ 前缀形态（官方惯例）
     return {**rec.build_local_track(row), "genres": list(row["features"]["genre"])}
+
+
+def _parse_selection(payload: object, local_ids: dict[str, dict], *, online_cap: int) -> dict:
+    """宽松解析模型输出：认识的本地编号才收，线上推荐只要有歌名；其余一律当没给。"""
+    def _ids(items) -> list[str]:
+        out: list[str] = []
+        for item in items if isinstance(items, list) else []:
+            identifier = (item if isinstance(item, str)
+                          else str(item.get("id") or "") if isinstance(item, dict) else "").strip()
+            if identifier in local_ids and identifier not in out:
+                out.append(identifier)
+        return out
+
+    result: dict = {"preference": [], "explore": [], "online": []}
+    if isinstance(payload, list):
+        result["preference"] = _ids(payload)  # 只回了编号数组：全部当作偏好
+        return result
+    if not isinstance(payload, dict):
+        return result
+    result["preference"] = _ids(payload.get("preference"))
+    result["explore"] = [identifier for identifier in _ids(payload.get("explore"))
+                         if identifier not in result["preference"]]
+    for item in payload.get("online") if isinstance(payload.get("online"), list) else []:
+        if not isinstance(item, dict) or len(result["online"]) >= online_cap:
+            continue
+        title = str(item.get("title") or "").strip()
+        if title:
+            result["online"].append({
+                "title": title[:200], "artist": str(item.get("artist") or "").strip()[:200],
+                "reason": re.sub(r"[\x00-\x1f\x7f]+", " ", str(item.get("reason") or "")).strip()[:80],
+            })
+    return result
+
+
+def _online_cache_path(user_guid: str) -> str:
+    return _liked_path(user_guid) + ".online"
+
+
+def _cache_key(title: str, artist: str) -> str:
+    return f"{_squash(title)}\x1f{str(artist or '').casefold()}"
+
+
+def _load_online_cache(path: str) -> dict[str, dict]:
+    payload = _read_json(path)
+    entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    now = time.time()
+    out: dict[str, dict] = {}
+    for key, entry in entries.items():
+        try:
+            fresh = isinstance(entry, dict) and isinstance(entry.get("item"), dict) and (
+                0 <= now - float(entry.get("at") or 0) < ONLINE_CACHE_SECONDS)
+        except (TypeError, ValueError):
+            fresh = False
+        if fresh:
+            out[str(key)] = entry
+    return out
+
+
+def _save_online_cache(path: str, entries: dict[str, dict]) -> None:
+    def newest(pair) -> float:
+        try:
+            return float(pair[1].get("at") or 0)
+        except (AttributeError, TypeError, ValueError):
+            return 0.0
+    keep = sorted(entries.items(), key=newest, reverse=True)[:ONLINE_CACHE_LIMIT]
+    rec._atomic_write_json(path, {"entries": dict(keep)})
+
+
+def _pick_result(items: list[dict], title: str, artist: str) -> dict | None:
+    """搜索结果里挑出这首歌：歌名必须一致，歌手要对得上。精确歌名优先，其次带后缀的版本。"""
+    want = _squash(title)
+
+    def rank(item: dict) -> tuple:
+        got = _squash(item.get("title") or item.get("name") or "")
+        exact = got == want
+        variant = (got.startswith(want) and len(got) > len(want)
+                   and got[len(want)] in "(（-—[【")
+        return (exact or variant, exact, _same_artist(item.get("artist") or "", artist),
+                rec._match_score(item, title, artist))
+
+    for item in sorted((item for item in items if isinstance(item, dict)), key=rank, reverse=True):
+        matched = rank(item)
+        if matched[0] and matched[2]:
+            return item
+    return None
+
+
+async def _search_source(keyword: str, source: str, netease_client, netease_enabled: bool,
+                         lx_client, lx_enabled: bool, lx_sources: list[str] | None) -> list[dict]:
+    """一次只问一个源（沿用 recommend 的搜索与归一化），不并发打到各音源。"""
+    if source == "netease":
+        return await rec._search_keyword(keyword, None, netease_client, bool(netease_enabled),
+                                         None, False, None, netease_client)
+    return await rec._search_keyword(keyword, None, None, False, lx_client, bool(lx_enabled),
+                                     lx_sources, None)
+
+
+async def _resolve_online(
+    proposals: list[dict], need: int, *, user_guid: str, netease_client, netease_enabled: bool,
+    lx_client, lx_enabled: bool, lx_sources: list[str] | None, build_track, verify_playable,
+    allowed, owned: _OwnedSongs, current,
+) -> list[dict]:
+    """把模型凭自身知识给出的歌，逐首搜成可播的在线 Track。
+
+    - 严格串行；相邻两次上游请求（搜索、可播校验）至少间隔 ONLINE_SEARCH_INTERVAL_S，
+      节流是进程级的，多个账号排队构建也不会叠成突发请求。
+    - 补够即停；连续 ONLINE_MAX_CONSECUTIVE_MISSES 首搜不到（多半是被限流）即停；
+      总时长不超过 ONLINE_RESOLVE_BUDGET_S，尝试次数不超过 online_attempt_cap(need)。
+    - 只搜网易云与洛雪；同一账号 12 小时内搜过的歌复用结果。
+    - 歌名与歌手都要对得上，曲库里已有的歌不补，入列前做可播校验。
+    """
+    resolved: list[dict] = []
+    # 与 build_llm_bundle.allowed 同一口径：音源启用，且有客户端或调用方自带可播校验
+    sources = [source for source, enabled, client in (
+        ("netease", netease_enabled, netease_client), ("lx", lx_enabled, lx_client))
+        if enabled and (client is not None or verify_playable is not None)]
+    if need <= 0 or not proposals or not sources:
+        return resolved
+    interval = ONLINE_SEARCH_INTERVAL_S
+    budget = ONLINE_RESOLVE_BUDGET_S
+    cap = online_attempt_cap(need)
+    cache_path = _online_cache_path(user_guid)
+    cache = _load_online_cache(cache_path)
+    cache_changed = False
+    started = time.monotonic()
+    attempted = misses = 0
+    seen: set[str] = set()
+
+    def register_miss() -> bool:
+        """记一次落空；连续落空到了上限就返回 True，调用方据此收工。"""
+        nonlocal misses
+        misses += 1
+        return misses >= ONLINE_MAX_CONSECUTIVE_MISSES
+
+    for proposal in proposals:
+        if len(resolved) >= need or not current() or time.monotonic() - started >= budget:
+            break
+        title = str(proposal.get("title") or "").strip()
+        artist = str(proposal.get("artist") or "").strip()
+        key = _cache_key(title, artist)
+        if not title or key in seen or owned(title, artist):
+            continue  # 曲库里已有的歌不补
+        seen.add(key)
+        cached = cache.get(key)
+        item = cached["item"] if cached is not None else None
+        if cached is None:
+            if attempted >= cap:
+                break
+            keyword = f"{artist} {title}".strip()
+            for index, source in enumerate(sources):
+                await _pace(interval)
+                items = await _search_source(keyword, source, netease_client, netease_enabled,
+                                             lx_client, lx_enabled, lx_sources) or []
+                item = _pick_result(items, title, artist)
+                # 第一个源有结果但对不上歌名就不再问第二个源：多半是这首歌搜不到
+                if item is not None or (index == 0 and items):
+                    break
+            attempted += 1
+            if item is None:
+                if register_miss():
+                    break
+                continue
+        try:
+            built = await _await_value(build_track(dict(item)))
+        except Exception as error:  # 单首构建失败只跳过这一首
+            logger.info("[llm] liked_online_build_failed user=%s title=%s exc=%s",
+                        user_guid, title, type(error).__name__)
+            built = None
+        track = {**item, **built} if isinstance(built, dict) else {}
+        if (not str(track.get("guid") or "").startswith("online:") or not allowed(track)
+                or not str(track.get("title") or "").strip()
+                or owned(track.get("title") or "", track.get("artist") or "")):
+            if register_miss():
+                break
+            continue
+        # 搜索结果记下来：之后 12 小时内再遇到这首歌就不用再搜（可播校验每次照做）
+        if cached is None:
+            cache[key] = {"at": time.time(), "item": item}
+            cache_changed = True
+        # 可播校验同样是一次上游请求，照样过节流
+        await _pace(interval)
+        if verify_playable is not None:
+            playable = bool(await _await_value(verify_playable(track)))
+        else:
+            playable = bool(await rec.verify_track_playable(track, None, netease_client, lx_client))
+        if not playable or not current():
+            if register_miss():
+                break
+            continue
+        if not allowed(track):  # 校验期间音源可能被停用
+            continue
+        misses = 0
+        resolved.append({**track, "recommendDimension": "new",
+                         "recommendReason": proposal.get("reason") or _ONLINE_REASON})
+    if cache_changed and current():
+        _save_online_cache(cache_path, cache)
+    logger.info(
+        "[llm] liked_online_done user=%s found=%d attempted=%d misses=%d elapsed_ms=%d",
+        user_guid, len(resolved), attempted, misses,
+        max(0, int((time.monotonic() - started) * 1000)),
+    )
+    return resolved
 
 
 async def build_llm_bundle(
@@ -671,8 +899,11 @@ async def build_llm_bundle(
     online_favorites=None, online_history: list[dict] | None = None,
     netease_client=None,
 ) -> dict:
-    active_netease = netease_client if netease_client is not None else musicbox_client
     """Build privately, then publish under the account lock without an intervening await.
+
+    Local songs come first and fill as many slots as the library can cover; the model
+    proposes online songs for the rest from its own knowledge, and those are searched
+    one at a time under the process-wide throttle (_resolve_online).
 
     publication_guard() synchronously checks the app's captured generation epoch/task.
     get_source_fingerprint() returns the live source fingerprint synchronously.
@@ -680,6 +911,7 @@ async def build_llm_bundle(
     online_favorites(user_guid) may be sync or async. No app globals are imported.
     Internal generation/tokens also reject invalidated and overlapping builders.
     """
+    active_netease = netease_client if netease_client is not None else musicbox_client
     empty = rec.empty_daily_bundle(user_guid, "liked")
     target = rec.llm_liked_size()
     if not _account(user_guid) or not rec.llm_liked_enabled() or target == 0:
@@ -717,9 +949,6 @@ async def build_llm_bundle(
                     _unlink(path)
                 _unlink(_liked_state_path(user_guid))
 
-    if len(eligible) < PLAYLIST_SIZE:
-        discard_ineligible()
-        return empty
     history = rec.seeds_from_online_history(user_guid) if online_history is None else online_history
     favorites = []
     if online_favorites is not None:
@@ -732,27 +961,100 @@ async def build_llm_bundle(
         if isinstance(item, dict):
             track = item.get("track") if isinstance(item.get("track"), dict) else item
             seeds.extend([dict(track, playedAt=time.time())] * 3)
-    profile = build_profile(rows, seeds, time.time())
+    now = time.time()
+    profile = build_profile(rows, seeds, now)
+    if not eligible and not any(profile.values()):
+        # 曲库里没有可推荐的歌，也没有任何收听/收藏记录：无从判断口味，不调用模型
+        discard_ineligible()
+        return empty
     generation = uuid4().hex
     ranked = sorted(eligible.values(), key=lambda row: (
-        score_track(row, profile, user_guid, generation, time.time()), row["guid"]), reverse=True)
+        score_track(row, profile, user_guid, generation, now), row["guid"]), reverse=True)
     explore = sorted(eligible.values(), key=lambda row: (
-        not bool(row["last_played_at"]), _age_days(row["last_played_at"], time.time()),
-        -score_track(row, profile, user_guid, generation, time.time()), row["guid"]), reverse=True)
+        not bool(row["last_played_at"]), _age_days(row["last_played_at"], now),
+        -score_track(row, profile, user_guid, generation, now), row["guid"]), reverse=True)
+    # 本地候选每首只列一次：按口味打分取前若干，再补上少听的歌；编号从 L1 起，省 token
     pool_size = min(300, max(60, target * 3))
-    groups = {"preference": [f"local:{row['guid']}" for row in ranked[:pool_size]],
-              "explore": [f"local:{row['guid']}" for row in explore[:pool_size]], "new": []}
-    pool_ids = set(groups["preference"]) | set(groups["explore"])
-    candidate_map = {f"local:{row['guid']}": _local_track(row) for row in ranked
-                     if f"local:{row['guid']}" in pool_ids}
-    excluded_keys = {rec.identity_key(row["title"], row["artist"]) for row in rows}
-    excluded_ids, favorite_keys = rec.collect_exclude_sets(favorites)
-    excluded_keys.update(favorite_keys)
+    pool = list(ranked[:pool_size])
+    pooled = {row["guid"] for row in pool}
+    for row in explore:
+        if len(pool) >= pool_size + target:
+            break
+        if row["guid"] not in pooled:
+            pool.append(row)
+            pooled.add(row["guid"])
+    local_ids = {f"L{index}": row for index, row in enumerate(pool, 1)}
+    ranked_ids = list(local_ids)
+    explore_rank = {row["guid"]: index for index, row in enumerate(explore)}
+    explore_ids = sorted(local_ids, key=lambda identifier: explore_rank.get(
+        local_ids[identifier]["guid"], len(explore)))
+    local_total = min(len(pool), target)
+    explore_quota = local_total // 5
+    preference_quota = local_total - explore_quota
+    online_need = target - local_total
+    proposals_cap = online_attempt_cap(online_need)
+    owned = _OwnedSongs()
+    for row in rows:
+        owned.add(row["title"], row["artist"])
+    owned_lines: list[str] = []
+    for item in favorites:
+        if isinstance(item, dict):
+            title, artist = rec._item_title_artist(item)
+            owned.add(title, artist)
+            owned_lines.append(f"《{title}》 - {artist or '未知'}")
+    for row in sorted(rows, key=lambda row: -int(row.get("play_count") or 0)):
+        owned_lines.append(f"《{row['title']}》 - {row['artist'] or '未知'}")
+    # 已有的歌可能很多：只带前面这些（收藏在前、常听的在后），免得提示词过长
+    owned_block = "\n".join(list(dict.fromkeys(owned_lines))[:120]) or "（无）"
+    recent_lines: list[str] = []
+    for seed in sorted(seeds, key=lambda seed: int(seed.get("playedAt") or 0), reverse=True):
+        line = f"《{seed.get('title') or ''}》 - {seed.get('artist') or '未知'}"
+        if seed.get("title") and line not in recent_lines:
+            recent_lines.append(line)
+    instruction, _ = llm_prompts.liked_instruction(target, online_need)
+    prompt = instruction + "\n\n"
+    prompt += f"【线上补足要求】\n本地候选只能覆盖 {local_total} 首，本次需要线上补足 {online_need} 首。"
+    if online_need > 0:
+        prompt += (f"请凭你自己的音乐知识给出最多 {proposals_cap} 首备选：按用户的歌手、曲风、年代、语种等口味挑选，"
+                   "优先选知名、网上容易搜到发行版的歌，不要与本地候选、曲库里已有的歌重复。\n")
+    else:
+        prompt += "不需要线上推荐，online 返回空数组。\n"
+    prompt += f"【口味画像】{json.dumps(profile, ensure_ascii=False)[:6000]}\n"
+    prompt += f"【曲库里已有的歌】\n{owned_block}\n"
+    prompt += "【最近常听】\n" + ("\n".join(recent_lines[:30]) if recent_lines else "（无）") + "\n"
+    prompt += "【本地候选】每行一首：\n" + "\n".join(json.dumps({
+        "id": identifier, "title": row["title"], "artist": row["artist"],
+        "genre": "/".join(row["features"]["genre"]), "year": row.get("year") or "",
+        "plays": int(row.get("play_count") or 0),
+    }, ensure_ascii=False) for identifier, row in local_ids.items()) + "\n"
+    prompt += ('【输出格式】只输出一个 JSON 对象：{"preference":[候选编号,...],"explore":[候选编号,...],'
+               '"online":[{"title":"歌名","artist":"歌手","reason":"推荐理由"}]}。'
+               f"preference 与 explore 都从候选编号里选、不重复，合计不超过 {local_total} 首"
+               f"（preference 约 {preference_quota} 首，explore 约 {explore_quota} 首留给少听的本地歌）。")
+    started = time.monotonic()
+    logger.info(
+        "[llm] liked_build_start user=%s target=%d local=%d online_need=%d pref=%d explore=%d prompt_chars=%d",
+        user_guid, target, local_total, online_need, preference_quota, explore_quota, len(prompt),
+    )
     try:
-        items = await _fetch_new_candidates(active_netease, netease_enabled, lx_client, lx_enabled, lx_sources)
+        selections = _parse_selection(
+            await rec.call_llm_json(llm_http, prompt), local_ids, online_cap=proposals_cap)
     except Exception as error:
-        logger.warning("liked new candidates unavailable: %s", error)
-        items = []
+        reason = getattr(error, "reason", type(error).__name__)
+        code = getattr(error, "code", "")
+        elapsed_ms = int(getattr(error, "elapsed_ms", 0) or max(0, int((time.monotonic() - started) * 1000)))
+        detail = rec._redact_text(getattr(error, "detail", str(error)), 240)
+        logger.warning(
+            "[llm] liked_model_failed user=%s reason=%s code=%s elapsed_ms=%d detail=%s; using local fallback",
+            user_guid, reason, code or "-", elapsed_ms, detail or "-",
+        )
+        selections = {"preference": [], "explore": [], "online": []}
+    model_ok = any(selections.values())
+    if model_ok:
+        logger.info(
+            "[llm] liked_model_ok user=%s selected_pref=%d selected_explore=%d online=%d",
+            user_guid, len(selections["preference"]), len(selections["explore"]), len(selections["online"]),
+        )
 
     def allowed(track: dict) -> bool:
         guid = str(track.get("guid") or "")
@@ -770,121 +1072,59 @@ async def build_llm_bundle(
             return False  # Never use musicdl or arbitrary external identifiers.
         return bool(enabled and (source_enabled is None or source_enabled(track) is True))
 
-    online_ids, online_keys = set(), set()
-    for item in items:
-        if not current():
-            return empty
-        try:
-            identifier = str(item.get("id") or "")
-            if not identifier.startswith(("netease:", "lx:")):
-                continue
-            key = rec.identity_key(str(item.get("title") or ""), str(item.get("artist") or ""))
-            if (not str(item.get("title") or "").strip() or f"online:{identifier}" in excluded_ids
-                    or key in excluded_keys or identifier in online_ids or key in online_keys):
-                continue
-            built = await _await_value(build_track(dict(item)))
-            if not isinstance(built, dict) or built.get("guid") != f"online:{identifier}":
-                continue
-            track = {**item, **built}
-            built_key = rec.identity_key(str(track.get("title") or ""), str(track.get("artist") or ""))
-            if (not str(track.get("title") or "").strip() or built_key in excluded_keys
-                    or built_key in online_keys or not allowed(track)):
-                continue
-            playable = (await _await_value(verify_playable(track)) if verify_playable is not None
-                        else await rec.verify_track_playable(track, None, active_netease, lx_client))
-            if not playable:
-                continue
-            online_ids.add(identifier)
-            online_keys.update((key, built_key))
-            candidate_id = f"new:{identifier}"
-            candidate_map[candidate_id] = track
-            groups["new"].append(candidate_id)
-        except Exception as error:
-            logger.debug("liked candidate rejected: %s", error)
+    online_tracks: list[dict] = []
     if not current():
         return empty
-    quotas = {"preference": target - 2 * (target // 5), "new": target // 5, "explore": target // 5}
-    prompt = ("你是音乐推荐引擎。仅从真实候选中按用户偏好排序选歌，不得编造 ID。"
-              f"目标 {target} 首；软配额 {json.dumps(quotas)}，缺额由其他分组补足。\n"
-              f"用户偏好={json.dumps(profile, ensure_ascii=False)[:6000]}\n")
-    for segment, identifiers in groups.items():
-        prompt += f"{segment}候选（JSON行）：\n" + "\n".join(_candidate_line({
-            "id": identifier, "title": candidate_map[identifier].get("title", ""),
-            "artist": candidate_map[identifier].get("artist", ""), "segment": segment,
-        }) for identifier in identifiers) + "\n"
-    prompt += '返回 JSON {"preference":[候选id],"new":[候选id],"explore":[候选id]}。'
-    started = time.monotonic()
-    logger.info(
-        "[llm] liked_build_start user=%s target=%d pref=%d explore=%d new=%d prompt_chars=%d",
-        user_guid, target, len(groups["preference"]), len(groups["explore"]), len(groups["new"]), len(prompt),
-    )
     try:
-        selections = _selected_ids(await rec.call_llm_json(llm_http, prompt))
+        online_tracks = await _resolve_online(
+            selections["online"], online_need, user_guid=user_guid, netease_client=active_netease,
+            netease_enabled=netease_enabled, lx_client=lx_client, lx_enabled=lx_enabled,
+            lx_sources=lx_sources, build_track=build_track, verify_playable=verify_playable,
+            allowed=allowed, owned=owned, current=current)
     except Exception as error:
-        reason = getattr(error, "reason", type(error).__name__)
-        code = getattr(error, "code", "")
-        elapsed_ms = int(getattr(error, "elapsed_ms", 0) or max(0, int((time.monotonic() - started) * 1000)))
-        detail = rec._redact_text(getattr(error, "detail", str(error)), 240)
-        logger.warning(
-            "[llm] liked_model_failed user=%s reason=%s code=%s elapsed_ms=%d detail=%s; using local fallback",
-            user_guid, reason, code or "-", elapsed_ms, detail or "-",
-        )
-        selections = {}
-    model_ok = any(identifier in groups[segment] for segment in groups
-                   for identifier in selections.get(segment, selections.get("all", [])))
-    if model_ok:
-        logger.info(
-            "[llm] liked_model_ok user=%s selected_pref=%d selected_new=%d selected_explore=%d",
-            user_guid,
-            len(selections.get("preference", [])),
-            len(selections.get("new", [])),
-            len(selections.get("explore", [])),
-        )
-    if not model_ok:
-        groups["new"] = []
+        logger.warning("[llm] liked_online_failed user=%s exc=%s", user_guid, type(error).__name__)
+        online_tracks = []
     # All asynchronous work is over. Re-read current metadata, favorites and deletion flags.
     try:
         fresh = read_library(db_path, user_guid)
         fresh_rows = {row["guid"]: row for row in fresh if row["valid"] and not row["favorite"] and row["guid"]}
     except (sqlite3.Error, ValueError):
         fresh_rows = {}
-    if len(fresh_rows) < PLAYLIST_SIZE:
-        discard_ineligible()
-        return empty
-    fresh_keys = {rec.identity_key(row["title"], row["artist"]) for row in fresh}
-    tracks, used, used_keys = [], set(), set()
-    reasons = {"preference": "根据你的常听口味筛选", "new": "符合口味的新歌联动", "explore": "拓展你的听歌边界"}
+    tracks, used_keys = [], set()
 
-    def take(segment: str, count: int) -> None:
-        requested = selections.get(segment, selections.get("all", [])) if model_ok else []
-        order = list(dict.fromkeys([identifier for identifier in requested if identifier in groups[segment]]
-                                   + groups[segment]))
+    def take_local(identifiers: list[str], quota: int, dimension: str) -> int:
         added = 0
-        for identifier in order:
-            if added >= count or len(tracks) >= target:
+        for identifier in identifiers:
+            if added >= quota:
                 break
-            track = candidate_map[identifier]
-            if identifier.startswith("local:"):
-                row = fresh_rows.get(identifier[len("local:"):])
-                if row is None:
-                    continue
-                track = _local_track(row)
-            elif not allowed(track):
+            row = fresh_rows.get(local_ids[identifier]["guid"]) if identifier in local_ids else None
+            if row is None:
                 continue
-            guid = str(track.get("guid") or "")
-            key = rec.identity_key(str(track.get("title") or ""), str(track.get("artist") or ""))
-            if (guid in used or (key != ("", "") and key in used_keys)
-                    or (identifier.startswith("new:") and key in fresh_keys)):
+            key = rec.identity_key(row["title"], row["artist"])
+            if key in used_keys:
                 continue
-            tracks.append({**track, "recommendDimension": segment, "recommendReason": reasons[segment]})
-            used.add(guid)
             used_keys.add(key)
+            tracks.append({**_local_track(row), "recommendDimension": dimension,
+                           "recommendReason": _ONLINE_REASONS[dimension]})
             added += 1
+        return added
 
-    for segment, quota in quotas.items():
-        take(segment, quota)
-    for segment in ("preference", "explore", "new"):
-        take(segment, target - len(tracks))
+    # 1) 模型点名的本地歌；2) 名额没填满的按口味打分顺序补——本地优先，本地能给的名额都给本地
+    preference = take_local(selections["preference"], preference_quota, "preference")
+    explore_taken = take_local(selections["explore"], explore_quota, "explore")
+    preference += take_local(ranked_ids, preference_quota - preference, "preference")
+    explore_taken += take_local(explore_ids, explore_quota - explore_taken, "explore")
+    preference += take_local(ranked_ids, local_total - preference - explore_taken, "preference")
+    # 3) 本地覆盖不了的名额给线上补到的歌
+    for track in online_tracks:
+        if len(tracks) >= target:
+            break
+        key = rec.identity_key(str(track.get("title") or ""), str(track.get("artist") or ""))
+        if key != ("", "") and key in used_keys:
+            continue
+        if key != ("", ""):
+            used_keys.add(key)
+        tracks.append(track)
     if not tracks:
         return empty
     published = time.time()
@@ -904,7 +1144,9 @@ async def build_llm_bundle(
             return empty
         _unlink(_liked_state_path(user_guid))
     logger.info(
-        "[llm] liked_build_done user=%s model_ok=%s tracks=%d elapsed_ms=%d",
-        user_guid, model_ok, len(tracks), max(0, int((time.monotonic() - started) * 1000)),
+        "[llm] liked_build_done user=%s model_ok=%s tracks=%d online=%d elapsed_ms=%d",
+        user_guid, model_ok, len(tracks),
+        sum(1 for track in tracks if str(track.get("guid") or "").startswith("online:")),
+        max(0, int((time.monotonic() - started) * 1000)),
     )
     return bundle

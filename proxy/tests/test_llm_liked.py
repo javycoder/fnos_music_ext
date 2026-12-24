@@ -15,7 +15,6 @@ from proxy import localrecommend as lr
 from proxy import recommend as rec
 from proxy.tests.test_recommend import _make_local_db
 
-
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     db = tmp_path / "music.db"
@@ -32,28 +31,38 @@ def setup(tmp_path, monkeypatch):
     }.items():
         monkeypatch.setenv(key, value)
     for key in ("FNMUSIC_MUSICDL_ENABLED", "FNMUSIC_NETEASE_ENABLED", "FNMUSIC_LX_ENABLED",
-                "FNMUSIC_ONLINE_SOURCES", "LX_SOURCES"):
+                "FNMUSIC_ONLINE_SOURCES", "LX_SOURCES", "FNMUSIC_LLM_LIKED_PROMPT_ENABLED",
+                "FNMUSIC_LLM_LIKED_PROMPT"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(lr, "_BUILD_TOKENS", {})
     monkeypatch.setattr(lr, "_GENERATION", 0)
+    # 节流默认 1.5 秒；测试里缩短，并清掉上一个用例留下的下一个可用时刻
+    monkeypatch.setattr(lr, "ONLINE_SEARCH_INTERVAL_S", 0.02)
+    monkeypatch.setattr(lr, "_PACER_NEXT_AT", 0.0)
     clock = [100000.0]
     monkeypatch.setattr(lr.time, "time", lambda: clock[0])
 
     async def model(client, prompt):
-        groups = prompt_groups(prompt)
-        return {segment: list(reversed(ids)) for segment, ids in groups.items()}
+        ids = prompt_ids(prompt)
+        cut = len(ids) - max(1, len(ids) // 5)
+        return {"preference": list(reversed(ids[:cut])), "explore": list(reversed(ids[cut:]))}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     return db, clock
 
 
-def prompt_groups(prompt):
-    groups = {"preference": [], "new": [], "explore": []}
-    for line in prompt.splitlines():
-        if line.startswith('{"id":'):
-            candidate = json.loads(line)
-            groups[candidate["segment"]].append(candidate["id"])
-    return groups
+def prompt_candidates(prompt):
+    """【本地候选】段的 JSON 行，按出现顺序。"""
+    lines = []
+    for line in prompt.split("【本地候选】")[1].splitlines()[1:]:
+        if not line.startswith('{"id":'):
+            break
+        lines.append(json.loads(line))
+    return lines
+
+
+def prompt_ids(prompt):
+    return [candidate["id"] for candidate in prompt_candidates(prompt)]
 
 
 def edit(db, sql, parameters=()):
@@ -70,18 +79,39 @@ async def build(setup, **kwargs):
     return await lr.build_llm_bundle("u1", str(db), None, online, **kwargs)
 
 
-def inject_items(monkeypatch, count=30, extra=None):
-    items = [{"id": f"netease:{i}", "source": "netease", "title": f"New {i}",
-              "artist": f"Singer {i}", "cover_url": f"https://cover.invalid/{i}",
-              "duration_s": 213.5, "ext": "flac", "needs_vip": True}
-             for i in range(count)]
-    items.extend(extra or [])
+def shrink_library(db, available):
+    edit(db, "UPDATE track SET is_admin_deleted = 1 WHERE id > ?", (available,))
 
-    async def fetch(*args):
-        return items
 
-    monkeypatch.setattr(lr, "_fetch_new_candidates", fetch)
-    return items
+def record_history(*tracks):
+    """给账号 u1 落盘线上收听记录：是否无从判断口味、发布校验读的都是这份文件。"""
+    for index, (title, artist) in enumerate(tracks):
+        rec.record_online_play("u1", f"online:netease:h{index}", {"title": title, "artist": artist})
+
+
+def stub_search(monkeypatch, catalog, calls=None):
+    """替换线上搜索：catalog 是「歌名」→ 搜索结果；带 calls 时记录每次上游请求的时刻。"""
+    loop = asyncio.get_running_loop()
+
+    async def search(keyword, source, *args):
+        if calls is not None:
+            calls.append((keyword, source, loop.time()))
+        title = next((name for name in catalog if keyword.endswith(" " + name)), "")
+        return [dict(item) for item in catalog.get(title, [])]
+
+    monkeypatch.setattr(lr, "_search_source", search)
+    return search
+
+
+def proposal(number):
+    return {"title": f"Song {number}", "artist": f"Artist {number}", "reason": f"理由 {number}"}
+
+
+def hit(number, source="netease"):
+    """搜索结果条目，id 形态与真实音源一致：网易 netease:<id>，洛雪 lx:<平台>:<id>。"""
+    identifier = f"lx:kw:{number}" if source == "lx" else f"netease:{number}"
+    return {"id": identifier, "source": source, "title": f"Song {number}", "artist": f"Artist {number}",
+            "cover_url": f"https://cover.invalid/{number}", "duration_s": 213.5, "ext": "flac"}
 
 
 @pytest.mark.asyncio
@@ -99,87 +129,237 @@ async def test_sizes_and_reader_roundtrip(setup, monkeypatch, size):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [1, 7, 20, 100])
-@pytest.mark.parametrize("available", [19, 20])
-async def test_threshold_is_independent_of_target(setup, monkeypatch, size, available):
-    monkeypatch.setenv("FNMUSIC_LIKED_SIZE", str(size))
-    edit(setup[0], "UPDATE track SET is_admin_deleted = 1 WHERE id > ?", (available,))
+@pytest.mark.parametrize("available", [1, 3, 19, 20])
+async def test_no_library_threshold_local_songs_come_first(setup, monkeypatch, available):
+    """本地不够 20 首也生成：没开线上音源时歌单就是这些本地歌，模型照常调用。"""
+    shrink_library(setup[0], available)
     calls = []
 
-    async def model(*args):
-        calls.append(True)
-        return None
+    async def model(client, prompt):
+        calls.append(prompt)
+        return {"preference": list(reversed(prompt_ids(prompt))), "explore": [], "online": []}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     result = await build(setup)
-    assert len(result["tracks"]) == (min(size, available) if available >= 20 else 0)
-    assert bool(calls) == (available >= 20)
+    assert len(result["tracks"]) == available
+    assert all(track["guid"].startswith("lt") for track in result["tracks"])
+    assert len(calls) == 1
+    assert f"本次需要线上补足 {20 - available} 首" in calls[0]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key,value", [
-    ("FNMUSIC_LLM_LIKED_ENABLED", "false"),
-    ("FNMUSIC_LLM_API_KEY", ""), ("FNMUSIC_LLM_BASE_URL", ""),
-])
-async def test_explicit_gate_never_calls_model(setup, monkeypatch, key, value):
-    monkeypatch.setenv(key, value)
-
-    async def forbidden(*args):
-        pytest.fail("disabled LLM called")
-
-    monkeypatch.setattr(rec, "call_llm_json", forbidden)
-    assert not (await build(setup))["tracks"]
-    local = await lr.get_bundle("u1", str(setup[0]))
-    assert len(local["tracks"]) == 20
-    assert not local.get("configFingerprint")
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("size", [5, 7, 20, 21, 100])
-async def test_soft_floor_quotas_and_real_model_choices(setup, monkeypatch, size):
-    monkeypatch.setenv("FNMUSIC_LIKED_SIZE", str(size))
-    inject_items(monkeypatch)
+async def test_local_sufficient_playlist_is_all_local_and_candidates_listed_once(setup, monkeypatch):
     prompts = []
 
     async def model(client, prompt):
-        groups = prompt_groups(prompt)
-        prompts.append(groups)
-        # Specific alternatives late in the pool must actually win, not just reorder a fixed set.
-        return {"preference": groups["preference"][-(size * 3 // 5):],
-                "new": groups["new"][-(size // 5):],
-                "explore": [i for i in groups["explore"]
-                            if i not in groups["preference"][-(size * 3 // 5):]]}
+        prompts.append(prompt)
+        ids = prompt_ids(prompt)
+        # 点名排在候选末尾的歌：模型的取舍必须真的生效，而不是只把固定名单重新排序
+        return {"preference": ids[-16:], "explore": ids[:4], "online": [proposal(1)]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
+    searches = []
+    stub_search(monkeypatch, {"Song 1": [hit(1)]}, searches)
     result = await build(setup, netease_enabled=True, verify_playable=lambda track: True)
+    assert len(prompts[0].split("【本地候选】")[1].splitlines()) >= 61
+    ids = prompt_ids(prompts[0])
+    assert len(ids) == len(set(ids))
+    assert "本次需要线上补足 0 首" in prompts[0] and "不需要线上推荐" in prompts[0]
     dimensions = Counter(track["recommendDimension"] for track in result["tracks"])
-    assert len(result["tracks"]) == size
-    assert dimensions["new"] == size // 5
-    assert dimensions["explore"] == size // 5
-    assert dimensions["preference"] == size - 2 * (size // 5)
-    assert len(prompts[0]["preference"]) > size * 3 // 5
-    wanted = prompts[0]["preference"][-(size * 3 // 5):]
-    assert [track["guid"] for track in result["tracks"][:size * 3 // 5]] == [i[6:] for i in wanted]
-    for track in result["tracks"]:
-        if track["guid"].startswith("online:"):
-            assert track["cover_url"].startswith("https://cover.invalid/")
-            assert track["duration_s"] == 213.5
-            assert track["needs_vip"] is True
+    assert dimensions == {"preference": 16, "explore": 4}
+    assert len(result["tracks"]) == len({track["guid"] for track in result["tracks"]}) == 20
+    assert all(track["guid"].startswith("lt") for track in result["tracks"])
+    assert searches == []  # 本地够数就不去网上搜
 
 
 @pytest.mark.asyncio
-async def test_new_shortfall_backfills_without_duplicates(setup, monkeypatch):
-    inject_items(monkeypatch, count=1)
-    result = await build(setup, netease_enabled=True, verify_playable=lambda track: True)
-    assert len(result["tracks"]) == 20
-    assert Counter(t["recommendDimension"] for t in result["tracks"])["new"] == 1
-    assert len({t["guid"] for t in result["tracks"]}) == 20
+async def test_online_fill_is_serial_paced_cached_and_local_first(setup, monkeypatch):
+    shrink_library(setup[0], 3)
+    catalog = {"Song 1": [hit(1)], "Song 2": [hit(2, "lx")], "Song 3": [hit(3)], "Song 4": [hit(4)]}
+    seen = []
+
+    async def model(client, prompt):
+        seen.append(prompt)
+        return {"preference": prompt_ids(prompt), "explore": [], "online": [proposal(n) for n in range(1, 6)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+    calls = []
+    stub_search(monkeypatch, catalog, calls)
+    verified = []
+
+    def verify(track):
+        verified.append((track["guid"], asyncio.get_running_loop().time()))
+        return track["guid"] != "online:netease:4"
+
+    result = await lr.build_llm_bundle(
+        "u1", str(setup[0]), None, online, netease_enabled=True, lx_enabled=True,
+        verify_playable=verify)
+    stamps = sorted([stamp for _, _, stamp in calls] + [stamp for _, stamp in verified])
+    assert all(later - earlier >= 0.02 - 1e-6 for earlier, later in zip(stamps, stamps[1:]))
+    guids = [track["guid"] for track in result["tracks"]]
+    assert guids[:3] == [guid for guid in guids[:3] if guid.startswith("lt")] and len(guids) == 6
+    assert Counter(guid for guid, _ in verified) == {
+        "online:netease:1": 1, "online:lx:kw:2": 1, "online:netease:3": 1, "online:netease:4": 1}
+    assert [track["recommendReason"] for track in result["tracks"][3:]] == ["理由 1", "理由 2", "理由 3"]
+    assert all(track["recommendDimension"] == "new" for track in result["tracks"][3:])
+    # 同一账号 12 小时内再生成：搜到的歌复用结果不再搜索（可播校验照做）；上次没搜到的才会再搜一次
+    calls.clear()
+    verified.clear()
+    second = await lr.build_llm_bundle(
+        "u1", str(setup[0]), None, online, netease_enabled=True, lx_enabled=True,
+        verify_playable=lambda track: True)
+    assert [keyword for keyword, _, _ in calls] == ["Artist 5 Song 5", "Artist 5 Song 5"]
+    assert [source for _, source, _ in calls] == ["netease", "lx"]  # 上次没搜到的才会再搜，网易云没有就问洛雪
+    assert len(second["tracks"]) == 7
+    assert f"本次需要线上补足 {20 - 3} 首" in seen[0]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", [None, {}, {"new": ["new:netease:invented"]}, "bad", RuntimeError("down")])
+async def test_online_sources_are_asked_one_at_a_time_and_never_musicdl(setup, monkeypatch):
+    shrink_library(setup[0], 0)
+    record_history(("H", "X"))
+    calls = []
+    original = rec._search_keyword
+
+    async def spy(keyword, musicdl, musicbox, netease_enabled, *rest):
+        calls.append((keyword, musicdl, musicbox, netease_enabled, rest))
+        return await original(keyword, musicdl, musicbox, netease_enabled, *rest)
+
+    monkeypatch.setattr(rec, "_search_keyword", spy)
+    transport_calls = []
+
+    async def model(client, prompt):
+        return {"preference": [], "explore": [], "online": [proposal(7)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+
+    def handler(request):
+        transport_calls.append(request.url.path)
+        if request.url.path == "/api/v1/search":
+            return httpx.Response(200, json={"data": [{"id": "7", "title": "Song 7", "artist": "Artist 7",
+                                                       "duration": 200}]})
+        return httpx.Response(200, json={"data": {"url": "https://audio.invalid/7.mp3"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://s") as client:
+        result = await lr.build_llm_bundle(
+            "u1", str(setup[0]), None, online, netease_client=client, lx_client=client,
+            netease_enabled=True, lx_enabled=True)
+    assert [track["guid"] for track in result["tracks"]] == ["online:netease:7"]
+    assert all(musicdl is None for _, musicdl, _, _, _ in calls)
+    assert [(musicbox is client, netease) for _, _, musicbox, netease, _ in calls] == [(True, True)]
+    assert transport_calls == ["/api/v1/search", "/api/v1/song/7/url"]
+
+
+@pytest.mark.asyncio
+async def test_second_source_is_only_asked_when_first_returns_nothing(setup, monkeypatch):
+    shrink_library(setup[0], 0)
+    record_history(("H", "X"))
+    calls = []
+    async def first_empty(keyword, source, *args):
+        calls.append((keyword, source, asyncio.get_running_loop().time()))
+        if source == "netease":
+            return [{"id": "netease:wrong", "source": "netease", "title": "Other", "artist": "Artist 8"}]
+        return [hit(8, "lx")]
+
+    async def empty(keyword, source, *args):
+        calls.append((keyword, source, asyncio.get_running_loop().time()))
+        return [] if source == "netease" else [hit(9, "lx")]
+
+    monkeypatch.setattr(lr, "_search_source", first_empty)
+
+    async def model(client, prompt):
+        return {"preference": [], "explore": [], "online": [proposal(8), proposal(9)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+    kwargs = dict(netease_enabled=True, lx_enabled=True, verify_playable=lambda track: True)
+    result = await lr.build_llm_bundle("u1", str(setup[0]), None, online, **kwargs)
+    assert not result["tracks"]  # 第一个源有结果但对不上歌名：不再问第二个源
+    assert [source for _, source, _ in calls] == ["netease", "netease"]
+    calls.clear()
+    monkeypatch.setattr(lr, "_search_source", empty)
+    result = await lr.build_llm_bundle("u1", str(setup[0]), None, online, **kwargs)
+    assert [track["guid"] for track in result["tracks"]] == ["online:lx:kw:9"]
+    assert [source for _, source, _ in calls] == ["netease", "lx", "netease", "lx"]
+
+
+@pytest.mark.asyncio
+async def test_online_stops_on_consecutive_misses_attempt_cap_and_budget(setup, monkeypatch):
+    shrink_library(setup[0], 0)
+    record_history(("H", "X"))
+
+    async def model(client, prompt):
+        return {"preference": [], "explore": [], "online": [proposal(n) for n in range(1, 31)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+    kwargs = dict(netease_enabled=True, verify_playable=lambda track: True)
+    calls = []
+    stub_search(monkeypatch, {}, calls)
+    monkeypatch.setattr(lr, "ONLINE_MAX_CONSECUTIVE_MISSES", 3)
+    assert not (await lr.build_llm_bundle("u1", str(setup[0]), None, online, **kwargs))["tracks"]
+    assert len(calls) == 3
+    assert lr.online_attempt_cap(2) == 4 and lr.online_attempt_cap(17) == 27 and lr.online_attempt_cap(100) == 40
+    monkeypatch.setenv("FNMUSIC_LIKED_SIZE", "2")
+    monkeypatch.setattr(lr, "ONLINE_MAX_CONSECUTIVE_MISSES", 50)
+    calls.clear()
+    assert not (await lr.build_llm_bundle("u1", str(setup[0]), None, online, **kwargs))["tracks"]
+    assert len(calls) == 4  # 缺 2 首：最多试 need×2 首
+    calls.clear()
+    monkeypatch.setattr(lr, "ONLINE_RESOLVE_BUDGET_S", 0.0)
+    assert not (await lr.build_llm_bundle("u1", str(setup[0]), None, online, **kwargs))["tracks"]
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_pick_result_requires_title_and_artist_match():
+    exact = {"id": "n:1", "title": "海阔天空", "artist": "Beyond"}
+    live = {"id": "n:2", "title": "海阔天空 (Live)", "artist": "Beyond"}
+    cover = {"id": "n:3", "title": "海阔天空", "artist": "信乐团"}
+    duo = {"id": "n:4", "title": "海阔天空", "artist": "Beyond / 黄家驹"}
+    other = {"id": "n:5", "title": "海阔天空之光辉岁月", "artist": "Beyond"}
+    assert lr._pick_result([cover, other, live, exact], "海阔天空", "Beyond")["id"] == "n:1"
+    assert lr._pick_result([cover, other, live], "海阔天空", "Beyond")["id"] == "n:2"
+    assert lr._pick_result([cover, other], "海阔天空", "Beyond") is None
+    assert lr._pick_result([duo], "海阔天空", "黄家驹、Beyond")["id"] == "n:4"
+    assert lr._pick_result([exact], "海阔天空", "")["id"] == "n:1"  # 缺歌手信息时不拦截
+    assert lr._pick_result([exact], "光辉岁月", "Beyond") is None
+
+
+@pytest.mark.asyncio
+async def test_online_skips_songs_the_user_already_has(setup, monkeypatch):
+    edit(setup[0], "UPDATE track SET is_admin_deleted = 1 WHERE id > 2")
+    calls = []
+    stub_search(monkeypatch, {"Song 4": [hit(4)], "Song 5": [hit(5)]}, calls)
+
+    async def model(client, prompt):
+        assert "《本地歌1》 - 歌手1" in prompt
+        return {"preference": [], "explore": [], "online": [
+            {"title": "本地歌1", "artist": "歌手1"},
+            {"title": "My Favorite", "artist": "Online Favorite"},
+            proposal(4), proposal(5)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+
+    def builder(item):
+        # 搜到的歌被构建成曲库里已有的「歌名+歌手」：同样不补
+        track = online(item)
+        if item["id"] == "netease:4":
+            track.update(title="本地歌2", artist="歌手2")
+        return track
+
+    result = await lr.build_llm_bundle(
+        "u1", str(setup[0]), None, builder, netease_enabled=True, verify_playable=lambda track: True,
+        online_favorites=lambda user: [{"track": {"title": "My Favorite", "artist": "Online Favorite"}}])
+    guids = [track["guid"] for track in result["tracks"]]
+    assert "online:netease:5" in guids and "online:netease:4" not in guids
+    assert [keyword for keyword, _, _ in calls] == ["Artist 4 Song 4", "Artist 5 Song 5"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, {}, {"preference": ["L999"]}, {"online": "bad"}, "bad",
+                                     RuntimeError("down")])
 async def test_model_failure_uses_local_fallback(setup, monkeypatch, failure):
-    inject_items(monkeypatch)
+    calls = []
+    stub_search(monkeypatch, {"Song 1": [hit(1)]}, calls)
 
     async def model(*args):
         if isinstance(failure, Exception):
@@ -189,52 +369,52 @@ async def test_model_failure_uses_local_fallback(setup, monkeypatch, failure):
     monkeypatch.setattr(rec, "call_llm_json", model)
     result = await build(setup, netease_enabled=True, verify_playable=lambda track: True)
     assert len(result["tracks"]) == 20
-    assert all(not t["guid"].startswith("online:") for t in result["tracks"])
+    assert all(track["guid"].startswith("lt") for track in result["tracks"])
+    assert calls == []  # 模型没给线上推荐就不去网上搜
 
 
 @pytest.mark.asyncio
-async def test_bad_candidates_dedup_source_build_and_playability(setup, monkeypatch):
-    extras = [
-        {"id": "musicdl:bad", "title": "Forbidden", "artist": "A"},
-        {"id": "netease:duplicate", "title": "New 0", "artist": "Singer 0"},
-        {"id": "netease:local", "title": "本地歌1", "artist": "歌手1"},
-        {"id": "netease:favorite", "title": "My Favorite", "artist": "A"},
-        {"id": "lx:kw:one", "title": "Not permitted", "artist": "A"},
-        {"id": "netease:wrong-build", "title": "Wrong build", "artist": "A"},
-    ]
-    inject_items(monkeypatch, count=12, extra=extras)
+async def test_bad_online_candidates_are_rejected(setup, monkeypatch):
+    shrink_library(setup[0], 0)
+    record_history(("H", "X"))
+    catalog = {f"Song {n}": [hit(n)] for n in range(1, 9)}
+    catalog["Song 9"] = [{"id": "netease:9", "title": "Song 9", "artist": "Artist 9", "source": "musicdl"}]
+    stub_search(monkeypatch, catalog)
+    live = {"netease:2": True, "netease:4": True}
     seen = []
 
+    async def model(client, prompt):
+        return {"preference": [], "explore": [], "online": [proposal(n) for n in range(1, 10)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+
     def builder(item):
-        if item["id"].endswith("wrong-build"):
-            return {"guid": "online:musicdl:smuggled"}
         if item["id"] == "netease:1":
+            return {"guid": "online:musicdl:smuggled"}
+        if item["id"] == "netease:3":
             raise ValueError("invalid build")
+        if item["id"] == "netease:6":
+            return {**online(item), "title": ""}
         return online(item)
 
-    async def verify(track):
+    def verify(track):
         seen.append(track["guid"])
-        return track["guid"] != "online:netease:2"
+        live["netease:2"] = False  # 校验期间音源被停用
+        return track["guid"] != "online:netease:5"
 
     result = await lr.build_llm_bundle(
-        "u1", str(setup[0]), None, builder, netease_enabled=True,
-        lx_enabled=True, lx_sources=["kg"], verify_playable=verify,
-        source_enabled=lambda track: track["guid"] != "online:netease:3",
-        online_favorites=lambda user: [{"guid": "online:netease:favorite",
-                                       "track": {"title": "My Favorite", "artist": "A"}}],
-    )
+        "u1", str(setup[0]), None, builder, netease_enabled=True, verify_playable=verify,
+        source_enabled=lambda track: live.get(track["guid"].split(":", 1)[1], True))
     guids = {track["guid"] for track in result["tracks"]}
-    assert len(guids) == 20
-    assert not guids.intersection({"online:netease:1", "online:netease:2", "online:netease:3",
-                                  "online:netease:favorite", "online:netease:local",
-                                  "online:lx:kw:one", "online:musicdl:smuggled"})
-    assert "online:netease:duplicate" not in seen
-    assert "online:netease:3" not in seen
+    assert guids == {"online:netease:4", "online:netease:7", "online:netease:8"}
+    assert "online:netease:1" not in seen and "online:netease:3" not in seen
+    assert "online:netease:6" not in seen and "online:netease:9" not in seen
 
 
 @pytest.mark.asyncio
 async def test_default_playable_verifier_is_used(setup, monkeypatch):
-    inject_items(monkeypatch, count=10)
+    shrink_library(setup[0], 0)
+    stub_search(monkeypatch, {"Song 1": [hit(1)], "Song 2": [hit(2)]})
     client = object()
     seen = []
 
@@ -243,11 +423,16 @@ async def test_default_playable_verifier_is_used(setup, monkeypatch):
         seen.append(track["guid"])
         return False
 
+    async def model(client, prompt):
+        return {"preference": [], "explore": [], "online": [proposal(1), proposal(2)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
     monkeypatch.setattr(rec, "verify_track_playable", verify)
-    result = await build(setup, musicbox_client=client, netease_enabled=True)
-    assert len(seen) == 10
-    assert len(result["tracks"]) == 20
-    assert all(not track["guid"].startswith("online:") for track in result["tracks"])
+    result = await lr.build_llm_bundle(
+        "u1", str(setup[0]), None, online, musicbox_client=client, netease_enabled=True,
+        online_history=[{"title": "H", "artist": "X", "playedAt": 99999}])
+    assert seen == ["online:netease:1", "online:netease:2"]
+    assert result["tracks"] == []
 
 
 @pytest.mark.asyncio
@@ -274,69 +459,27 @@ async def test_profiles_include_local_history_favorites_and_optional_online(setu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("board_key", ["id", "bangid", "both", "prefixed_id"])
-async def test_dynamic_lx_new_charts_live_permitted_and_canonical(setup, monkeypatch, board_key):
-    requests = []
-    canonical = []
-    original = rec._lx_recommend_item
+async def test_account_with_nothing_to_go_on_skips_the_model(setup, monkeypatch):
+    shrink_library(setup[0], 0)
+    calls = []
 
-    def normalize(row):
-        canonical.append(row)
-        return original(row)
+    async def model(*args):
+        calls.append(True)
+        return {"preference": [], "explore": [], "online": [proposal(1)]}
 
-    monkeypatch.setattr(rec, "_lx_recommend_item", normalize)
-
-    def handler(request):
-        requests.append(request)
-        path = request.url.path
-        if path == "/healthz":
-            return httpx.Response(200, json={"ok": True, "sources": ["kw", "kg", "tx", "wy"],
-                "charts": ["kw", "kg", "tx", "wy"], "capabilities": {
-                    "kw": {"playback_available": False}, "kg": {"playback_available": True},
-                    "tx": {"playback_available": True}, "wy": {"playback_available": True}}})
-        assert request.url.params["source"] in ("kg", "tx")
-        if path.endswith("categories"):
-            source = request.url.params["source"]
-            board = {"name": "新歌榜"}
-            if board_key == "both":
-                board.update(id=f"{source}__wrong-display-id", bangid="new/board")
-            elif board_key == "prefixed_id":
-                board["id"] = f"{source}__new/board"
-            else:
-                board[board_key] = "new/board"
-            return httpx.Response(200, json={"tags": [board, {"id": "hot", "name": "热歌榜"}]})
-        assert path.endswith("/new/board/tracks")
-        source = request.url.params["source"]
-        return httpx.Response(200, json={"data": [{"id": f"{source}:song", "title": f"New {source}",
-            "artist": "A", "duration_s": 123, "cover_url": "https://cover", "ext": "flac", "custom": "kept"}]})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://lx") as client:
-        items = await lr._fetch_new_candidates(None, False, client, True, ["kw", "kg", "tx"])
-        assert {item["id"] for item in items} == {"lx:kg:song", "lx:tx:song"}
-        assert all(item["source"] == "lx" and item["custom"] == "kept" and item["duration_s"] == 123 for item in items)
-        assert len(canonical) == 2
-        requests.clear()
-        assert await lr._fetch_new_candidates(None, False, client, True, []) == []
-        assert len(requests) == 1
-
-
-@pytest.mark.asyncio
-async def test_netease_new_chart_and_lx_failure_isolated(setup):
-    requests = []
-
-    def handler(request):
-        requests.append(request)
-        if request.url.path == "/healthz":
-            raise httpx.ConnectError("unavailable")
-        assert request.url.path == "/api/v1/toplist"
-        assert request.url.params["index"] == "1"
-        return httpx.Response(200, json={"ok": True, "data": [{"id": "n1", "name": "New",
-            "artist": "Singer", "album_pic_url": "https://cover", "duration_ms": 120000}]})
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://service") as client:
-        items = await lr._fetch_new_candidates(client, True, client, True, None)
-    assert len(items) == 1 and items[0]["id"] == "netease:n1"
-    assert items[0]["cover_url"] == "https://cover"
+    monkeypatch.setattr(rec, "call_llm_json", model)
+    searches = []
+    stub_search(monkeypatch, {"Song 1": [hit(1)]}, searches)
+    assert not (await build(setup, netease_enabled=True, verify_playable=lambda track: True))["tracks"]
+    assert calls == [] and searches == []
+    assert not lr.llm_build_due("u1", lr.liked_config_fingerprint(), setup[1][0])
+    assert not lr.has_recommend_material(str(setup[0]), "u1")
+    # 只有收听记录、曲库里没有可推荐的歌：照样生成，全部从线上补
+    edit(setup[0], "INSERT INTO play_history(user_id,track_id,play_count,updated_at) VALUES(1,2,5,100000)")
+    assert lr.has_recommend_material(str(setup[0]), "u1")
+    result = await build(setup, netease_enabled=True, verify_playable=lambda track: True)
+    assert [track["guid"] for track in result["tracks"]] == ["online:netease:1"]
+    assert lr.load_llm_bundle("u1", db_path=str(setup[0])) == result
 
 
 @pytest.mark.asyncio
@@ -375,19 +518,52 @@ async def test_persistent_first_fetch_refresh_retry_and_stale_ack(setup, monkeyp
     ("FNMUSIC_LLM_MODEL", "other"), ("FNMUSIC_LLM_API_KEY", "other-key"),
     ("FNMUSIC_LLM_BASE_URL", "https://other.invalid"), ("FNMUSIC_LIKED_SIZE", "7"),
     ("LX_SOURCES", "kw"), ("FNMUSIC_NETEASE_ENABLED", "true"),
+    ("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "true"),
 ])
 async def test_fingerprint_changes_invalidate_reader_and_old_retry(setup, monkeypatch, key, value):
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT", json.dumps("自定义的推荐要求 {target} 首", ensure_ascii=False))
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "true")
     await build(setup)
     old = lr.liked_config_fingerprint()
     lr.record_llm_failure("u1", setup[1][0], old)
-    monkeypatch.setenv(key, value)
+    if key != "FNMUSIC_LLM_LIKED_PROMPT_ENABLED":
+        monkeypatch.setenv(key, value)
+    else:
+        monkeypatch.setenv(key, "false")
     assert lr.liked_config_fingerprint() != old
     assert lr.load_llm_bundle("u1") is None
     assert lr.llm_build_due("u1", lr.liked_config_fingerprint(), setup[1][0])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mutation", ["favorite", "deleted", "threshold", "account"])
+async def test_custom_prompt_replaces_instructions_only(setup, monkeypatch):
+    seen = []
+
+    async def model(client, prompt):
+        seen.append(prompt)
+        return {"preference": prompt_ids(prompt), "explore": [], "online": []}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+    await build(setup)
+    default = seen[0]
+    assert default.startswith(lr.llm_prompts.LIKED_PROMPT.splitlines()[0].format(target=20, online_need=0))
+    assert "【口味画像】" in default and "【本地候选】" in default and "【输出格式】" in default
+    custom = '只推老歌 {"target": 1} 首给我，线上补 {online_need} 首；未知 {foo} 保留\n第二行'
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT", json.dumps(custom, ensure_ascii=False))
+    monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "true")
+    result = await build(setup)
+    head, rest = seen[1].split("\n\n", 1)
+    assert head == "只推老歌 {\"target\": 1} 首给我，线上补 0 首；未知 {foo} 保留\n第二行"
+    # 换的只是推荐要求：其余各段与默认提示词相同（本地候选的先后顺序每次生成都可能不同，只比数量）
+    default_rest = default.split("\n\n", 1)[1]
+    assert rest.split("【本地候选】")[0] == default_rest.split("【本地候选】")[0]
+    assert rest.split("【输出格式】")[1] == default_rest.split("【输出格式】")[1]
+    assert len(prompt_candidates(seen[1])) == len(prompt_candidates(default)) > 0
+    assert len(result["tracks"]) == 20
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mutation", ["favorite", "deleted", "shrink", "account"])
 async def test_reads_revalidate_local_rows_and_independent_threshold(setup, monkeypatch, mutation):
     monkeypatch.setenv("FNMUSIC_LIKED_SIZE", "1")
     result = await build(setup)
@@ -396,18 +572,23 @@ async def test_reads_revalidate_local_rows_and_independent_threshold(setup, monk
         edit(setup[0], "INSERT INTO favorite_track(user_id,track_id) SELECT 1,id FROM track WHERE guid=?", (guid,))
     elif mutation == "deleted":
         edit(setup[0], "UPDATE audio_file SET is_physical_file_deleted=1 WHERE id=(SELECT audio_file_id FROM track WHERE guid=?)", (guid,))
-    elif mutation == "threshold":
+    elif mutation == "shrink":
+        # 曲库缩到不足 20 首不再让缓存失效：那首歌仍然有效
         edit(setup[0], "UPDATE track SET is_admin_deleted=1 WHERE guid!=? AND id>1", (guid,))
     else:
         edit(setup[0], "DELETE FROM user WHERE guid='u1'")
+    if mutation == "shrink":
+        assert lr.load_llm_bundle("u1", db_path=str(setup[0])) == result
+        return
     assert lr.load_llm_bundle("u1", db_path=str(setup[0])) is None
     assert not Path(lr._liked_path("u1")).exists()
-    if mutation in ("threshold", "account"):
+    if mutation == "account":
         assert not lr.llm_build_due("u1", lr.liked_config_fingerprint(), setup[1][0])
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["disabled", "zero", "size", "source", "model", "epoch", "invalidate", "account", "threshold"])
+@pytest.mark.parametrize("change", ["disabled", "zero", "size", "source", "model", "epoch", "invalidate",
+                                    "account", "prompt"])
 async def test_publication_rejects_state_changed_during_await(setup, monkeypatch, change):
     generation = [1]
     original_source = lr.current_source_fingerprint()
@@ -429,9 +610,10 @@ async def test_publication_rejects_state_changed_during_await(setup, monkeypatch
             lr.invalidate_llm_bundles()
         elif change == "account":
             edit(setup[0], "DELETE FROM user WHERE guid='u1'")
-        elif change == "threshold":
-            edit(setup[0], "UPDATE track SET is_admin_deleted=1 WHERE id>19")
-        return {"preference": ["local:lt1"]}
+        else:
+            monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "true")
+            monkeypatch.setenv("FNMUSIC_LLM_LIKED_PROMPT", json.dumps("换个要求"))
+        return {"preference": ["L1"]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     result = await build(setup, source_fingerprint=original_source,
@@ -446,7 +628,7 @@ async def test_app_live_source_callback_rejects_custom_fingerprint_change(setup,
 
     async def model(*args):
         live[0] = "replacement"
-        return ["local:lt1"]
+        return {"preference": ["L1"]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     assert not (await build(setup, source_fingerprint="initial",
@@ -458,17 +640,17 @@ async def test_local_favorited_during_model_is_replaced_not_published(setup, mon
     chosen = []
 
     async def model(client, prompt):
-        first, second = prompt_groups(prompt)["preference"][:2]
-        chosen.extend([first[6:], second[6:]])
-        edit(setup[0], "INSERT INTO favorite_track(user_id,track_id) SELECT 1,id FROM track WHERE guid=?", (chosen[0],))
-        edit(setup[0], "UPDATE track SET title='Updated title' WHERE guid=?", (chosen[1],))
-        return {"preference": [first, second, "unknown", second]}
+        candidates = prompt_candidates(prompt)
+        first, second = candidates[0], candidates[1]
+        chosen.extend([first, second])
+        edit(setup[0], "INSERT INTO favorite_track(user_id,track_id) SELECT 1,id FROM track WHERE title=?", (first["title"],))
+        edit(setup[0], "UPDATE track SET title='Updated title' WHERE title=?", (second["title"],))
+        return {"preference": [first["id"], second["id"], "L999", second["id"]]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     result = await build(setup)
     assert len(result["tracks"]) == 20
-    assert chosen[0] not in {t["guid"] for t in result["tracks"]}
-    assert result["tracks"][0]["guid"] == chosen[1]
+    assert chosen[0]["title"] not in {t["title"] for t in result["tracks"]}
     assert result["tracks"][0]["title"] == "Updated title"
 
 
@@ -482,7 +664,7 @@ async def test_overlapping_old_builder_cannot_replace_new_batch(setup, monkeypat
         if calls[0] == 1:
             entered.set()
             await release.wait()
-        return ["local:lt1"]
+        return {"preference": ["L1"]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     older = asyncio.create_task(build(setup))
@@ -613,19 +795,19 @@ print(json.dumps({'batch': bundle['batchId'], 'first': bundle['firstFetchedAt'],
 
 @pytest.mark.asyncio
 async def test_unknown_model_ids_and_duplicates_do_not_invent_tracks(setup, monkeypatch):
-    groups_seen = []
+    seen = []
 
     async def model(client, prompt):
-        groups = prompt_groups(prompt)
-        groups_seen.append(groups)
-        chosen = groups["preference"][-1]
-        return {"preference": ["local:imaginary", chosen, chosen, {"id": chosen}, None],
-                "explore": ["new:invented"], "new": ["new:invented"]}
+        candidates = prompt_candidates(prompt)
+        seen.append(candidates)
+        chosen = candidates[-1]["id"]
+        return {"preference": ["L999", chosen, chosen, {"id": chosen}, None],
+                "explore": ["new:invented"], "online": [{"title": "  "}, "junk", {"title": "Song 1"}]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     result = await build(setup)
     assert len(result["tracks"]) == len({track["guid"] for track in result["tracks"]}) == 20
-    assert result["tracks"][0]["guid"] == groups_seen[0]["preference"][-1][6:]
+    assert result["tracks"][0]["title"] == seen[0][-1]["title"]
     assert all(track["guid"].startswith("lt") for track in result["tracks"])
 
 
@@ -635,70 +817,33 @@ async def test_quotes_in_real_candidate_metadata_are_valid_json_lines(setup, mon
     seen = []
 
     async def model(client, prompt):
-        groups = prompt_groups(prompt)
-        seen.append(groups)
-        return {"preference": groups["preference"]}
+        seen.append(prompt_candidates(prompt))
+        return {"preference": [candidate["id"] for candidate in seen[0][:2]]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
     result = await build(setup)
-    assert seen[0]["preference"]
+    assert len(seen[0]) >= 60 and seen[0][0]["title"] == 'A "quoted" title\\nwith newline'
     assert result["tracks"]
 
 
 @pytest.mark.asyncio
-async def test_disabled_after_online_validation_never_publishes(setup, monkeypatch):
-    inject_items(monkeypatch, count=1)
-    live = [True]
+async def test_real_builder_preserves_canonical_metadata(setup, monkeypatch):
+    from proxy.app import build_online_track
+
+    shrink_library(setup[0], 3)
+    stub_search(monkeypatch, {f"Song {n}": [hit(n)] for n in range(1, 6)})
 
     async def model(client, prompt):
-        live[0] = False
-        return {"preference": prompt_groups(prompt)["preference"], "new": ["new:netease:0"]}
+        return {"preference": prompt_ids(prompt), "explore": [], "online": [proposal(n) for n in range(1, 6)]}
 
     monkeypatch.setattr(rec, "call_llm_json", model)
-    result = await build(setup, netease_enabled=True, verify_playable=lambda track: True,
-                         source_enabled=lambda track: live[0])
-    assert len(result["tracks"]) == 20
-    assert all(not track["guid"].startswith("online:") for track in result["tracks"])
-
-
-@pytest.mark.asyncio
-async def test_source_field_cannot_smuggle_musicdl_and_bad_metadata_falls_back(setup, monkeypatch):
-    inject_items(monkeypatch, count=0, extra=[
-        {"id": "netease:smuggled", "source": "musicdl", "title": "External", "artist": "A"},
-        {"id": "netease:renamed", "source": "netease", "title": "Renamed", "artist": "A"},
-        {"id": "netease:blank", "source": "netease", "title": "Blanked", "artist": "A"},
-    ])
-    verified = []
-
-    def builder(item):
-        track = online(item)
-        if item["id"] == "netease:renamed":
-            track.update(title="本地歌1", artist="歌手1")
-        elif item["id"] == "netease:blank":
-            track["title"] = ""
-        return track
-
-    def verify(track):
-        verified.append(track)
-        return True
-
-    result = await lr.build_llm_bundle("u1", str(setup[0]), None, builder,
-                                       netease_enabled=True, verify_playable=verify)
-    assert len(result["tracks"]) == 20
-    assert not verified
-
-
-@pytest.mark.asyncio
-async def test_twenty_gate_counts_nonfavorites_per_account(setup, monkeypatch):
-    monkeypatch.setenv("FNMUSIC_LIKED_SIZE", "100")
-    edit(setup[0], "UPDATE track SET is_admin_deleted=1 WHERE id>21")
-    edit(setup[0], "INSERT INTO favorite_track(user_id,track_id) VALUES(1,1)")
-    edit(setup[0], "INSERT INTO favorite_track(user_id,track_id) VALUES(1,2)")
-    assert not (await build(setup))["tracks"]
-    other = await lr.build_llm_bundle("u2", str(setup[0]), None, online)
-    assert len(other["tracks"]) == 21
-    edit(setup[0], "DELETE FROM favorite_track WHERE track_id=2")
-    assert len((await build(setup))["tracks"]) == 20
+    result = await lr.build_llm_bundle(
+        "u1", str(setup[0]), None, build_online_track, netease_enabled=True,
+        verify_playable=lambda track: True)
+    selected = [track for track in result["tracks"] if track["guid"].startswith("online:")]
+    assert len(selected) == 5 and len(result["tracks"]) == 8
+    assert all(track["album"]["coverId"] == track["guid"] and track["audioSpec"]["duration"] == 213500
+               and track["cover_url"] for track in selected)
 
 
 @pytest.mark.asyncio
@@ -713,13 +858,20 @@ async def test_ineligible_account_invalidates_even_stale_fingerprint_cache(setup
 
 
 @pytest.mark.asyncio
-async def test_real_builder_preserves_canonical_metadata(setup, monkeypatch):
-    from proxy.app import build_online_track
+async def test_pacer_spaces_concurrent_waiters():
+    monkey_interval = 0.03
+    stamps = []
+    loop = asyncio.get_running_loop()
 
-    inject_items(monkeypatch, count=8)
-    result = await lr.build_llm_bundle("u1", str(setup[0]), None, build_online_track,
-                                       netease_enabled=True, verify_playable=lambda track: True)
-    selected = [track for track in result["tracks"] if track["guid"].startswith("online:")]
-    assert len(selected) == 4
-    assert all(track["album"]["coverId"] == track["guid"] and track["audioSpec"]["duration"] == 213500
-               and track["needs_vip"] and track["cover_url"] for track in selected)
+    async def worker():
+        await lr._pace(monkey_interval)
+        stamps.append(loop.time())
+
+    before = lr._PACER_NEXT_AT
+    try:
+        lr._PACER_NEXT_AT = 0.0
+        await asyncio.gather(*(worker() for _ in range(4)))
+    finally:
+        lr._PACER_NEXT_AT = before
+    assert len(stamps) == 4
+    assert all(later - earlier >= monkey_interval - 1e-6 for earlier, later in zip(stamps, stamps[1:]))

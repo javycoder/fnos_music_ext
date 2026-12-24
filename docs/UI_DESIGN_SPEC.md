@@ -155,7 +155,7 @@
 | 搜索深分页 | 开启搜索自动深分页 |
 | 搜索超时时间 | 单次搜索等待上限（秒，折叠） |
 | 深分页页数上限 | 自动翻页最大页数（折叠） |
-| 播放直连（beta） | 播放直连（302 重定向 · Beta） |
+| 播放直连（beta） | 播放直连（Beta） |
 | lx音乐源（子页） | 洛雪播放策略 |
 | Base URL / API Key / 模型 | 接口地址 (Base URL) / 接口密钥 (API Key) / 模型名称 (Model) |
 | 大模型用量与记录 | Token 用量统计与调用记录 |
@@ -214,7 +214,7 @@
 7. `#qr-img`、`.about-donate-img` 必须 `background: #fff`；微信码 DOM 在支付宝码之前，两个图片 id 均保留。
 8. 任何初始带 `hidden` 的元素，若其 class 声明了非 none 的 `display`，必须补 `.cls[hidden]{display:none}`（集中在 style.css「hidden 兜底」块）。
 9. 固定字符串：`<h2><span>大模型</span><button class="help-btn"`、`aria-label="APP下载音质帮助"`、`<p class="hint">测试功能，如遇播放异常可以尝试关闭</p>`、`id="cleanup-modal" hidden`、`aria-describedby="cleanup-warning"`、清理确认原文、`id="llm-liked-settings" hidden`、`id="llm-api-warning" role="status" hidden`、七档音质名（标准/较高/极高/无损/Hi-Res/超清母带/沉浸声）、`data-page="lx"`、`id="tee-save-mode"` 三值且与 `#dir-download` 同卡片、`scan-delay`/`scan-cooldown` 及其 label。
-10. 大模型帮助须包含短语：不会自动启用、首次被客户端获取、不会到期或轮换、本地有效、未收藏候选至少 20 首、停止生成且不展示猜你喜欢。
+10. 大模型帮助须包含短语：不会自动启用、首次被客户端获取、停止生成且不展示猜你喜欢、优先从本地曲库挑、不再使用网易云自带的每日推荐。
 
 ---
 
