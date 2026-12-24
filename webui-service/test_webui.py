@@ -4106,6 +4106,25 @@ def test_llm_timeout_preserves_saved_value(env_file):
     assert env_file.read_bytes() == before
 
 
+def test_maintenance_channel_timeout_is_not_reported_as_unsupported(env_file, monkeypatch, tmp_path):
+    """直连等宿主超时要如实报 504，不能说成「直连模式不支持」（issue #182 审查发现）。"""
+    sock = tmp_path / "maintenance.sock"
+    sock.write_bytes(b"")
+    monkeypatch.setattr(webui, "MAINTENANCE_SOCKET", str(sock))
+
+    class StalledTransport(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            raise httpx.ReadTimeout("stalled", request=request)
+
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", StalledTransport)
+    with authed_client() as client:
+        response = client.post("/api/maintenance/llm-test", json={})
+    assert response.status_code == 504
+    body = response.json()
+    assert body["ok"] is False and body["reason"] == "channel_timeout"
+    assert "195" in body["detail"] and "不支持" not in body["detail"]
+
+
 def test_maintenance_llm_test_endpoint_forwarding_and_fallback(env_file, monkeypatch):
     """WebUI /api/maintenance/llm-test 仅允许空体 POST，并转发到 maintenance socket（195 秒超时，issue #182）。"""
     calls = []
