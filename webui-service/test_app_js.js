@@ -424,6 +424,106 @@ test("猜你喜欢参数输入标脏，每日用途不影响每日总开关", as
   assert.strictEqual(global.collectConfig().FNMUSIC_RECOMMEND_DAILY, false);
 });
 
+const PROMPT_TEMPLATES = { liked: "默认·猜你喜欢 {target} 首", daily: "默认·每日推荐 {count} 首" };
+const PROMPT_SCHEMA = {
+  FNMUSIC_LLM_LIKED_PROMPT_ENABLED: {}, FNMUSIC_LLM_LIKED_PROMPT: {},
+  FNMUSIC_LLM_DAILY_PROMPT_ENABLED: {}, FNMUSIC_LLM_DAILY_PROMPT: {},
+};
+
+test("自定义提示词：没存过时预填默认模板，存过的显示最后一次编辑", async () => {
+  reset();
+  enqueue("/app/fnmusic-ext/api/llm/prompt-templates", { ok: true, templates: PROMPT_TEMPLATES });
+  await global.loadLlmPromptTemplates();
+  assert.strictEqual(vm.runInThisContext("llmPromptTemplates.liked"), PROMPT_TEMPLATES.liked);
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: PROMPT_SCHEMA });
+  await global.loadConfig();
+  // 没勾选、没存过：文本框收起，内容已经是默认模板
+  assert.strictEqual(els.get("#llm-liked-prompt-on").checked, false);
+  assert.strictEqual(els.get("#llm-daily-prompt-on").checked, false);
+  assert.strictEqual(els.get("#llm-liked-prompt-editor").hidden, true);
+  assert.strictEqual(els.get("#llm-daily-prompt-editor").hidden, true);
+  assert.strictEqual(els.get("#llm-liked-prompt").value, PROMPT_TEMPLATES.liked);
+  assert.strictEqual(els.get("#llm-daily-prompt").value, PROMPT_TEMPLATES.daily);
+  // 与默认模板一字不差时存空：以后默认模板升级，没改过的用户自动用新的
+  let values = global.collectConfig();
+  assert.strictEqual(values.FNMUSIC_LLM_LIKED_PROMPT, "");
+  assert.strictEqual(values.FNMUSIC_LLM_LIKED_PROMPT_ENABLED, false);
+  // 勾选后文本框出现；取消勾选只收起不清空，再勾选接着上次编辑
+  els.get("#llm-liked-prompt-on").checked = true;
+  await els.get("#llm-liked-prompt-on").dispatch("change");
+  assert.strictEqual(els.get("#llm-liked-prompt-editor").hidden, false);
+  assert.strictEqual(els.get("#llm-daily-prompt-editor").hidden, true);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), true);
+  global.clearDirty();
+  els.get("#llm-liked-prompt").value = "只推老歌 {target} 首\n多来点粤语歌";
+  await els.get("#llm-liked-prompt").dispatch("input");
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), true);
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_LIKED_PROMPT, "只推老歌 {target} 首\n多来点粤语歌");
+  els.get("#llm-liked-prompt-on").checked = false;
+  await els.get("#llm-liked-prompt-on").dispatch("change");
+  assert.strictEqual(els.get("#llm-liked-prompt-editor").hidden, true);
+  assert.strictEqual(els.get("#llm-liked-prompt").value, "只推老歌 {target} 首\n多来点粤语歌");
+  // 保存：开关与文本一起提交，文本原样多行
+  await global.saveConfig();
+  const saved = JSON.parse(fetchCalls.filter((c) => c.method === "PUT").pop().body).values;
+  assert.strictEqual(saved.FNMUSIC_LLM_LIKED_PROMPT_ENABLED, false);
+  assert.strictEqual(saved.FNMUSIC_LLM_LIKED_PROMPT, "只推老歌 {target} 首\n多来点粤语歌");
+  assert.strictEqual(saved.FNMUSIC_LLM_DAILY_PROMPT, "");
+  // 重新加载：存过的显示最后一次编辑而不是默认模板
+  enqueue("/app/fnmusic-ext/api/config", { values: {
+    FNMUSIC_LLM_LIKED_PROMPT_ENABLED: "false", FNMUSIC_LLM_LIKED_PROMPT: "只推老歌 {target} 首\n多来点粤语歌",
+  }, schema: PROMPT_SCHEMA });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#llm-liked-prompt").value, "只推老歌 {target} 首\n多来点粤语歌");
+  assert.strictEqual(els.get("#llm-liked-prompt-editor").hidden, true);
+  // 恢复默认模板：内容回到默认，提交时存空
+  await els.get("#llm-liked-prompt-reset").dispatch("click");
+  assert.strictEqual(els.get("#llm-liked-prompt").value, PROMPT_TEMPLATES.liked);
+  assert.strictEqual(els.get("#save-bar").classList.contains("show"), true);
+  assert.strictEqual(global.collectConfig().FNMUSIC_LLM_LIKED_PROMPT, "");
+});
+
+test("自定义提示词：模板接口失败不影响使用，旧后端没有这两项时不提交", async () => {
+  reset();
+  // 模板接口失败：保留上一次拿到的默认模板，文本框照常可编辑
+  enqueue("/app/fnmusic-ext/api/llm/prompt-templates", new Error("down"));
+  const templates = await global.loadLlmPromptTemplates();
+  assert.deepStrictEqual(templates, PROMPT_TEMPLATES);
+  vm.runInThisContext('llmPromptTemplates = { liked: "", daily: "" };');  // 从没拿到过默认模板
+  enqueue("/app/fnmusic-ext/api/config", { values: {
+    FNMUSIC_LLM_DAILY_PROMPT_ENABLED: "true", FNMUSIC_LLM_DAILY_PROMPT: "多来点老歌 {count} 首",
+  }, schema: PROMPT_SCHEMA });
+  await global.loadConfig();
+  assert.strictEqual(els.get("#llm-daily-prompt-editor").hidden, false);
+  assert.strictEqual(els.get("#llm-daily-prompt").value, "多来点老歌 {count} 首");
+  await els.get("#llm-daily-prompt-reset").dispatch("click");  // 默认模板没拿到：不动已有内容
+  assert.strictEqual(els.get("#llm-daily-prompt").value, "多来点老歌 {count} 首");
+  assert.ok(els.get("#toast").textContent.includes("刷新页面"));
+  reset();
+  enqueue("/app/fnmusic-ext/api/config", { values: {}, schema: { FNMUSIC_LLM_BASE_URL: {} } });
+  await global.loadConfig();
+  const values = global.collectConfig();
+  assert.ok(!("FNMUSIC_LLM_LIKED_PROMPT" in values) && !("FNMUSIC_LLM_LIKED_PROMPT_ENABLED" in values));
+  assert.ok(!("FNMUSIC_LLM_DAILY_PROMPT" in values) && !("FNMUSIC_LLM_DAILY_PROMPT_ENABLED" in values));
+});
+
+test("自定义提示词：卡片在用量统计上方，开关、文本框、恢复默认按钮齐全", () => {
+  const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
+  const card = html.indexOf('<div class="card" id="llm-prompt-card">');
+  assert.ok(card > 0 && card < html.indexOf('<div class="card" id="llm-usage-card">'));
+  for (const el of ["llm-liked-prompt-on", "llm-liked-prompt", "llm-liked-prompt-reset",
+                    "llm-daily-prompt-on", "llm-daily-prompt", "llm-daily-prompt-reset"]) {
+    assert.ok(html.includes(`id="${el}"`), el);
+  }
+  assert.ok(html.includes('id="llm-liked-prompt-editor" hidden'));
+  assert.ok(html.includes('id="llm-daily-prompt-editor" hidden'));
+  assert.ok(/<textarea class="input" id="llm-liked-prompt"[^>]*maxlength="6000"/.test(html));
+  assert.ok(/<textarea class="input" id="llm-daily-prompt"[^>]*maxlength="6000"/.test(html));
+  const css = fs.readFileSync(path.join(__dirname, "static", "style.css"), "utf8");
+  assert.ok(css.includes("textarea.input"));
+  assert.ok(/\.llm-prompt-editor\[hidden\][^}]*\{ display: none; \}/.test(css));
+});
+
 test("大模型页面：无最大小时限制、初始隐藏且语义说明完整", () => {
   const html = fs.readFileSync(path.join(__dirname, "static", "index.html"), "utf8");
   const hours = html.match(/<input[^>]*id="liked-refresh-hours"[^>]*>/)[0];
@@ -431,7 +531,8 @@ test("大模型页面：无最大小时限制、初始隐藏且语义说明完�
   assert.ok(hours.includes('step="any"'));
   assert.ok(html.includes('id="llm-liked-settings" hidden'));
   assert.ok(html.includes('id="llm-api-warning" role="status" hidden'));
-  for (const phrase of ["不会自动启用", "首次被客户端获取", "不会到期或轮换", "本地有效、未收藏候选至少 20 首", "停止生成且不展示猜你喜欢"]) {
+  for (const phrase of ["不会自动启用", "首次被客户端获取", "停止生成且不展示猜你喜欢",
+                        "优先从本地曲库挑", "不再使用网易云自带的每日推荐"]) {
     assert.ok(html.includes(phrase), phrase);
   }
 });
@@ -5279,8 +5380,7 @@ test("大模型超时：HTML 结构、schema 回填、校验、标脏与旧后�
   assert.ok(llmSection.includes('id="llm-test-report"'), "大模型页应包含 #llm-test-report 报告区");
   const help = html.match(/<template data-help-id="llm">[\s\S]*?<\/template>/);
   assert.ok(help && help[0].includes("5–180 秒") && help[0].includes("大模型测试"), "帮助应说明超时与测试按钮");
-  assert.ok(help[0].includes("默认 60 秒") && help[0].includes("默认 120 秒"), "帮助应说明新的单次超时与构建总预算");
-  assert.ok(help[0].includes("自动按「单次超时 + 60 秒」抬高"), "帮助应说明总预算随单次超时自动抬高（issue #182）");
+  assert.ok(help[0].includes("默认 60 秒") && help[0].includes("模型响应慢时可以调大"), "帮助应说明超时可调大（issue #182）");
 
   reset();
   enqueue("/app/fnmusic-ext/api/config", {

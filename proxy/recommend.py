@@ -42,6 +42,11 @@ except ImportError:  # 直跑场景（非包导入）
     import llm_usage
 
 try:
+    from . import llm_prompts
+except ImportError:  # 直跑场景（非包导入）
+    import llm_prompts
+
+try:
     from .fnlog import redact as _fnlog_redact
 except ImportError:  # 直跑场景（非包导入）
     try:
@@ -955,21 +960,10 @@ def build_llm_prompt(
 
     history_block = _block(play_seeds, "（暂无最近播放）")
     fav_block = _block(favorite_seeds, "（暂无收藏）")
-    return f"""你是音乐推荐引擎。根据用户最近收听和收藏口味，生成 {count} 首可在线检索的「每日推荐」候选。
-
-必须同时覆盖这些维度（每首标注 dimension）：
-- artist：同歌手或高度相关合作歌手的其他作品
-- language：同一语种的其他歌手
-- genre：相同或相邻曲风（流行/摇滚/民谣/电子/古风/R&B 等）
-- type：歌曲类型气质（抒情、热血、怀旧、舞曲、ACG 等）
-
-约束：
-1. 不要推荐用户已经收藏或最近听过的「歌名+歌手」组合。
-2. 不要推荐仅存在于用户本地曲库、网上很难搜到的冷门私货。
-3. 结果要多样：四个 dimension 都要出现，避免全是同一歌手。
-4. 必须正好输出 {count} 首。
-5. 只输出 JSON 数组，不要 markdown，不要解释。
-6. 每项字段：title, artist, album, language, genre, type, dimension, reason。
+    # 推荐要求可由用户自定义；收听/收藏数据始终由代码追加。默认模板拼出来的
+    # 结果与改造前逐字相同，自定义时再补一句输出约定，保证还能解析。
+    instruction, customized = llm_prompts.daily_instruction(count)
+    prompt = f"""{instruction}
 
 最近收听：
 {history_block}
@@ -977,6 +971,12 @@ def build_llm_prompt(
 收藏：
 {fav_block}
 """
+    if customized:
+        prompt += (
+            f"\n输出要求：只输出 JSON 数组，不要 markdown，不要解释；正好 {count} 项，"
+            "每项字段：title, artist, album, language, genre, type, dimension, reason。"
+        )
+    return prompt
 
 
 def parse_llm_recommendations(text: str) -> list[dict]:

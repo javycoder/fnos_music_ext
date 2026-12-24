@@ -26,6 +26,22 @@ from proxy.self_update import (
 )
 
 
+def test_capability_opens_when_upgrade_route_responds(monkeypatch):
+    import proxy.self_update as su
+
+    monkeypatch.setattr(su, "os", SimpleNamespace(
+        name="posix", getuid=lambda: 0, path=SimpleNamespace(exists=lambda _path: True)))
+    monkeypatch.setattr(su, "normalize_arch", lambda: "amd64")
+    with patch("shutil.which", return_value="/usr/bin/systemd-run"), \
+         patch.object(su, "NativeAppCenterClient") as client:
+        client.return_value.check_capability.return_value = True
+        cap = su.get_capability()
+    assert cap["allowed"] is True
+    assert cap["native_upgrade"] is True
+    assert cap["backend"] == "appcenter-rpc"
+    assert cap["error_code"] == ""
+
+
 def test_get_capability_stays_closed_until_upgrade_is_verified():
     cap = get_capability()
     assert cap["allowed"] is False
@@ -288,8 +304,32 @@ def test_native_app_center_client_flow():
             "code": 0,
             "data": {"wizardInfo": {"installedVolumeID": 2}},
         }
-        vol = client.get_update_info("fnmusic-ext", "2.12.4-0")
+        vol, confirmation = client.get_update_info("fnmusic-ext", "2.12.4-0")
         assert vol == 2
+        assert confirmation == ""
+
+    with patch.object(client, "_request") as mock_req:
+        mock_req.return_value = {
+            "code": 0,
+            "data": {
+                "packageVerification": {
+                    "status": "unsigned",
+                    "requiresConfirmation": True,
+                    "fingerprint": "abc123",
+                },
+                "wizardInfo": {"installedVolumeID": 2},
+            },
+        }
+        vol, confirmation = client.get_update_info("fnmusic-ext", "2.12.4-0", package_type="path")
+        assert vol == 2
+        assert confirmation == "abc123"
+        mock_req.return_value = {"code": 0, "data": {"taskId": "update-task-fp"}}
+        task_id = client.submit_update(
+            "fnmusic-ext", "2.12.4-0", 2, package_type="path", signature_confirmation=confirmation)
+        assert task_id == "update-task-fp"
+        sent = mock_req.call_args.args[2]["systemParameters"]
+        assert sent["signatureConfirmation"] == "abc123"
+        assert sent["installVolumeID"] == 2
 
     with patch.object(client, "_request") as mock_req:
         # submit_update
@@ -536,18 +576,20 @@ def test_unverified_installer_blocks_both_job_entrypoints(queued_update, monkeyp
     import proxy.self_update as su
 
     job_dir, snap = queued_update
-    monkeypatch.setattr(su, "os", SimpleNamespace(name="posix", getuid=lambda: 0, path=os.path))
+    monkeypatch.setattr(su, "os", SimpleNamespace(
+        name="posix", getuid=lambda: 0, path=SimpleNamespace(exists=lambda _path: True)))
     monkeypatch.setattr(su, "normalize_arch", lambda: "amd64")
     with patch("shutil.which", return_value="/usr/bin/systemd-run"), \
          patch.object(su, "get_job_base_dir") as job_base, \
          patch.object(su, "_download_and_verify") as download, \
          patch.object(su, "NativeAppCenterClient") as client:
+        client.return_value.check_capability.return_value = False
         status, payload = su.start_update_job(snap.target_id)
         assert status == 503 and payload["error_code"] == "INSTALLER_UNVERIFIED"
         assert su.execute_job(job_dir) == 5
     job_base.assert_not_called()
     download.assert_not_called()
-    client.assert_not_called()
+    assert client.return_value.check_capability.called
     state = su._read_job_state(job_dir)
     assert state.status == "failed" and state.error_code == "INSTALLER_UNVERIFIED"
 

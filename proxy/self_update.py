@@ -234,9 +234,11 @@ def get_capability() -> dict[str, Any]:
         code, reason = "WORKER_UNAVAILABLE", "缺少独立安装任务运行环境"
     elif not os.path.exists(DAEMON_SOCKET):
         code, reason = "DAEMON_UNAVAILABLE", "飞牛应用中心服务不可用"
+    elif NativeAppCenterClient(DAEMON_SOCKET).check_capability():
+        # Empty update/info answering 10030 means this host can stage and upgrade.
+        # Unsigned packages still need the fingerprint echoed back; see get_update_info.
+        code, reason = "", ""
     else:
-        # CLI is a no-op for installed apps; the current RPC failed the isolated
-        # upgrade probe. Do not enable installation based on socket/route probes.
         code, reason = "INSTALLER_UNVERIFIED", "当前系统的自动安装尚未通过完整升级验证，请在应用中心手动安装 FPK"
     return {
         "allowed": not bool(code),
@@ -547,7 +549,7 @@ class NativeAppCenterClient:
             time.sleep(1.0)
         raise TimeoutError("暂存安装包超时")
 
-    def get_update_info(self, app_name: str, version: str, package_type: str = "fpk") -> int:
+    def get_update_info(self, app_name: str, version: str, package_type: str = "fpk") -> tuple[int, str]:
         res = self._request("POST", "/rpc/v1/update/info", {
             "appName": app_name,
             "updateVersion": version,
@@ -558,25 +560,36 @@ class NativeAppCenterClient:
             raise RuntimeError(f"查询升级信息失败: code {res.get('code')} {res.get('msg')}")
         data = res.get("data") or {}
         verification = data.get("packageVerification") or {}
+        confirmation = ""
         if verification.get("requiresConfirmation") is True:
-            raise UpdateTargetError("INSTALL_CONFIRMATION_REQUIRED", "安装包需要在飞牛应用中心确认签名信息，未自动提交安装")
+            # Published packages are unsigned. The app center accepts the upgrade
+            # when the fingerprint from this response is sent back as confirmation.
+            fingerprint = verification.get("fingerprint")
+            if verification.get("status") == "unsigned" and isinstance(fingerprint, str) and fingerprint.strip():
+                confirmation = fingerprint.strip()
+            else:
+                raise UpdateTargetError("INSTALL_CONFIRMATION_REQUIRED", "安装包需要在飞牛应用中心确认签名信息，未自动提交安装")
         wizard_info = data.get("wizardInfo") or {}
         volume_id = wizard_info.get("installedVolumeID")
         if not isinstance(volume_id, int) or volume_id <= 0:
             raise RuntimeError("无法识别已安装应用存储卷")
-        return volume_id
+        return volume_id, confirmation
 
-    def submit_update(self, app_name: str, version: str, volume_id: int, package_type: str = "fpk") -> str:
+    def submit_update(self, app_name: str, version: str, volume_id: int, package_type: str = "fpk",
+                      signature_confirmation: str = "") -> str:
+        parameters: dict[str, Any] = {
+            "agreedToProtocol": True,
+            "installVolumeID": volume_id,
+            "dataVolumeId": volume_id,
+            "immediateStart": False,
+        }
+        if signature_confirmation:
+            parameters["signatureConfirmation"] = signature_confirmation
         res = self._request("POST", "/rpc/v1/update/task", {
             "appName": app_name,
             "updateVersion": version,
             "packageType": package_type,
-            "systemParameters": {
-                "agreedToProtocol": True,
-                "installVolumeID": volume_id,
-                "dataVolumeId": volume_id,
-                "immediateStart": False,
-            },
+            "systemParameters": parameters,
             "customParameters": [],
             "language": "zh-CN",
         })
@@ -710,8 +723,11 @@ def execute_job(job_dir: Path) -> int:
         package_type = staged.get("packageType")
         if package_type not in ("path", "fpk"):
             raise RuntimeError("应用中心未返回支持的安装包类型")
-        volume_id = client.get_update_info("fnmusic-ext", staged_ver, package_type=package_type)
-        task_id = client.submit_update("fnmusic-ext", staged_ver, volume_id, package_type=package_type)
+        volume_id, signature_confirmation = client.get_update_info(
+            "fnmusic-ext", staged_ver, package_type=package_type)
+        task_id = client.submit_update(
+            "fnmusic-ext", staged_ver, volume_id, package_type=package_type,
+            signature_confirmation=signature_confirmation)
         job.daemon_task_id = task_id
         _save_job_state(job_dir, job)
 

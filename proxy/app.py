@@ -821,6 +821,11 @@ _ENV_WATCH_KEYS: dict[str, tuple[str, str]] = {
     "FNMUSIC_LLM_MAX_TOKENS": ("", "runtime_int"),
     "FNMUSIC_LLM_DAILY_TOKEN_LIMIT": ("", "runtime_int"),
     "FNMUSIC_LLM_EXTRA_BODY": ("", "str"),
+    # 自定义提示词：文本以单行 JSON 字符串存放，运行期由 llm_prompts 读环境；取消勾选不清空文本
+    "FNMUSIC_LLM_LIKED_PROMPT_ENABLED": ("", "strict_bool"),
+    "FNMUSIC_LLM_LIKED_PROMPT": ("", "str"),
+    "FNMUSIC_LLM_DAILY_PROMPT_ENABLED": ("", "strict_bool"),
+    "FNMUSIC_LLM_DAILY_PROMPT": ("", "str"),
     "FNMUSIC_LLM_DAILY_ENABLED": ("llm_daily_enabled", "strict_bool"),
     "FNMUSIC_LLM_LIKED_ENABLED": ("llm_liked_enabled", "strict_bool"),
     "FNMUSIC_LIKED_REFRESH_HOURS": ("liked_refresh_hours", "liked_hours"),
@@ -1338,11 +1343,8 @@ def _due_liked_accounts(db_path: str, fingerprint: str, now: float) -> list[str]
     for user_guid in dict.fromkeys(localrec.list_user_guids(db_path)):
         if not user_guid.strip() or user_guid == "shared":
             continue
-        if not localrec.llm_build_due(user_guid, fingerprint, now, db_path=db_path):
-            continue
-        rows = localrec.read_library(db_path, user_guid)
-        if sum(bool(row.get("valid") and not row.get("favorite") and row.get("guid"))
-               for row in rows) >= 20:
+        # 没有本地可推荐的歌、也没有收听/收藏记录的账号，llm_build_due 直接判为不到期
+        if localrec.llm_build_due(user_guid, fingerprint, now, db_path=db_path):
             due.append(user_guid)
     return due
 
@@ -1428,7 +1430,9 @@ def _refresh_recommend_config(changed: list[str] | set[str]) -> None:
     source_changed = bool(_SOURCE_CONF_KEYS & changes)
     connection_changed = bool({"llm_base_url", "llm_model", "FNMUSIC_LLM_API_KEY",
                                "FNMUSIC_LLM_PROTOCOL", "FNMUSIC_LLM_EXTRA_BODY"} & changes)
-    liked_changed = source_changed or connection_changed or bool(
+    liked_prompt_changed = bool({"FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "FNMUSIC_LLM_LIKED_PROMPT"} & changes)
+    daily_prompt_changed = bool({"FNMUSIC_LLM_DAILY_PROMPT_ENABLED", "FNMUSIC_LLM_DAILY_PROMPT"} & changes)
+    liked_changed = source_changed or connection_changed or liked_prompt_changed or bool(
         {"llm_liked_enabled", "liked_size"} & changes
     )
     if source_changed:
@@ -1436,13 +1440,13 @@ def _refresh_recommend_config(changed: list[str] | set[str]) -> None:
         _cancel_daily_tasks()
         logger.info("音源配置变化(%s)：已失效当日推荐缓存 %d 个",
                     ",".join(sorted(_SOURCE_CONF_KEYS & changes)), removed)
-    elif ("llm_daily_enabled" in changes
+    elif (("llm_daily_enabled" in changes or daily_prompt_changed)
           or (connection_changed and CONF.get("llm_daily_enabled"))):
-        # LLM usage/connection changes affect daily only. A public hot chart
+        # LLM usage/connection/prompt changes affect daily only. A public hot chart
         # and today's Netease source-slot owner are unrelated and must survive.
         removed = _invalidate_daily_llm_cache()
         _cancel_daily_tasks({"daily"})
-        logger.info("大模型每日推荐用途/连接变化：已失效每日推荐缓存 %d 个", removed)
+        logger.info("大模型每日推荐用途/连接/提示词变化：已失效每日推荐缓存 %d 个", removed)
     if liked_changed:
         _LIKED_EPOCH += 1
         tasks = list(_LIKED_TASKS.values())

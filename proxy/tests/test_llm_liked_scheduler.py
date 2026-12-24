@@ -15,6 +15,7 @@ from starlette.requests import Request
 from proxy import app as pa
 from proxy import localrecommend as localrec
 from proxy import recommend as rec
+from proxy.env_merge import quote_env_value
 from proxy.tests.test_recommend import _make_local_db
 
 
@@ -69,11 +70,11 @@ def test_discovery_off_loop_deduplicates_and_serializes_accounts(monkeypatch):
 
     def users(_db):
         discoveries.append(threading.get_ident())
-        return ["u1", "u2", "u1", "shared", "", "too-small"]
+        return ["u1", "u2", "u1", "shared", "", "empty", "tiny"]
 
+    # 账号有没有可推荐的歌、有没有收听记录由 llm_build_due 判定：不再看本地是否满 20 首
     monkeypatch.setattr(localrec, "list_user_guids", users)
-    monkeypatch.setattr(localrec, "read_library", lambda _db, user: rows[:19] if user == "too-small" else rows)
-    monkeypatch.setattr(localrec, "llm_build_due", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(localrec, "llm_build_due", lambda user, *_args, **_kwargs: user != "empty")
 
     async def scenario():
         entered = []
@@ -96,14 +97,14 @@ def test_discovery_off_loop_deduplicates_and_serializes_accounts(monkeypatch):
         monkeypatch.setattr(localrec, "build_llm_bundle", build)
         await pa._schedule_liked_builds(pa.app)
         await asyncio.wait_for(first.wait(), 2)
-        assert set(pa._LIKED_TASKS) == {"u1", "u2"}
+        assert set(pa._LIKED_TASKS) == {"u1", "u2", "tiny"}
         original = dict(pa._LIKED_TASKS)
         await pa._schedule_liked_builds(pa.app)
         assert pa._LIKED_TASKS == original
         assert len(entered) == 1
         release.set()
         await asyncio.gather(*original.values())
-        assert entered == ["u1", "u2"]
+        assert entered == ["u1", "u2", "tiny"]
         assert max_active == 1
         assert not pa._LIKED_TASKS
 
@@ -185,7 +186,8 @@ def test_cancelled_old_finally_keeps_replacement_and_epoch_rejects_stale(monkeyp
 
 
 @pytest.mark.parametrize("changed", ["llm_liked_enabled", "liked_size", "llm_model", "llm_base_url",
-                                     "FNMUSIC_LLM_API_KEY", "lx_source_url", "lx_source_list"])
+                                     "FNMUSIC_LLM_API_KEY", "lx_source_url", "lx_source_list",
+                                     "FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "FNMUSIC_LLM_LIKED_PROMPT"])
 def test_relevant_reload_cancels_invalidates_and_wakes(changed, monkeypatch):
     invalidated = Mock(return_value=0)
     monkeypatch.setattr(localrec, "invalidate_llm_bundles", invalidated)
@@ -235,6 +237,37 @@ def test_api_key_only_reload_and_no_change_save(tmp_path, monkeypatch):
     invalidated.assert_called_once()
 
 
+def test_prompt_reload_reaches_environment_and_invalidates_daily(tmp_path, monkeypatch):
+    """提示词以单行 JSON 存放：热加载后运行期读到原文；改每日推荐提示词只失效每日推荐缓存。"""
+    monkeypatch.delenv("FNMUSIC_LLM_DAILY_PROMPT", raising=False)
+    monkeypatch.delenv("FNMUSIC_LLM_DAILY_PROMPT_ENABLED", raising=False)
+    day = rec.today_key()
+    rec.save_daily_cache("u1", day, {"marker": "daily"}, "daily")
+    rec.save_daily_cache("u1", day, {"marker": "hot"}, "hot")
+    monkeypatch.setattr(localrec, "invalidate_llm_bundles", Mock(return_value=0))
+    monkeypatch.setitem(pa.CONF, "llm_daily_enabled", True)
+    env = tmp_path / "settings.env"
+    text = "多推荐老歌 {count} 首\n第二行"
+    stored = quote_env_value(json.dumps(text, ensure_ascii=False))
+    enabled = "FNMUSIC_LLM_DAILY_PROMPT_ENABLED"
+    prompt_key = "FNMUSIC_LLM_DAILY_PROMPT"
+    env.write_text(f"{enabled}='true'\n{prompt_key}={stored}\n", encoding="utf-8")
+    changes = pa.apply_env_hot_reload(str(env))
+    assert changes == [enabled, prompt_key]
+    assert localrec.llm_prompts.custom_prompt(enabled, prompt_key) == text
+    pa._refresh_recommend_config(changes)
+    assert not Path(rec.cache_path("u1", day, "daily")).exists()
+    assert Path(rec.cache_path("u1", day, "hot")).exists() and pa._LIKED_EPOCH == 0
+    # 取消勾选：运行期回到默认模板，文本原样留在环境里，下次勾选接着用
+    rec.save_daily_cache("u1", day, {"marker": "daily-again"}, "daily")
+    env.write_text(f"{enabled}='false'\n{prompt_key}={stored}\n", encoding="utf-8")
+    assert pa.apply_env_hot_reload(str(env)) == [enabled]
+    assert os.environ[prompt_key] == json.dumps(text, ensure_ascii=False)
+    assert localrec.llm_prompts.custom_prompt(enabled, prompt_key) is None
+    pa._refresh_recommend_config([enabled])
+    assert not Path(rec.cache_path("u1", day, "daily")).exists()
+
+
 @pytest.mark.parametrize("key,value", [
     ("FNMUSIC_LIKED_SIZE", "bad"), ("FNMUSIC_LIKED_SIZE", "101"),
     ("FNMUSIC_LIKED_SIZE", "-1"), ("FNMUSIC_LIKED_SIZE", "inf"),
@@ -242,6 +275,7 @@ def test_api_key_only_reload_and_no_change_save(tmp_path, monkeypatch):
     ("FNMUSIC_LIKED_REFRESH_HOURS", "-inf"), ("FNMUSIC_LIKED_REFRESH_HOURS", "0.1"),
     ("FNMUSIC_LLM_LIKED_ENABLED", "typo"), ("FNMUSIC_SEARCH_TIMEOUT", "nan"),
     ("FNMUSIC_LLM_TIMEOUT_S", "inf"), ("FNMUSIC_REC_SEARCH_CONCURRENCY", "nan"),
+    ("FNMUSIC_LLM_LIKED_PROMPT_ENABLED", "typo"), ("FNMUSIC_LLM_DAILY_PROMPT_ENABLED", "on"),
 ])
 def test_invalid_reload_does_not_poison_environment(tmp_path, key, value):
     before_env = os.environ.get(key)
