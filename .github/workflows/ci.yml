@@ -145,7 +145,7 @@ jobs:
           trap 'rm -rf "$app_tmp"' EXIT
           tar -xzf "$fpk_file" -C "$app_tmp" app.tgz
           for path in ui/config ui/images/icon_64.png ui/images/icon_256.png \
-            config/privilege config/resource repo/proxy/llm_usage.py repo/FNMUSIC_COMPAT.json; do
+            config/privilege config/resource repo/proxy/llm_usage.py repo/proxy/llm_prompts.py repo/FNMUSIC_COMPAT.json; do
             tar -tzf "$app_tmp/app.tgz" | grep -qx "$path" || {
               echo "ERROR: app.tgz 缺少 $path" >&2; exit 1; }
           done
@@ -286,6 +286,7 @@ jobs:
           docker run -d --name "$name" --network none \
             -v /tmp/fnrepo-webui:/repo fnmusic-sources:ci
           docker exec "$name" test -s /srv/proxy/llm_usage.py
+          docker exec "$name" test -s /srv/proxy/llm_prompts.py
           docker exec -w /srv/webui-service "$name" python -c 'import app'
           ready=0
           for attempt in $(seq 1 40); do

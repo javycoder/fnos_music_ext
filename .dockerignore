@@ -18,6 +18,7 @@ proxy/*
 !proxy/netease_legacy.py
 !proxy/publicplaylists.py
 !proxy/version.py
+!proxy/llm_prompts.py
 !proxy/llm_usage.py
 !proxy/media_url.py
 # A 组（主智能体）共享七档音质策略，逐團隊并行合入期间先放行
