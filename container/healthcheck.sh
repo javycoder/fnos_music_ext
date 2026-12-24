@@ -82,7 +82,8 @@ check_lx_http() {
 }
 
 # 当前音源为已安装的第三方插件：检查插件槽位进程与 /healthz（其余内置音源不要求运行）
-PLUGIN_SOURCE_ID="$(grep -E "^[[:space:]]*(export[[:space:]]+)?FNMUSIC_SOURCE=" "$ENV_FILE" 2>/dev/null \n    | tail -n1 | cut -d= -f2- | sed -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
+PLUGIN_SOURCE_ID="$(grep -E "^[[:space:]]*(export[[:space:]]+)?FNMUSIC_SOURCE=" "$ENV_FILE" 2>/dev/null \
+    | tail -n1 | cut -d= -f2- | sed -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
 PLUGIN_ACTIVE="false"
 case "$PLUGIN_SOURCE_ID" in
     ""|musicdl|netease|musicbox|lxmusic|lx) ;;
@@ -103,7 +104,9 @@ if [ "$PLUGIN_ACTIVE" != "true" ]; then
     # 网易云歌单常驻（issue #38）：musicbox 非当前音源但常驻开启时应常驻运行。
     # 只捕捉崩溃循环（FATAL/BACKOFF）；webui 对账的主动停止（如未登录回收）属
     # 正常态，不算失败——避免 cookie 失效期间容器长期 unhealthy。
-    if [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" != "true" ] \n       && [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \n       && [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ]; then
+    if [ "$(env_flag FNMUSIC_NETEASE_ENABLED)" != "true" ] \
+       && [ "$(env_flag FNMUSIC_NETEASE_PLAYLIST_RESIDENT)" = "true" ] \
+       && [ "$(env_flag FNMUSIC_NETEASE_MY_PLAYLISTS)" = "true" ]; then
         checked=$((checked + 1))
         _mb_state="$(supervisorctl -c "$SUP_CONF" status netease 2>/dev/null || supervisorctl -c "$SUP_CONF" status musicbox 2>/dev/null || true)"
         case "$_mb_state" in

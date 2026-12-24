@@ -143,7 +143,8 @@ wait_ready() {
 
 # 当前音源（单选）：权威键 FNMUSIC_SOURCE 优先——内置 id 直接生效、已安装的第三方
 # 插件拉起插件槽位 source-plugin；未配置时沿用三个旧开关（兼容存量部署）。
-CURRENT_SOURCE_VALUE="$(grep -E "^[[:space:]]*(export[[:space:]]+)?FNMUSIC_SOURCE=" "$ENV_FILE" 2>/dev/null \n    | tail -n1 | cut -d= -f2- | sed -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
+CURRENT_SOURCE_VALUE="$(grep -E "^[[:space:]]*(export[[:space:]]+)?FNMUSIC_SOURCE=" "$ENV_FILE" 2>/dev/null \
+    | tail -n1 | cut -d= -f2- | sed -e "s/^['\"]//" -e "s/['\"]$//" -e 's/[[:space:]]*$//' || true)"
 SOURCES_DATA_DIR="${SOURCES_DATA_DIR:-/data}"
 if [ -n "$CURRENT_SOURCE_VALUE" ]; then
     case "$CURRENT_SOURCE_VALUE" in

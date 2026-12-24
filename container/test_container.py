@@ -331,6 +331,75 @@ def test_healthcheck_plugin_source_requires_slot(tmp_path):
     assert "status lxmusic" not in calls
 
 
+@pytest.mark.parametrize("state,healthy", [("RUNNING", True), ("BACKOFF", False), ("FATAL", False)])
+def test_healthcheck_resident_netease_crash_loop(tmp_path, state, healthy):
+    """非网易音源 + 歌单常驻：常驻进程 FATAL/BACKOFF（崩溃循环）时健康检查必须失败。
+
+    这段判断原先因续行被写坏（`[ ... ] n && ...` 恒为假）而静默失效，此前没有用例覆盖。
+    """
+    log = tmp_path / "ctl.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    ctl = fake_bin / "supervisorctl"
+    ctl.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{log}"\n'
+        'case "$1" in pid) exit 0 ;; esac\n'
+        'case " $* " in *" status netease "*|*" status musicbox "*) '
+        f'echo "netease {state} pid 1" ;; esac\n'
+        'echo "musicdl RUNNING pid 1"\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    ctl.chmod(0o755)
+    curl = fake_bin / "curl"
+    curl.write_text("#!/bin/sh\nprintf 200\n", encoding="utf-8")
+    curl.chmod(0o755)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "FNMUSIC_MUSICDL_ENABLED=true\nFNMUSIC_NETEASE_ENABLED=false\n"
+        "FNMUSIC_NETEASE_PLAYLIST_RESIDENT=true\nFNMUSIC_NETEASE_MY_PLAYLISTS=true\n"
+        "FNMUSIC_WEBUI_ENABLED=false\n",
+        encoding="utf-8",
+    )
+    env = {
+        "PATH": f"{fake_bin}:{os.environ['PATH']}",
+        "ENV_FLAG_LIB": str(CONTAINER_DIR / "env_flag.sh"),
+        "SUPERVISOR_CONF": "/nonexistent/supervisord.conf",
+        "FNMUSIC_ENV_FILE": str(env_file),
+        "SOURCES_DATA_DIR": str(tmp_path / "data"),
+    }
+    proc = subprocess.run(["sh", str(CONTAINER_DIR / "healthcheck.sh")],
+                          capture_output=True, text=True, timeout=30, env=env)
+    output = proc.stderr + proc.stdout
+    assert "status netease" in log.read_text(encoding="utf-8"), output
+    if healthy:
+        assert proc.returncode == 0, output
+    else:
+        assert proc.returncode == 1, output
+        assert "常驻进程崩溃循环" in proc.stderr
+
+
+def test_shell_scripts_use_real_line_continuations():
+    """续行必须是真实的换行。脚本里出现字面的「反斜杠 n + 缩进 + 管道 / && / ||」，
+    说明补丁把换行写坏了：轻则给命令多传一个叫 n 的参数，重则让 `[` 条件恒为假
+    （healthcheck 的常驻崩溃循环检查就这样静默失效过）。"""
+    suspicious = re.compile(re.escape("\\") + r"n[ \t]{2,}(?:\||&&|\|\|)")
+    offenders = []
+    for dirpath, dirnames, filenames in os.walk(REPO_ROOT):
+        dirnames[:] = [name for name in dirnames
+                       if not name.startswith(".") and name not in ("node_modules", "sources-data")]
+        for filename in filenames:
+            if not filename.endswith(".sh"):
+                continue
+            path = Path(dirpath) / filename
+            text = path.read_text(encoding="utf-8")
+            for lineno, line in enumerate(text.split("\n"), 1):
+                if suspicious.search(line):
+                    offenders.append(f"{path.relative_to(REPO_ROOT)}:{lineno}")
+    assert not offenders, "续行被写成了字面的反斜杠 n：" + ", ".join(offenders)
+
+
 # ---------------------------------------------------------------- 网易云歌单常驻
 
 def _seed_musicbox_cookie(tmp_path) -> None:
