@@ -101,7 +101,7 @@
 
 musicdl 平台编号与短名见 [平台清单](musicdl-service/PLATFORMS.md)。洛雪兼容层基于 [XCQ0607/lxserver](https://github.com/XCQ0607/lxserver)，不保证所有第三方脚本兼容或长期有效。
 
-**第三方音乐源（插件）** 遵循 [音乐源实现规范 v1](docs/MUSIC_SOURCE_SPEC.md)，只实现规范里的能力接口，进程生命周期、音质降档、落盘决策与安装卸载都由应用主体负责。统一通过部署目录下的 `sourcectl.sh` 安装/卸载，无需重启管理页即自动出现或隐藏（详见 [安装指南](docs/INSTALL.md#third-party-source)）：
+**第三方音乐源（插件）** 遵循 [音乐源实现规范 v1](docs/MUSIC_SOURCE_SPEC.md)，只实现规范里的能力接口，进程生命周期、音质降档、落盘决策与安装卸载都由应用主体负责。宿主当前接入的是搜索、详情、取流与歌词四项核心能力，榜单、歌单、推荐、账号等扩展能力的接口形状已在规范中预留、暂不调用。统一通过部署目录下的 `sourcectl.sh` 安装/卸载，无需重启管理页即自动出现或隐藏（详见 [安装指南](docs/INSTALL.md#third-party-source)）：
 
 ```bash
 sudo ./sourcectl.sh install <zip | 目录 | URL>   # 校验 → 装依赖 → 冒烟检查 → 失败回滚
