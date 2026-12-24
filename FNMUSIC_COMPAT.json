@@ -1,9 +1,9 @@
 {
-  "extension_version": "3.4.2-0",
+  "extension_version": "3.5.0-0",
   "music_versions": [
     "1.0.10",
     "1.1.19"
   ],
-  "checked_at": "2026-12-23",
-  "notes": "1.0.10 为既有适配基线。2026-12-23 已在飞牛 NAS 上只读核对官方 trim.music 应用清单（/var/apps/trim.music/manifest）与 /music/api/v1/sys/config，版本仍为 1.1.19。此记录仅说明适配依据，不限制运行时版本。"
+  "checked_at": "2026-12-24",
+  "notes": "1.0.10 为既有适配基线。2026-12-24 已在飞牛 NAS 上只读核对官方 trim.music 应用清单（/var/apps/trim.music/manifest），版本仍为 1.1.19。此记录仅说明适配依据，不限制运行时版本。"
 }
