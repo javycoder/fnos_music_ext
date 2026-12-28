@@ -5434,6 +5434,60 @@ def _cover_url_of(info: dict | None) -> str:
     return str(src.get("cover_url") or src.get("coverUrl") or src.get("coverURL") or "").strip()
 
 
+def _usable_cover_url(url: str) -> str:
+    cover = str(url or "").strip()
+    if cover and _KW_TEXT_COVER_HOST not in cover:
+        return cover
+    return ""
+
+
+def _local_cover_url(guid: str, info: dict | None = None) -> str:
+    """入库和封面接口共用的本地封面地址。不访问源站。
+
+    顺序：调用方地址 → 搜索登记 → 已出图映射 → 推荐/歌单缓存 → 历史/收藏/自建歌单快照。
+    `_KW_TEXT_COVER_HOST` 定义在本文件后部，这里只在运行时读取。
+    """
+    cover = _cover_url_of(info)
+    if cover:
+        return cover
+    guid = str(guid or "").strip()
+    if not guid:
+        return ""
+    cover = _usable_cover_url(_cover_url_of(_online_meta_get(guid)))
+    if cover:
+        return cover
+    mapped = _usable_cover_url(_cover_guid_url_lookup(guid))
+    if mapped:
+        return mapped
+    cover = _usable_cover_url(_cover_url_of(_lookup_playlist_cache_track(guid)))
+    if cover:
+        return cover
+    return _usable_cover_url(_cover_url_of(_lookup_online_snapshot(guid)))
+
+
+async def _ensure_src_cover_url(request: Request, guid: str, src: dict | None) -> None:
+    """异步入库前补齐封面地址。本地都没有时才向音源拉一次详情。"""
+    if not isinstance(src, dict):
+        return
+    cover = _cover_url_of(src) or _local_cover_url(guid, src)
+    if cover:
+        src["cover_url"] = cover
+        return
+    try:
+        data = await _online_info(request, guid, include_lyric=False)
+    except Exception as exc:
+        logger.info("cover detail missed for %s: %s", guid, type(exc).__name__)
+        return
+    cover = _usable_cover_url(_cover_url_of(data))
+    if cover:
+        src["cover_url"] = cover
+
+
+def _history_snapshot_cover(guid: str, payload: dict | None = None, retained: dict | None = None) -> str:
+    """播放历史快照用的封面地址：客户端上报 → 搜索会话 → 本地登记。"""
+    return _cover_url_of(payload) or _cover_url_of(retained) or _local_cover_url(guid)
+
+
 def _item_meta_richness(it: dict) -> int:
     """条目元数据丰富度：title/album 各 1 分。用于"更全的快照覆盖残缺的"合并。"""
     it = it if isinstance(it, dict) else {}
@@ -7986,13 +8040,8 @@ async def search_suggest(request: Request):
     return JSONResponse(content=upstream_json, status_code=upstream_resp.status_code, headers=resp_headers)
 
 
-def _lookup_online_snapshot(guid: str) -> "dict | None":
-    """按 guid 在在线播放历史/在线收藏的用户快照里反查曲目元数据（issue #28）。
-
-    两个存储都按用户分文件且量小（历史 ≤500 条/用户），tee 转正是低频路径，
-    顺序扫描可接受；命中即返回含 title/artist/album 的快照 dict。
-    """
-    # ① 在线播放历史（play_history/<user>.json，条目最新的在末尾，倒序找）
+def _iter_online_snapshots(guid: str):
+    """按播放历史、在线收藏、自建歌单的顺序产出命中快照。"""
     try:
         root = dailyrec.play_history_dir()
         for name in sorted(os.listdir(root)):
@@ -8010,10 +8059,9 @@ def _lookup_online_snapshot(guid: str) -> "dict | None":
                 if isinstance(it, dict) and it.get("guid") == guid:
                     snap = it.get("track") if isinstance(it.get("track"), dict) else None
                     if snap and (snap.get("title") or snap.get("artist")):
-                        return snap
+                        yield snap
     except OSError:
         pass
-    # ② 在线收藏（online_favorites/<user>.json，形状同收藏下发条目）
     try:
         fav_root = CONF.get("fav_dir") or os.path.join(_HOME, "online_favorites")
         for name in sorted(os.listdir(fav_root)):
@@ -8031,11 +8079,9 @@ def _lookup_online_snapshot(guid: str) -> "dict | None":
                 if isinstance(it, dict) and it.get("guid") == guid:
                     snap = it.get("track") if isinstance(it.get("track"), dict) else None
                     if snap and (snap.get("title") or snap.get("artist")):
-                        return snap
+                        yield snap
     except OSError:
         pass
-    # ③ 歌单附加条目（playlist_tracks/<user>.json，{"items": {歌单guid: [条目]}}）：
-    # 只加过歌单、从未收藏/播放的歌也要能反查（官方绑定与 tee 兜底的元数据来源）
     try:
         plt_root = plt_dir()
         for name in sorted(os.listdir(plt_root)):
@@ -8056,10 +8102,30 @@ def _lookup_online_snapshot(guid: str) -> "dict | None":
                     if isinstance(it, dict) and it.get("guid") == guid:
                         snap = it.get("track") if isinstance(it.get("track"), dict) else None
                         if snap and (snap.get("title") or snap.get("artist")):
-                            return snap
+                            yield snap
     except OSError:
         pass
-    return None
+
+
+def _lookup_online_snapshot(guid: str) -> "dict | None":
+    """按 guid 在在线播放历史/在线收藏的用户快照里反查曲目元数据（issue #28）。
+
+    两个存储都按用户分文件且量小（历史 ≤500 条/用户），tee 转正是低频路径，
+    顺序扫描可接受。先取第一份带 title/artist 的快照，若它没有封面，继续向后
+    合并后续快照里的 cover_url，避免播放历史挡住收藏里的封面地址。
+    """
+    chosen = None
+    for snap in _iter_online_snapshots(guid):
+        if chosen is None:
+            chosen = dict(snap)
+            if _cover_url_of(chosen):
+                return chosen
+            continue
+        cover = _cover_url_of(snap)
+        if cover:
+            chosen["cover_url"] = cover
+            return chosen
+    return chosen
 
 
 def _track_in_list(tracks: Any, guid: str) -> dict | None:
@@ -8112,6 +8178,7 @@ def _tee_metadata_fallback(
     顺序：内存搜索会话（播放时会话必在、零 IO，首播时历史往往还没写）→
     推荐/网易账号歌单缓存 → 播放历史/收藏/自建歌单。
     缺哪个字段补哪个；已有的纯字符串专辑保持不变。封面 URL 只在调用方还没有时写入 dest_info。
+    标题已经齐全时，仍要继续补封面：历史和收藏快照经常没有 cover_url。
     """
     title, artist, album = (title or "").strip(), (artist or "").strip(), (album or "").strip()
     need_cover = not _cover_url_of(dest_info)
@@ -8131,6 +8198,12 @@ def _tee_metadata_fallback(
                 break
         if filled:
             logger.info("tee metadata fallback hit for %s: %s - %s", guid, artist, title)
+    # 标题齐全时上面的循环会整段跳过，封面仍可能缺失，所以这里单独再补一次。
+    if need_cover and isinstance(dest_info, dict):
+        cover = _local_cover_url(guid, dest_info)
+        if cover:
+            dest_info["cover_url"] = cover
+            need_cover = False
     if not (title and artist):
         logger.warning(
             "tee finalize missing metadata for %s (title=%r artist=%r)：将以 unknown 命名落盘，"
@@ -8348,14 +8421,23 @@ def _staged_write_lyric(dest_audio: str, text: str) -> bool:
 
 def _prepare_library_audio(path: str, guid: str, title: str, artist: str, album: str, src: dict) -> None:
     write_audio_tags(path, title, artist, album)
-    cover_url = _cover_url_of(src)
-    if cover_url and CONF.get("auto_cover", True):
-        try:
-            fetched = download_cover_bytes(cover_url)
-            if fetched and embed_audio_cover(path, fetched[0], fetched[1]):
-                logger.info("cover embedded for %s: %s", guid, path)
-        except Exception as exc:
-            logger.debug("cover embed step skipped for %s: %s", guid, type(exc).__name__)
+    cover_url = _cover_url_of(src) or _local_cover_url(guid, src)
+    if not cover_url:
+        logger.info("cover embed skipped for %s: missing cover_url", guid)
+        return
+    if not CONF.get("auto_cover", True):
+        return
+    try:
+        fetched = download_cover_bytes(cover_url)
+        if not fetched:
+            logger.info("cover embed skipped for %s: download failed", guid)
+            return
+        if embed_audio_cover(path, fetched[0], fetched[1]):
+            logger.info("cover embedded for %s: %s", guid, path)
+        else:
+            logger.info("cover embed skipped for %s: embed failed or already present", guid)
+    except Exception as exc:
+        logger.info("cover embed skipped for %s: %s", guid, type(exc).__name__)
 
 
 def _install_library_audio_staged(part: str, guid: str, ext: str, title: str,
@@ -8629,14 +8711,14 @@ async def _promote_deferred_cache(headers: dict, guid: str, cached: str,
         title = strip_source_tag(title)
         if not (title and artist):
             return
+        await _ensure_src_cover_url(_synth_request(headers or {}), guid, src)
         ext = os.path.splitext(cached)[1].lstrip(".").lower() or "mp3"
         if CONF.get("tee_save_by_user"):
             user_guid = await _resolve_storage_user(headers)
             if not user_guid or not CONF.get("tee_save_enabled") or not CONF.get("tee_save_by_user"):
                 return
             await _copy_saved_audio_for_user(
-                guid, user_guid, cached, headers,
-                info={"title": title, "artist": artist, "album": album})
+                guid, user_guid, cached, headers, info=src)
             return
         dest, _reused = await asyncio.to_thread(
             _install_library_audio, cached, guid, ext, title, artist, album, src)
@@ -8681,14 +8763,14 @@ async def _promote_rolling_cache(guid: str, headers: "dict | None",
             logger.warning(
                 "rolling cache promote missing metadata for %s：保持缓存形态待自愈重试", guid)
             return
+        await _ensure_src_cover_url(_synth_request(headers or {}), guid, src)
         ext = os.path.splitext(cached)[1].lstrip(".").lower() or "mp3"
         if CONF.get("tee_save_by_user"):
             user_guid = await _resolve_storage_user(headers)
             if not user_guid:
                 return
             await _copy_saved_audio_for_user(
-                guid, user_guid, cached, headers,
-                info={"title": title, "artist": artist, "album": album})
+                guid, user_guid, cached, headers, info=src)
             return
         dest, _reused = await asyncio.to_thread(
             _install_library_audio, cached, guid, ext, title, artist, album, src)
@@ -9206,6 +9288,10 @@ def stream_tee_response(
                             and _fav_bind_pending(guid, user_guid)
                             for user_guid, intent in _bind_pending.get(guid, {}).items()
                         )
+                if tee_effective:
+                    info = dict(info) if isinstance(info, dict) else {}
+                    await _ensure_src_cover_url(
+                        _synth_request(trigger_headers or {}), guid, info)
                 if CONF.get("tee_save_by_user"):
                     meta = await asyncio.to_thread(
                         _tee_finalize, path, guid, ext, info, tee_effective, retained,
@@ -10141,6 +10227,9 @@ async def _full_fetch_download(guid: str, cred_headers: dict, force_mp3: bool = 
         if written < 1024 or (expected is not None and written != expected):
             raise RuntimeError(f"size mismatch written={written} expected={expected}")
         info = await _info_for_background_save(fake_request, guid, info)
+        if not isinstance(info, dict):
+            info = {}
+        await _ensure_src_cover_url(fake_request, guid, info)
         ext = ext or (info or {}).get("ext") or "mp3"
         if ext in _LOSSLESS_EXTS:
             ok, reason = await asyncio.to_thread(_check_audio_file, part)
@@ -10286,10 +10375,13 @@ async def _copy_saved_audio_for_user(guid: str, user_guid: str, source: str,
         title = strip_source_tag(title)
         if not (title and artist):
             return
+        src["title"] = title
+        src["artist"] = artist
+        src["album"] = album
+        await _ensure_src_cover_url(_synth_request(headers or {}), guid, src)
         ext = os.path.splitext(source)[1].lstrip(".").lower() or "mp3"
         meta = await asyncio.to_thread(
-            _tee_finalize, part, guid, ext,
-            {"title": title, "artist": artist, "album": album}, True,
+            _tee_finalize, part, guid, ext, src, True,
             already_verified=True, user_guid=user_guid,
             task_scope=_storage_scope(headers),
         )
@@ -10461,6 +10553,9 @@ async def _resume_part_download(guid: str, part: str, written: int, expected: in
         if final_size < 1024 or final_size != total:
             raise RuntimeError(f"resume size mismatch final={final_size} total={total}")
         info = await _info_for_background_save(fake_request, guid, info)
+        if not isinstance(info, dict):
+            info = {}
+        await _ensure_src_cover_url(fake_request, guid, info)
         resolved_ext = ext or stream_ext or (info or {}).get("ext") or "mp3"
         if CONF.get("tee_save_by_user"):
             meta = await asyncio.to_thread(
@@ -13653,6 +13748,12 @@ async def static_cover(request: Request, subpath: str = ""):
         if resp is not None:
             return resp
 
+    meta_cover = _usable_cover_url(_cover_url_of(_online_meta_get(guid)))
+    if meta_cover:
+        resp = await _online_cover_delivery(meta_cover, guid)
+        if resp is not None:
+            return resp
+
     snapshot = await asyncio.to_thread(_lookup_playlist_cache_track, guid)
     snapshot_cover = _cover_url_of(snapshot)
     if snapshot_cover:
@@ -13856,6 +13957,12 @@ def build_favorite_track_obj(
         "updatedAt": ts,
     }
 
+    cover = _cover_url_of(raw_info) or _local_cover_url(guid)
+    if cover:
+        obj["cover_url"] = cover
+        obj["coverUrl"] = cover
+        obj["coverURL"] = cover
+
     if isinstance(template, dict) and template:
         # 以官方真实条目为结构底版，再用在线字段全覆盖：本侧未构造的官方字段
         # 保留官方结构，避免 App 因缺字段整列表解析失败。
@@ -13981,7 +14088,12 @@ async def _best_effort_online_info(request: Request, guid: str) -> dict:
     """尽力获取在线曲目元数据：拉不到时从缓存反查兜底，绝不为 None（收藏/歌单快照共用）。"""
     info = await _online_info(request, guid)
     if info:
-        return info
+        filled = dict(info)
+        if not _cover_url_of(filled):
+            cover = _local_cover_url(guid, filled)
+            if cover:
+                filled["cover_url"] = cover
+        return filled
     cached_lyric = read_lyric_cache(guid)
     title = ""
     artist = ""
@@ -13992,13 +14104,17 @@ async def _best_effort_online_info(request: Request, guid: str) -> dict:
             artist, title = base.split(" - ", 1)
         else:
             title = base
-    return {
+    stub = {
         "id": song_id_from_online_guid(guid),
         "source": source_from_online_guid(guid),
         "title": title,
         "artist": artist,
         "lyric": cached_lyric,
     }
+    cover = _local_cover_url(guid)
+    if cover:
+        stub["cover_url"] = cover
+    return stub
 
 
 @app.post("/music/api/v1/favorite-track/create")
@@ -17933,6 +18049,14 @@ async def event_report(request: Request):
                         snapshot["album"] = album
                     if duration_s:
                         snapshot["duration_s"] = duration_s
+                    retained_for_cover = None
+                    try:
+                        retained_for_cover, _entry = _retained_track(request, guid)
+                    except Exception:
+                        retained_for_cover = None
+                    cover = _history_snapshot_cover(guid, payload, retained_for_cover)
+                    if cover:
+                        snapshot["cover_url"] = cover
                     dailyrec.record_online_play(user_guid, guid, snapshot)
         elif auth_resp is not None and not other_events:
             return auth_resp
