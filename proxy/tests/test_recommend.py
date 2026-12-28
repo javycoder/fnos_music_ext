@@ -100,8 +100,8 @@ def test_playlist_list_injects_fallback_when_llm_disabled(tmp_path, monkeypatch)
 
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/stream":
-            # 可播校验探针（issue #23）：Range 头部探测需 200/206 音频响应
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            # 可播校验探针（issue #23/#188）：必须带完整编号，例如 migu:1
+            return _musicdl_stream_response(request, {"migu:1"})
         if request.url.path == "/search":
             return httpx.Response(
                 200,
@@ -166,7 +166,7 @@ def test_playlist_list_drops_yesterday_daily(tmp_path, monkeypatch):
 
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, {"migu:1"})
         if request.url.path == "/search":
             return httpx.Response(
                 200,
@@ -211,7 +211,7 @@ def test_playlist_list_injects_daily_when_enabled(monkeypatch, tmp_path):
 
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, {"migu:1"})
         if request.url.path == "/search":
             return httpx.Response(
                 200,
@@ -662,44 +662,37 @@ async def test_daily_fills_twenty_online_and_skips_favorites(tmp_path, monkeypat
             json={"choices": [{"message": {"content": json.dumps(recs)}}]},
         )
 
+    seen_ids: set[str] = set()
+
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, seen_ids)
         if request.url.path != "/search":
             return httpx.Response(404)
         kw = request.url.params.get("keyword") or ""
         if "已收藏" in kw or "收藏歌手" in kw:
-            return httpx.Response(
-                200,
-                json={
-                    "ok": True,
-                    "items": [{
-                        "id": "migu:fav1",
-                        "source": "migu",
-                        "title": "已收藏",
-                        "artist": "收藏歌手",
-                        "duration_s": 200,
-                        "ext": "mp3",
-                    }],
-                },
-            )
-        import re
-        m = re.search(r"(\d+)", kw)
-        i = int(m.group(1)) if m else 99
-        return httpx.Response(
-            200,
-            json={
-                "ok": True,
-                "items": [{
-                    "id": f"migu:{i}",
-                    "source": "migu",
-                    "title": f"新歌{i}",
-                    "artist": f"歌手{i}",
-                    "duration_s": 200,
-                    "ext": "mp3",
-                }],
-            },
-        )
+            items = [{
+                "id": "migu:fav1",
+                "source": "migu",
+                "title": "已收藏",
+                "artist": "收藏歌手",
+                "duration_s": 200,
+                "ext": "mp3",
+            }]
+        else:
+            import re
+            m = re.search(r"(\d+)", kw)
+            i = int(m.group(1)) if m else 99
+            items = [{
+                "id": f"migu:{i}",
+                "source": "migu",
+                "title": f"新歌{i}",
+                "artist": f"歌手{i}",
+                "duration_s": 200,
+                "ext": "mp3",
+            }]
+        seen_ids.update(str(it["id"]) for it in items)
+        return httpx.Response(200, json={"ok": True, "items": items})
 
     from proxy.app import build_online_track
 
@@ -776,14 +769,18 @@ async def test_get_or_build_daily_uses_llm_when_netease_disabled(monkeypatch):
         ])
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
+    seen_ids: set[str] = set()
+
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, seen_ids)
         kw = request.url.params.get("keyword") or ""
         title = kw.split()[-1] if kw else "x"
+        item_id = f"migu:{abs(hash(kw)) % 100000}"
+        seen_ids.add(item_id)
         return httpx.Response(
             200,
-            json={"items": [{"id": f"migu:{abs(hash(kw)) % 100000}", "source": "migu", "title": title, "artist": "A", "duration_s": 180, "ext": "mp3"}]},
+            json={"items": [{"id": item_id, "source": "migu", "title": title, "artist": "A", "duration_s": 180, "ext": "mp3"}]},
         )
 
     from proxy.app import build_online_track
@@ -1316,7 +1313,7 @@ class _SlowTransport(httpx.AsyncBaseTransport):
 
 def _playable_musicdl_handler(request: httpx.Request) -> httpx.Response:
     if request.url.path == "/stream":
-        return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+        return _musicdl_stream_response(request, {"migu:9"})
     if request.url.path == "/search":
         return httpx.Response(200, json={"ok": True, "items": [{
             "id": "migu:9", "source": "migu", "title": "晴天", "artist": "周杰伦",
@@ -1354,6 +1351,153 @@ async def test_resolve_recommendations_drops_unplayable_track(monkeypatch):
     assert out == []
 
 
+def _musicdl_stream_response(request: httpx.Request, allowed_ids: set[str]) -> httpx.Response:
+    """musicdl 可播校验必须带搜索返回的完整 id，例如 migu:9。
+
+    旧实现会把 online:migu:9 截成 9。任意 /stream 都返回成功时，这种截断测不出来。
+    编号不在本次搜索结果里时返回 404，模拟真实服务按完整缓存键查找。
+    """
+    song_id = request.url.params.get("id") or ""
+    if song_id not in allowed_ids:
+        return httpx.Response(404)
+    return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+
+
+@pytest.mark.anyio
+async def test_verify_track_playable_musicdl_keeps_platform_prefix():
+    """issue #188：GUID online:migu:123 必须把 migu:123 传给 /stream。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/stream":
+            seen.append(request.url.params.get("id") or "")
+            return _musicdl_stream_response(request, {"migu:123"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8768",
+    ) as mdl:
+        ok = await dailyrec.verify_track_playable(
+            {"guid": "online:migu:123"}, mdl, None, None,
+        )
+    assert seen == ["migu:123"]
+    assert ok is True
+
+
+@pytest.mark.anyio
+async def test_verify_track_playable_musicdl_keeps_colons_inside_id():
+    """issue #188：编号内部还有冒号时，只能去掉 online: 前缀。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/stream":
+            seen.append(request.url.params.get("id") or "")
+            return _musicdl_stream_response(request, {"kuwo:album:456"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8768",
+    ) as mdl:
+        ok = await dailyrec.verify_track_playable(
+            {"guid": "online:kuwo:album:456"}, mdl, None, None,
+        )
+    assert seen == ["kuwo:album:456"]
+    assert ok is True
+
+
+@pytest.mark.anyio
+async def test_verify_track_playable_musicdl_404_still_unplayable():
+    """完整编号正确时，服务端真实 404 仍必须判定为不可播。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/stream":
+            seen.append(request.url.params.get("id") or "")
+            return httpx.Response(404)
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8768",
+    ) as mdl:
+        ok = await dailyrec.verify_track_playable(
+            {"guid": "online:migu:123"}, mdl, None, None,
+        )
+    assert seen == ["migu:123"]
+    assert ok is False
+
+
+@pytest.mark.anyio
+async def test_verify_track_playable_netease_still_uses_numeric_id():
+    """网易校验继续使用 GUID 第三段数字编号，本次不改这条路径。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path == "/api/v1/song/186016/url":
+            return httpx.Response(200, json={"data": {"url": "https://example.test/a.mp3"}})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8770",
+    ) as nb:
+        ok = await dailyrec.verify_track_playable(
+            {"guid": "online:netease:186016"}, None, nb, None,
+        )
+    assert seen == ["/api/v1/song/186016/url"]
+    assert ok is True
+
+
+@pytest.mark.anyio
+async def test_verify_track_playable_lx_still_strips_online_and_lx_prefix():
+    """洛雪校验继续传 parts[2:]，例如 kw:5886682。本次不改这条路径。"""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/track/url":
+            seen.append(request.url.params.get("id") or "")
+            return httpx.Response(200, json={"ok": True, "data": {"url": "https://example.test/a.mp3"}})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8772",
+    ) as lx:
+        ok = await dailyrec.verify_track_playable(
+            {"guid": "online:lx:kw:5886682"}, None, None, lx,
+        )
+    assert seen == ["kw:5886682"]
+    assert ok is True
+
+
+@pytest.mark.anyio
+async def test_resolve_recommendations_keeps_musicdl_track_when_stream_id_is_complete(monkeypatch):
+    """issue #188：搜索命中且完整编号可播时，候选必须入列。"""
+    monkeypatch.setenv("FNMUSIC_MUSIC_DB", "/nonexistent.db")
+    from proxy.app import build_online_track
+
+    recs = [{"title": "晴天", "artist": "周杰伦", "dimension": "artist"}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/stream":
+            return _musicdl_stream_response(request, {"migu:9"})
+        if request.url.path == "/search":
+            return httpx.Response(200, json={"ok": True, "items": [{
+                "id": "migu:9", "source": "migu", "title": "晴天", "artist": "周杰伦",
+                "album": "叶惠美", "duration_s": 269, "ext": "mp3",
+            }]})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8768",
+    ) as mdl, httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(404)), base_url="http://127.0.0.1:8770",
+    ) as mb:
+        out = await dailyrec.resolve_recommendations(
+            recs, mdl, mb, False, build_online_track,
+        )
+    assert len(out) == 1
+    assert out[0]["guid"] == "online:migu:9"
+
+
 @pytest.mark.anyio
 async def test_resolve_recommendations_emits_progressively(monkeypatch):
     """issue #29：on_track 每入列一首即回调（渐进 checkpoint 的数据来源）。"""
@@ -1366,12 +1510,16 @@ async def test_resolve_recommendations_emits_progressively(monkeypatch):
     ]
     emitted = []
 
+    seen_ids: set[str] = set()
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, seen_ids)
         kw = request.url.params.get("keyword") or "歌"
+        item_id = f"migu:{abs(hash(kw)) % 9999}"
+        seen_ids.add(item_id)
         return httpx.Response(200, json={"ok": True, "items": [{
-            "id": f"migu:{abs(hash(kw)) % 9999}", "source": "migu",
+            "id": item_id, "source": "migu",
             "title": kw.split()[-1], "artist": "A", "duration_s": 200, "ext": "mp3",
         }]})
 
@@ -1445,14 +1593,18 @@ async def test_llm_tier_outlives_build_budget_when_timeout_raised(tmp_path, monk
     monkeypatch.setattr(dailyrec, "LLM_TIER_SEARCH_MARGIN_S", 0.5)
     from proxy.app import build_online_track
 
+    seen_ids: set[str] = set()
+
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         # 搜索结果标题回显候选标题，便于断言曲目确实来自大模型候选
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, seen_ids)
         kw = request.url.params.get("keyword") or ""
+        item_id = f"migu:{abs(hash(kw)) % 100000}"
+        seen_ids.add(item_id)
         return httpx.Response(
             200,
-            json={"items": [{"id": f"migu:{abs(hash(kw)) % 100000}", "source": "migu",
+            json={"items": [{"id": item_id, "source": "migu",
                              "title": kw.split()[-1] if kw else "x", "artist": "A", "duration_s": 180, "ext": "mp3"}]},
         )
 
@@ -1600,14 +1752,18 @@ async def test_daily_case3_all_users_llm(tmp_path, monkeypatch, order, concurren
         ])
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
+    seen_ids: set[str] = set()
+
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
         # 按关键词变化：每个 LLM 候选都能解析到不同可播曲目（身份去重后仍凑得满 20）
         if request.url.path == "/stream":
-            return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3")
+            return _musicdl_stream_response(request, seen_ids)
         kw = request.url.params.get("keyword") or ""
         title = kw.split()[-1] if kw else "x"
+        item_id = f"migu:{abs(hash(kw)) % 100000}"
+        seen_ids.add(item_id)
         return httpx.Response(200, json={"items": [{
-            "id": f"migu:{abs(hash(kw)) % 100000}", "source": "migu",
+            "id": item_id, "source": "migu",
             "title": title, "artist": "A", "duration_s": 180, "ext": "mp3",
         }]})
 

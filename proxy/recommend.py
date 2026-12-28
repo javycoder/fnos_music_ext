@@ -2204,13 +2204,16 @@ async def verify_track_playable(
             body = r.json()
             data = body.get("data") if isinstance(body, dict) else None
             return bool(isinstance(data, dict) and data.get("url"))
-        # musicdl 聚合引擎（migu/kuwo/...）：id 可能含冒号，取第 3 段之后的整体
+        # musicdl 搜索编号本身带平台前缀，例如 migu:123；GUID 为 online:migu:123。
+        # 服务端缓存键是完整编号。这里只去掉 online:，与播放路径一致。
+        # 不从 proxy.app 导入 song_id_from_online_guid，避免 recommend 与 app 循环依赖。
         if musicdl_client is None:
             return True
+        song_id = guid[len("online:"):]
         r = await musicdl_client.send(
             musicdl_client.build_request(
                 "GET", "/stream",
-                params={"id": ":".join(parts[2:]), "proxy": "true"},
+                params={"id": song_id, "proxy": "true"},
                 headers={"Range": "bytes=0-1023", "Accept-Encoding": "identity"},
             ),
             stream=True,
