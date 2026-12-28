@@ -107,7 +107,8 @@ rsync -a --delete \
     --exclude='.tasks_archive/' --exclude='.tools/' \
     --exclude='packaging/' --exclude='dist/' \
     --exclude='tests/' --exclude='docs/' --exclude='pytest.ini' \
-    --exclude='CONTRIBUTING.md' --exclude='AGENTS.md' \
+    --exclude='CONTRIBUTING.md' --exclude='AGENTS.md' --exclude='REQUIREMENTS.md' \
+    --exclude='.webui_jobs.db*' \
     --exclude='test_*.py' --exclude='test_*.js' --exclude='conftest.py' --exclude='smoke_test.sh' --exclude='run_tests.py' \
     --exclude='.venv*/' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='node_modules/' \
     --exclude='*.pyc' --exclude='*.log' --exclude='*.logzip' \

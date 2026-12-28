@@ -331,8 +331,9 @@ def test_healthcheck_plugin_source_requires_slot(tmp_path):
     assert "status lxmusic" not in calls
 
 
+@pytest.mark.parametrize("provider", ["musicdl", "qqmusic"])
 @pytest.mark.parametrize("state,healthy", [("RUNNING", True), ("BACKOFF", False), ("FATAL", False)])
-def test_healthcheck_resident_netease_crash_loop(tmp_path, state, healthy):
+def test_healthcheck_resident_netease_crash_loop(tmp_path, state, healthy, provider):
     """非网易音源 + 歌单常驻：常驻进程 FATAL/BACKOFF（崩溃循环）时健康检查必须失败。
 
     这段判断原先因续行被写坏（`[ ... ] n && ...` 恒为假）而静默失效，此前没有用例覆盖。
@@ -348,6 +349,7 @@ def test_healthcheck_resident_netease_crash_loop(tmp_path, state, healthy):
         'case " $* " in *" status netease "*|*" status musicbox "*) '
         f'echo "netease {state} pid 1" ;; esac\n'
         'echo "musicdl RUNNING pid 1"\n'
+        'echo "source-plugin RUNNING pid 2"\n'
         "exit 0\n",
         encoding="utf-8",
     )
@@ -356,8 +358,10 @@ def test_healthcheck_resident_netease_crash_loop(tmp_path, state, healthy):
     curl.write_text("#!/bin/sh\nprintf 200\n", encoding="utf-8")
     curl.chmod(0o755)
     env_file = tmp_path / ".env"
+    (tmp_path / "data/music-sources/qqmusic").mkdir(parents=True)
     env_file.write_text(
-        "FNMUSIC_MUSICDL_ENABLED=true\nFNMUSIC_NETEASE_ENABLED=false\n"
+        f"FNMUSIC_SOURCE={provider}\nFNMUSIC_MUSICDL_ENABLED={str(provider == 'musicdl').lower()}\n"
+        "FNMUSIC_NETEASE_ENABLED=false\n"
         "FNMUSIC_NETEASE_PLAYLIST_RESIDENT=true\nFNMUSIC_NETEASE_MY_PLAYLISTS=true\n"
         "FNMUSIC_WEBUI_ENABLED=false\n",
         encoding="utf-8",

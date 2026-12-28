@@ -151,9 +151,28 @@ ENABLE_MUSICDL=0
 ENABLE_MUSICBOX=0
 ENABLE_LX=0
 ENABLE_WEBUI=0
-is_enabled "${FNMUSIC_MUSICDL_ENABLED:-true}" && ENABLE_MUSICDL=1
-is_enabled "${FNMUSIC_NETEASE_ENABLED:-true}" && ENABLE_MUSICBOX=1
-is_enabled "${FNMUSIC_LX_ENABLED:-false}" && ENABLE_LX=1
+ENABLE_PLUGIN=0
+PLUGIN_URL="http://127.0.0.1:8776"
+# 与服务启动入口一致：选中插件时内置开关全部关闭，并不代表没有选择音乐源。
+case "${FNMUSIC_SOURCE:-}" in
+    musicdl) ENABLE_MUSICDL=1 ;;
+    netease|musicbox) ENABLE_MUSICBOX=1 ;;
+    lxmusic|lx) ENABLE_LX=1 ;;
+    "")
+        is_enabled "${FNMUSIC_MUSICDL_ENABLED:-true}" && ENABLE_MUSICDL=1
+        is_enabled "${FNMUSIC_NETEASE_ENABLED:-true}" && ENABLE_MUSICBOX=1
+        is_enabled "${FNMUSIC_LX_ENABLED:-false}" && ENABLE_LX=1
+        ;;
+    *)
+        if [[ "${FNMUSIC_SOURCE}" =~ ^[a-z][a-z0-9_-]{1,31}$ ]] &&
+            [ -f "${BASE_DIR}/sources-data/music-sources/${FNMUSIC_SOURCE}/manifest.json" ]; then
+            ENABLE_PLUGIN=1
+        else
+            log_err "所选第三方音乐源未安装或缺少清单，请重新安装或切换音乐源。"
+            exit 1
+        fi
+        ;;
+esac
 is_enabled "${FNMUSIC_WEBUI_ENABLED:-false}" && ENABLE_WEBUI=1
 # 部署形态（v2.8.0a+）：docker（默认，单容器）| native（宿主机 systemd + supervisord）
 DEPLOY_MODE="${FNMUSIC_DEPLOY_MODE:-docker}"
@@ -164,8 +183,8 @@ case "${DEPLOY_MODE}" in
         exit 1
         ;;
 esac
-if [ "${ENABLE_MUSICDL}" -eq 0 ] && [ "${ENABLE_MUSICBOX}" -eq 0 ] && [ "${ENABLE_LX}" -eq 0 ]; then
-    log_err "至少需要启用一个音源（FNMUSIC_MUSICDL_ENABLED / FNMUSIC_NETEASE_ENABLED / FNMUSIC_LX_ENABLED）。"
+if [ "${ENABLE_MUSICDL}" -eq 0 ] && [ "${ENABLE_MUSICBOX}" -eq 0 ] && [ "${ENABLE_LX}" -eq 0 ] && [ "${ENABLE_PLUGIN}" -eq 0 ]; then
+    log_err "至少需要启用一个内置或已安装的第三方音乐源。"
     exit 1
 fi
 
@@ -176,7 +195,7 @@ run_docker() {
         local key
         local -a build_env=()
         for key in FNMUSIC_BUILD_FINGERPRINT FNMUSIC_BASE_IMAGE FNMUSIC_PIP_INDEX FNMUSIC_APT_MIRROR FNMUSIC_FFMPEG_MIRRORS; do
-            if [[ -v "${key}" ]]; then
+            if [ -n "${!key+x}" ]; then
                 build_env+=("${key}=${!key}")
             fi
         done
@@ -303,6 +322,10 @@ verify_acceptance() {
     if [ "${FNMUSIC_VERIFY_SEARCH:-0}" != "1" ]; then
         log_info "验收 6b 跳过：外网搜索改为显式诊断（FNMUSIC_VERIFY_SEARCH=1 ./extend.sh）。"
         log_info "本地门禁全部通过即视为安装就绪；请在飞牛音乐 Web 端手动搜索试播验证外部音源。"
+        return 0
+    fi
+    if [ "${ENABLE_PLUGIN:-0}" -eq 1 ]; then
+        log_info "第三方音乐源已就绪；请用 tools/check_source_contract.py 单独检查搜索和详情。"
         return 0
     fi
     log_info "验收 6b: 验证音源搜索连通性（在线取流不自动验收，由用户手动试播）..."
@@ -444,8 +467,7 @@ mkdir -p "${BASE_DIR}/sources-data/cache/netease-musicbox" \
 if [ "${DEPLOY_MODE}" = "docker" ]; then
     chown -R 1000:1000 "${BASE_DIR}/sources-data" 2>/dev/null || true
 fi
-find "${BASE_DIR}/sources-data" -type d -exec chmod 0700 {} + 2>/dev/null || true
-find "${BASE_DIR}/sources-data" -type f -exec chmod 0600 {} + 2>/dev/null || true
+restrict_source_data "${BASE_DIR}/sources-data"
 
 # 旧 v1.x 部署形态清理：宿主机三 unit + 三容器（释放端口 8768/8770/8772 给单容器）
 for unit in fnmusic-musicdl fnmusic-musicbox fnmusic-lxmusic; do
@@ -462,6 +484,7 @@ need_start=0
 if [ "${ENABLE_MUSICDL}" -eq 1 ] && ! source_healthy "${MUSICDL_URL}"; then need_start=1; fi
 if [ "${ENABLE_MUSICBOX}" -eq 1 ] && ! source_healthy "${MUSICBOX_URL}"; then need_start=1; fi
 if [ "${ENABLE_LX}" -eq 1 ] && ! source_healthy "${LX_URL}"; then need_start=1; fi
+if [ "${ENABLE_PLUGIN}" -eq 1 ] && ! source_healthy "${PLUGIN_URL}"; then need_start=1; fi
 if [ "${ENABLE_WEBUI}" -eq 1 ] && ! source_healthy "http://127.0.0.1:8774"; then need_start=1; fi
 
 # --- 原生形态：确保 unit 已安装、运行时依赖齐备，并按需重启对齐代码/.env ---
@@ -564,6 +587,9 @@ if [ "${ENABLE_MUSICDL}" -eq 1 ]; then
 fi
 if [ "${ENABLE_LX}" -eq 1 ]; then
     wait_source "lxmusic" "${LX_URL}" || exit 1
+fi
+if [ "${ENABLE_PLUGIN}" -eq 1 ]; then
+    wait_source "${FNMUSIC_SOURCE}" "${PLUGIN_URL}" || exit 1
 fi
 if [ "${ENABLE_WEBUI}" -eq 1 ]; then
     wait_source "WebUI" "http://127.0.0.1:8774" || exit 1

@@ -24,6 +24,15 @@ stage_end() {
     log_info "✔ 阶段完成: $1（耗时 $((SECONDS - FNMUSIC_STAGE_T0))s）"
 }
 
+restrict_source_data() {
+    local root="$1"
+    # 仅保留插件依赖中原本就能执行的命令。凭据和其他文件只让属主读写。
+    find "${root}" -type d -exec chmod 0700 {} + 2>/dev/null || true
+    find "${root}" -type f \( \
+        -path "${root}/music-sources/*/.lib/bin/*" -perm -0100 -exec chmod 0700 {} + \
+        -o -exec chmod 0600 {} + \) 2>/dev/null || true
+}
+
 installation_lock() {
     # flock parent holds this lock; --close prevents systemd/children inheriting it.
     # A chained install -> extend keeps the parent alive. Services never use it.

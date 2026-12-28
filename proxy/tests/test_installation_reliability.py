@@ -627,10 +627,10 @@ def test_legacy_search_probe_forced_off_on_install():
 def test_data_migration_musicbox_to_sources_data(tmp_path):
     """v1.x musicbox-data → v2.0.0 sources-data：登录态原样保留 + 权限收紧到位。"""
     text = (BASE/'install.sh').read_text(encoding='utf-8')
+    common = (BASE/'proxy/install_common.sh').read_text(encoding='utf-8')
     start = text.index('# 数据卷迁移')
-    end = text.index('find "${SOURCES_DATA_DIR}" -type f', start)
-    end = text.index('|| true', end) + len('|| true')
-    block = text[start:end]
+    end = text.index('# 归一化服务源码权限', start)
+    block = function(common, 'restrict_source_data') + text[start:end]
     login = tmp_path/'musicbox-data/netease-musicbox/login.json'
     login.parent.mkdir(parents=True)
     login.write_text('{"cookie":"x"}', encoding='utf-8')
@@ -795,13 +795,13 @@ curl() { return "${HEALTHZ_RC}"; }
 
 
 def test_healthz_timeout_dumps_container_diagnostics():
-    """healthz 超时必须取证：install.sh 四个等待分支与 extend.sh 的 wait_source
+    """healthz 超时必须取证：install.sh 的内置三源、插件和管理页与 extend.sh 的 wait_source
     都调用 diagnose_sources_container（supervisor 状态 + 容器日志尾部随安装日志
     落盘），env_newer_than_container 移入共享库后 extend.sh 不再持有本地副本。"""
     install = (BASE/'install.sh').read_text(encoding='utf-8')
     extend = (BASE/'extend.sh').read_text(encoding='utf-8')
     common = (BASE/'proxy'/'install_common.sh').read_text(encoding='utf-8')
-    assert install.count('diagnose_sources_container "${CONTAINER_NAME}"') == 4
+    assert install.count('diagnose_sources_container "${CONTAINER_NAME}"') == 5
     assert 'diagnose_sources_container "${CONTAINER_NAME}"' in extend
     assert 'supervisorctl' in common
     assert 'logs --tail' in common

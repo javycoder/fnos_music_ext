@@ -982,6 +982,81 @@ echo "EXPLICIT: MDL=$ENABLE_MUSICDL BOX=$ENABLE_MUSICBOX LX=$ENABLE_LX KEEP=$KEE
     assert "EXPLICIT: MDL=0 BOX=1 LX=0 KEEP=0" in lines[2]
 
 
+@pytest.mark.parametrize("script_name", ["install.sh", "extend.sh"])
+def test_upgrade_keeps_only_existing_plugin_tools_executable(tmp_path, script_name):
+    data = tmp_path / "sources-data"
+    tools = data / "music-sources/qqmusic/.lib/bin"
+    tools.mkdir(parents=True)
+    modes = {tools / "tool": (0o755, 0o700), tools / "data": (0o644, 0o600),
+             data / "credential": (0o755, 0o600)}
+    for path, (initial, _) in modes.items():
+        path.touch(mode=initial)
+    text = (BASE / script_name).read_text(encoding="utf-8")
+    section = text.split("# 数据卷权限收紧", 1)[1].split("\n", 1)[1].split("\n\n", 1)[0]
+    result = run_bash(
+        f'BASE_DIR="{tmp_path}"\nSOURCES_DATA_DIR="{data}"\nDEPLOY_MODE=native\n'
+        f'source "{BASE}/proxy/install_common.sh"\nchown() {{ :; }}\n' + section)
+    assert result.returncode == 0, result.stderr
+    for path, (_, expected) in modes.items():
+        assert path.stat().st_mode & 0o777 == expected
+
+
+def test_upgrade_preserves_installed_plugin_until_explicit_switch(tmp_path):
+    install = (BASE / "install.sh").read_text(encoding="utf-8")
+    plugin = tmp_path / "sources-data/music-sources/qqmusic"
+    plugin.mkdir(parents=True)
+    (plugin / "manifest.json").write_text('{"id":"qqmusic"}', encoding="utf-8")
+    (tmp_path / ".env").write_text(
+        "FNMUSIC_SOURCE='qqmusic'\nFNMUSIC_MUSICDL_ENABLED=false\n"
+        "FNMUSIC_NETEASE_ENABLED=false\nFNMUSIC_LX_ENABLED=false\n", encoding="utf-8")
+    script = (
+        'set -eu\nlog_info() { :; }\nlog_err() { echo "$*" >&2; }\n'
+        + f'BASE_DIR="{tmp_path}"\nWEBUI_FLAG=false\n'
+        + function(install, "read_dotenv_value")
+        + function(install, "parse_sources")
+        + function(install, "sources_quick_ready")
+        + '''
+exec 3>&1
+curl() { echo "probe $*" >&3; }
+parse_sources auto
+echo "AUTO $KEEP_SOURCES_FROM_ENV $ENABLE_MUSICDL $ENABLE_MUSICBOX $ENABLE_LX"
+sources_quick_ready
+SOURCES_EXPLICIT=1
+parse_sources musicdl
+echo "EXPLICIT $KEEP_SOURCES_FROM_ENV $ENABLE_MUSICDL $ENABLE_MUSICBOX $ENABLE_LX"
+sources_quick_ready
+''')
+    result = run_bash(script)
+    assert result.returncode == 0, result.stderr
+    assert "AUTO 1 0 0 0" in result.stdout
+    assert "EXPLICIT 0 1 0 0" in result.stdout
+    assert result.stdout.count(":8776/healthz") == result.stdout.count(":8768/healthz") == 1
+
+
+@pytest.mark.parametrize("mode", ["native", "docker"])
+def test_extend_checks_selected_plugin_without_builtin_flags(tmp_path, mode):
+    extend = (BASE / "extend.sh").read_text(encoding="utf-8")
+    plugin = tmp_path / "sources-data/music-sources/qqmusic"
+    plugin.mkdir(parents=True)
+    (plugin / "manifest.json").write_text('{"id":"qqmusic"}', encoding="utf-8")
+    selection = extend[extend.index("ENABLE_MUSICDL=0"):extend.index("\nrun_docker()")]
+    readiness = extend[extend.index("need_start=0"):extend.index("\n# --- 原生形态")]
+    waits = extend[extend.index("wait_source() {"):extend.index("\n# 洛雪用户源状态")]
+    script = (
+        f'set -eu\nBASE_DIR="{tmp_path}"\nFNMUSIC_DEPLOY_MODE={mode}\n'
+        'FNMUSIC_SOURCE=qqmusic\nFNMUSIC_MUSICDL_ENABLED=false\n'
+        'FNMUSIC_NETEASE_ENABLED=false\nFNMUSIC_LX_ENABLED=false\n'
+        'log_err() { echo "$*" >&2; }\nlog_info() { :; }\n'
+        'source_healthy() { echo "check $1"; return 1; }\n'
+        'wait_http() { echo "wait $1"; }\n'
+        + function(extend, "is_enabled") + selection + readiness
+        + '\n[ "$need_start" -eq 1 ]\n' + waits)
+    result = run_bash(script)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "check http://127.0.0.1:8776", "wait http://127.0.0.1:8776/healthz"]
+
+
 def test_parse_sources_auto_defaults_to_musicdl_when_no_env(tmp_path):
     """全新安装（无 .env）且使用 auto 时默认回退到 musicdl。"""
     install = (BASE / "install.sh").read_text(encoding="utf-8")

@@ -287,6 +287,25 @@ def test_uninstall_current_clears_authoritative_key_and_stops_slot(env, monkeypa
     assert "stop" in actions and not target.exists() and state.exists()
 
 
+def test_uninstall_does_not_stop_another_plugin(env, monkeypatch):
+    _install_ok(env, "qqmusic")
+    target, _ = _install_ok(env, "other")
+    env["env_path"].write_text("FNMUSIC_SOURCE=qqmusic\n", encoding="utf-8")
+    monkeypatch.setattr(sp, "_control_process", lambda *args: pytest.fail("误停当前音乐源"))
+    sp.uninstall("other", env_file=env["env_file"], data_root=env["data_root"])
+    assert not target.exists()
+    assert sp.info("qqmusic", data_root=env["data_root"], env_file=env["env_file"])["enabled"]
+
+
+def test_registry_does_not_publish_incomplete_installations(env):
+    registry = SourceRegistry(data_root=env["data_root"])
+    previous = registry.revision()
+    for name in (".qqmusic.staging-42", ".qqmusic.previous-42"):
+        (env["data"] / "music-sources" / name).mkdir(parents=True)
+    assert registry.revision() == previous
+    assert all(entry.builtin for entry in registry.entries().values())
+
+
 def test_uninstall_purge_deletes_state(env, monkeypatch):
     target, state = _install_ok(env)
     monkeypatch.setattr(sp, "_control_process", lambda *a, **k: (True, ""))
@@ -406,6 +425,52 @@ def test_sourcectl_sh_help_and_usage(tmp_path):
     assert proc.returncode == 2 and "缺少子命令" in proc.stderr
 
 
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("archive", [True, False])
+def test_sourcectl_docker_installs_from_host_path(env, running, archive):
+    """Docker 只能读容器内路径。用真实安装器接收宿主传过来的包，不共享插件目录。"""
+    plugin = _make_plugin(env["tmp"] / "outside repo")
+    source = _zip_dir(plugin, env["tmp"] / "test package.zip") if archive else plugin
+    stub = env["tmp"] / "docker"
+    stub.write_text(
+        f'#!{sys.executable}\n'
+        'import os, sys\n'
+        'args = sys.argv[1:]\n'
+        'if args[0] in ("info", "container"):\n'
+        '    if "-f" in args:\n'
+        f'        print("{str(running).lower()}")\n'
+        '    sys.exit(0)\n'
+        f'assert args[0] == "{"exec" if running else "run"}", args\n'
+        'source = args[args.index("install") + 1]\n'
+        f'assert source != {str(source)!r}, "容器无法打开宿主机路径"\n'
+        f'os.execv(sys.executable, [sys.executable, {str(REPO / "proxy/source_plugins.py")!r},\n'
+        f'    "--data-root", {env["data_root"]!r}, "--env-file", {env["env_file"]!r}, "install", source])\n',
+        encoding="utf-8")
+    stub.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(REPO / "sourcectl.sh"), "install", str(source)],
+        capture_output=True, text=True, timeout=45,
+        env=_shell_env({"PATH": f"{stub.parent}:{os.environ['PATH']}", "FNMUSIC_HOME": str(env["tmp"])}))
+    assert result.returncode == 0, result.stderr
+    assert SourceRegistry(data_root=env["data_root"]).get("qqmusic").selectable
+
+
+def test_sourcectl_isolated_uninstall_never_controls_host(env):
+    target, state = _install_ok(env)
+    marker = env["tmp"] / "host-called"
+    ctl = env["tmp"] / "supervisorctl"
+    ctl.write_text(f'#!/bin/sh\ntouch "{marker}"\n', encoding="utf-8")
+    ctl.chmod(0o755)
+    env["env_path"].write_text("FNMUSIC_SOURCE=qqmusic\n", encoding="utf-8")
+    result = subprocess.run(
+        ["bash", str(REPO / "sourcectl.sh"), "--base", str(env["tmp"]), "uninstall", "qqmusic"],
+        capture_output=True, text=True, timeout=30,
+        env=_shell_env({"FNMUSIC_SUPERVISORCTL": str(ctl)}))
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+    assert not target.exists() and state.exists()
+
+
 def test_sourcectl_sh_list_uses_isolated_base(env, tmp_path):
     """--base 指向隔离目录时走原生/仓库回退路径，不碰 docker 与生产数据。"""
     base = tmp_path / "base"
@@ -417,6 +482,9 @@ def test_sourcectl_sh_list_uses_isolated_base(env, tmp_path):
     py = stub / "python3"
     py.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     py.chmod(0o755)
+    docker = stub / "docker"
+    docker.write_text('#!/bin/sh\necho true\n', encoding="utf-8")
+    docker.chmod(0o755)
     proc = subprocess.run(["bash", str(REPO / "sourcectl.sh"), "--base", str(base), "list"],
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           env=_shell_env({"PATH": f"{stub}:{os.environ.get('PATH', '')}",

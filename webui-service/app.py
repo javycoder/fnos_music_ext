@@ -336,7 +336,8 @@ def _provider_known(source_id: str) -> bool:
     selected = canonical_source_id(source_id)
     if not selected:
         return False
-    return selected in _registry().entries()
+    entry = _registry().get(selected)
+    return entry is not None and entry.selectable
 
 
 def _plugin_settings_schema() -> dict[str, dict]:
@@ -1464,7 +1465,7 @@ def validate_updates(values: dict) -> dict[str, str]:
         if not selected:
             raise ValueError("至少需要启用一个音源")
         if not _provider_known(selected):
-            raise ValueError(f"音乐源不存在或未安装：{selected}")
+            raise ValueError(f"音乐源不存在、未安装或不可选：{selected}")
         # 权威键与三个旧开关保持一致（旧客户端只提交旧开关时也写入权威键）
         updates[SOURCE_ENV_KEY] = selected
         for name, key in PROVIDERS.items():

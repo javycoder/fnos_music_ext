@@ -202,8 +202,10 @@ def _copy_tree(source: Path, dest: Path) -> None:
     count = 0
     dest.mkdir(parents=True, exist_ok=True)
     for current, dirs, files in os.walk(source, followlinks=False):
-        dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git", ".lib")]
+        dirs[:] = [name for name in dirs if name not in ("__pycache__", ".git", ".lib", ".state", ".pytest_cache", ".venv")]
         for name in files:
+            if name in ("REQUIREMENTS.md", ".env"):
+                continue
             src = Path(current) / name
             if src.is_symlink():
                 raise SourcePluginError(f"安装目录不允许符号链接：{src}")
@@ -247,6 +249,14 @@ def _download(url: str, dest: Path) -> Path:
 def _stage_package(source: str, work: Path) -> Path:
     """把 --source 变成承载插件内容的暂存目录。"""
     local = Path(source).expanduser()
+    if source == "-":
+        # Docker 进程不能打开宿主文件。只接收有大小上限的 ZIP，仍走本地包的完整校验。
+        local = work / "stdin.zip"
+        with local.open("wb") as output:
+            while chunk := sys.stdin.buffer.read(256 * 1024):
+                if output.tell() + len(chunk) > MAX_PACKAGE_BYTES:
+                    raise SourcePluginError("安装包过大")
+                output.write(chunk)
     if local.is_dir():
         content = work / "content"
         _copy_tree(local, content)
@@ -406,6 +416,8 @@ def _control_process(env: dict[str, str], action: str, program: str = "source-pl
 
     环境变量 FNMUSIC_SUPERVISORCTL 可覆盖为完整的控制命令（管理页、测试注入用）。
     """
+    if os.environ.get("FNMUSIC_SOURCECTL_ISOLATED") == "1":
+        return False, "--base 隔离操作不控制宿主服务"
     override = (env.get("FNMUSIC_SUPERVISORCTL") or os.environ.get("FNMUSIC_SUPERVISORCTL") or "").strip()
     candidates: list[list[str]] = []
     if override:
@@ -543,7 +555,9 @@ def uninstall(source_id: str, *, purge: bool = False, env_file: str | None = Non
     """卸载第三方音乐源。当前音源自动停用；--purge 才删状态目录。"""
     say = log or (lambda message: None)
     source_id = (source_id or "").strip()
-    if not SOURCE_ID_RE.match(source_id) or source_id in BUILTIN_SOURCE_IDS:
+    if not SOURCE_ID_RE.fullmatch(source_id):
+        raise SourcePluginError(f"不合法的音乐源 id：{source_id!r}")
+    if source_id in BUILTIN_SOURCE_IDS:
         raise SourcePluginError(f"内置音源 {source_id!r} 不可卸载（只能停用）")
     root = data_root or data_dir()
     target = Path(plugin_dir(source_id, root))
@@ -553,6 +567,7 @@ def uninstall(source_id: str, *, purge: bool = False, env_file: str | None = Non
     if not target.exists() and not state.exists():
         raise SourcePluginError(f"找不到已安装的音乐源 {source_id!r}（{target} 不存在）")
     was_current = False
+    current = ""
     if env_path is not None and env_path.is_file():
         with env_file_lock(env_path):
             pairs, _ = parse_env_file(env_path)
@@ -564,7 +579,8 @@ def uninstall(source_id: str, *, purge: bool = False, env_file: str | None = Non
                 write_env_atomic(env_path, new_text)
     if was_current:
         say(f"{source_id} 是当前音源：已置空 {SOURCE_ENV_KEY}，插件进程停用")
-    if was_current or target.exists():
+    # 所有插件共用一个进程。另一个插件正在使用时，不得因卸载非当前插件而停服。
+    if was_current or (target.exists() and current in BUILTIN_SOURCE_IDS):
         _control_process(env, "stop")
     shutil.rmtree(target, ignore_errors=True)
     if purge and state.exists():

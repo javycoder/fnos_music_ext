@@ -4274,6 +4274,20 @@ def test_put_rejects_unknown_or_uninstalled_source_id(tmp_path, monkeypatch):
         assert env.read_text(encoding="utf-8") == BASE_ENV
 
 
+@pytest.mark.parametrize("patch", [{"version": "bad version!"}, {"capabilities": ["track"]}])
+def test_put_rejects_unselectable_plugin(tmp_path, monkeypatch, patch):
+    _use_data_root(tmp_path, monkeypatch)
+    env = tmp_path / ".env"
+    env.write_text(BASE_ENV, encoding="utf-8")
+    monkeypatch.setattr(webui, "ENV_PATH", env)
+    monkeypatch.setattr(webui, "supervisorctl", lambda *args, **kwargs: (0, "ok"))
+    _install_fake_plugin(tmp_path, **patch)
+    with authed_client() as client:
+        response = client.put("/api/config", json={"values": {"FNMUSIC_SOURCE": PLUGIN_ID}})
+        assert response.status_code == 400
+        assert env.read_text(encoding="utf-8") == BASE_ENV
+
+
 def test_put_plugin_settings_and_secret_blank_keeps_existing(tmp_path, monkeypatch):
     root = _use_data_root(tmp_path, monkeypatch)
     env = tmp_path / ".env"

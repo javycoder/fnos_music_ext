@@ -17,12 +17,14 @@ CONTAINER_NAME="${FNMUSIC_CONTAINER_NAME:-fnmusic-sources}"
 DATA_DIR="${SOURCES_DATA_DIR:-${BASE_DIR}/sources-data}"
 ENV_PATH="${FNMUSIC_ENV_FILE:-${BASE_DIR}/.env}"
 NATIVE=0
+export FNMUSIC_SOURCECTL_ISOLATED=0
 ARGS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --base)
             [ $# -ge 2 ] || { echo "[sourcectl] --base 需要一个目录参数" >&2; exit 2; }
+            FNMUSIC_SOURCECTL_ISOLATED=1
             BASE_DIR="$2"; DATA_DIR="${2}/sources-data"; ENV_PATH="${2}/.env"; shift 2 ;;
         --native) NATIVE=1; shift ;;
         --env-file)
@@ -81,18 +83,60 @@ if [ "${NATIVE}" -eq 1 ]; then
     exit $?
 fi
 
-if run_docker container inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
-    # 运行中的容器：在镜像内执行（/srv/proxy/source_plugins.py，数据卷 /data，.env 在 /repo/.env）
-    if [ "$(run_docker container inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true)" = "true" ]; then
-        run_docker exec -u appuser "${CONTAINER_NAME}" \
-            python3 /srv/proxy/source_plugins.py --env-file /repo/.env --data-root /data "${ARGS[@]}"
-        exit $?
+# 宿主目录不一定挂进了容器。先完成打包再发送，避免目录读取失败时安装半份插件。
+send_package() {
+    if [ -f "$1" ]; then
+        cat -- "$1"
+        return
     fi
-    # 容器已停止：临时一次性容器挂载同一数据卷与仓库，执行完即删
-    run_docker run --rm --entrypoint python3 -u appuser \
-        -v "${DATA_DIR}:/data" -v "${BASE_DIR}:/repo" \
-        "fnmusic-sources:latest" /srv/proxy/source_plugins.py \
-        --env-file /repo/.env --data-root /data "${ARGS[@]}"
+    python3 -I - "$1" <<'PY'
+import os
+import shutil
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+
+root = Path(sys.argv[1])
+excluded = {"__pycache__", ".git", ".lib", ".state", ".pytest_cache", ".venv"}
+total = 0
+with tempfile.TemporaryFile() as package:
+    with zipfile.ZipFile(package, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for folder, dirs, files in os.walk(root):
+            dirs[:] = [name for name in dirs if name not in excluded]
+            for name in files:
+                if name in ("REQUIREMENTS.md", ".env"):
+                    continue
+                path = Path(folder) / name
+                if path.is_symlink() or not path.is_file():
+                    sys.exit(f"[sourcectl] 只允许普通文件：{path}")
+                total += path.stat().st_size
+                if total > 200 * 1024 * 1024 or len(archive.filelist) >= 5000:
+                    sys.exit("[sourcectl] 安装目录体积或文件数超限")
+                archive.write(path, path.relative_to(root))
+    package.seek(0)
+    shutil.copyfileobj(package, sys.stdout.buffer)
+PY
+}
+
+run_container() {
+    local cmd=(/srv/proxy/source_plugins.py --env-file /repo/.env --data-root /data)
+    if [ "$(run_docker container inspect -f '{{.State.Running}}' "${CONTAINER_NAME}" 2>/dev/null || true)" = "true" ]; then
+        run_docker exec -i -u appuser "${CONTAINER_NAME}" python3 "${cmd[@]}" "$@"
+    else
+        run_docker run --rm -i --entrypoint python3 -u appuser \
+            -v "${DATA_DIR}:/data" -v "${BASE_DIR}:/repo" \
+            "fnmusic-sources:latest" "${cmd[@]}" "$@"
+    fi
+}
+
+# --base 指向隔离目录时不能误用默认容器绑定的线上数据卷。
+if [ "${FNMUSIC_SOURCECTL_ISOLATED}" -eq 0 ] && run_docker container inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
+    if [ "${ARGS[0]}" = install ] && [ "${#ARGS[@]}" -eq 2 ] && [ -e "${ARGS[1]}" ]; then
+        send_package "${ARGS[1]}" | run_container install -
+    else
+        run_container "${ARGS[@]}" </dev/null
+    fi
     exit $?
 fi
 

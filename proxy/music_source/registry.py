@@ -115,7 +115,7 @@ class SourceRegistry:
             rows = []
             with os.scandir(root) as iterator:
                 for entry in iterator:
-                    if entry.is_dir(follow_symlinks=False):
+                    if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False):
                         stat = entry.stat(follow_symlinks=False)
                         manifest_path = os.path.join(entry.path, MANIFEST_FILE)
                         try:

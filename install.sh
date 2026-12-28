@@ -473,6 +473,7 @@ read_dotenv_value() {
 
 parse_sources() {
     local raw="${1:-}"
+    PLUGIN_SOURCE=""
     # 覆盖安装（升级）：存量 .env 已有音源开关时以存量为准。
     # 显式优先原则：
     # 1. 命令行显式指定了 --sources（SOURCES_EXPLICIT=1）或传入非空非默认源时，必须优先采用显式选择；
@@ -488,7 +489,8 @@ parse_sources() {
     [ -n "${raw}" ] && [ "${raw}" != "musicdl" ] && explicit=1
 
     if [ "${explicit}" -eq 0 ] && [ -n "${BASE_DIR:-}" ] && [ -f "${env_file}" ]; then
-        local keep_mdl keep_box keep_lx
+        local keep_mdl keep_box keep_lx selected
+        selected="$(read_dotenv_value "${env_file}" "FNMUSIC_SOURCE")"
         keep_mdl="$(read_dotenv_value "${env_file}" "FNMUSIC_MUSICDL_ENABLED" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
         keep_box="$(read_dotenv_value "${env_file}" "FNMUSIC_NETEASE_ENABLED" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
         keep_lx="$(read_dotenv_value "${env_file}" "FNMUSIC_LX_ENABLED" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
@@ -497,6 +499,18 @@ parse_sources() {
         case "${keep_box}" in true|1|yes|on) ENABLE_MUSICBOX=1; has_keep=1 ;; esac
         case "${keep_lx}" in true|1|yes|on) ENABLE_LX=1; has_keep=1 ;; esac
         case "${keep_mdl}" in true|1|yes|on) ENABLE_MUSICDL=1; has_keep=1 ;; esac
+        # 第三方音源的三个旧开关均为 false。升级恢复数据卷后，先认已安装的插件。
+        case "${selected}" in
+            ""|musicdl|netease|musicbox|lxmusic|lx) ;;
+            *)
+                if [[ "${selected}" =~ ^[a-z][a-z0-9_-]{1,31}$ ]] &&
+                    [ -f "${BASE_DIR}/sources-data/music-sources/${selected}/manifest.json" ]; then
+                    PLUGIN_SOURCE="${selected}"
+                    ENABLE_MUSICDL=0; ENABLE_MUSICBOX=0; ENABLE_LX=0
+                    has_keep=1
+                fi
+                ;;
+        esac
         if [ "${has_keep}" -eq 1 ]; then
             KEEP_SOURCES_FROM_ENV=1
             MDL_EXPLICIT=0
@@ -1231,6 +1245,7 @@ SELECTED=""
 [ "${ENABLE_MUSICBOX}" -eq 1 ] && SELECTED="${SELECTED} netease[8770]"
 [ "${ENABLE_MUSICDL}" -eq 1 ] && SELECTED="${SELECTED} musicdl[8768]${MDL_SUMMARY}"
 [ "${ENABLE_LX}" -eq 1 ] && SELECTED="${SELECTED} lxmusic[8772]${LX_SUMMARY}"
+[ -n "${PLUGIN_SOURCE}" ] && SELECTED="${SELECTED} ${PLUGIN_SOURCE}[8776]"
 
 # Reapply after retained-data restoration, before any service starts.
 configure_app_logs || { log_err "无法安全配置私有共享日志目录: ${APP_LOG_DIR}"; exit 1; }
@@ -1271,8 +1286,7 @@ mkdir -p "${BASE_DIR}/cache" "${BASE_DIR}/online_favorites" "${BASE_DIR}/playlis
 # 网易 cookie/state.json 等凭据不可被本机其他用户读取；chown 需 root（fpk 安装即 root），
 # 交互安装时调用者本身即属主（fnOS 默认 admin=1000）兜底
 chown -R "${APP_UID}:${APP_GID}" "${SOURCES_DATA_DIR}" 2>/dev/null || true
-find "${SOURCES_DATA_DIR}" -type d -exec chmod 0700 {} + 2>/dev/null || true
-find "${SOURCES_DATA_DIR}" -type f -exec chmod 0600 {} + 2>/dev/null || true
+restrict_source_data "${SOURCES_DATA_DIR}"
 
 # 归一化服务源码权限：umask 077 环境检出的文件为 600，会导致镜像内 appuser 读不到 app.py
 chmod 0644 \
@@ -1352,7 +1366,7 @@ ENV_DESIRED="$(mktemp)"
     elif [ "${ENABLE_LX}" -eq 1 ]; then
         FNMUSIC_SOURCE_NEW="lxmusic"
     else
-        FNMUSIC_SOURCE_NEW=""
+        FNMUSIC_SOURCE_NEW="${PLUGIN_SOURCE}"
     fi
     echo "FNMUSIC_SOURCE='${FNMUSIC_SOURCE_NEW}'"
     echo "FNMUSIC_NETEASE_DIRECT_PLAY='false'"
@@ -1417,16 +1431,8 @@ ENV_DESIRED="$(mktemp)"
 # explicit——env 合并按"非 explicit 键保留已有值"处理，音源选择以用户存量为准，
 # 向导默认值只影响全新安装。
 ENV_EXPLICIT="FNMUSIC_MUSICDL_ENABLED,FNMUSIC_NETEASE_ENABLED,FNMUSIC_LX_ENABLED,FNMUSIC_SOURCE,FNMUSIC_WEBUI_ENABLED,FNMUSIC_VERSION,FNMUSIC_DEPLOY_MODE,FNMUSIC_SEARCH_PROBE"
-if [ "${KEEP_SOURCES_FROM_ENV:-0}" -eq 1 ]; then
+if [ "${KEEP_SOURCES_FROM_ENV:-0}" -eq 1 ] && [ -z "${PLUGIN_SOURCE}" ]; then
     ENV_EXPLICIT="FNMUSIC_WEBUI_ENABLED,FNMUSIC_VERSION,FNMUSIC_DEPLOY_MODE,FNMUSIC_SEARCH_PROBE"
-fi
-# 存量可能是第三方音乐源（FNMUSIC_SOURCE=<已安装插件 id>，三个旧开关全 false）：
-# 升级/重装时新生成的空值不覆盖已有权威键（env_merge 对非 explicit 键保留旧值），
-# 以免装一次就把当前第三方音源静默停用。
-if [ -z "${FNMUSIC_SOURCE_NEW}" ]; then
-    case ",${ENV_EXPLICIT}," in
-        *,FNMUSIC_SOURCE,*) ENV_EXPLICIT="$(printf '%s' "${ENV_EXPLICIT}" | sed -e 's/^FNMUSIC_SOURCE,//' -e 's/,FNMUSIC_SOURCE,/,/' -e 's/,FNMUSIC_SOURCE$//' -e 's/^FNMUSIC_SOURCE$//')" ;;
-    esac
 fi
 if [ "${INTERNAL_TOKEN_GENERATED}" -eq 1 ]; then
     ENV_EXPLICIT="${ENV_EXPLICIT},FNMUSIC_INTERNAL_TOKEN"
@@ -1633,6 +1639,7 @@ sources_quick_ready() {
     [ "${ENABLE_MUSICBOX}" -eq 1 ] && urls="${urls} http://127.0.0.1:8770/healthz"
     [ "${ENABLE_MUSICDL}" -eq 1 ] && urls="${urls} http://127.0.0.1:8768/healthz"
     [ "${ENABLE_LX}" -eq 1 ] && urls="${urls} http://127.0.0.1:8772/healthz"
+    [ -n "${PLUGIN_SOURCE:-}" ] && urls="${urls} http://127.0.0.1:8776/healthz"
     [ "${WEBUI_FLAG}" = "true" ] && urls="${urls} http://127.0.0.1:8774/healthz"
     # shellcheck disable=SC2086
     for url in ${urls}; do
@@ -1669,6 +1676,14 @@ install_sources_container() {
     fi
     # 按所选音源等待 healthz（entrypoint 只拉起所选程序，其余端口无人监听是预期行为）
     local waited=0
+    if [ -n "${PLUGIN_SOURCE:-}" ]; then
+        waited=1
+        if ! wait_http "http://127.0.0.1:8776/healthz" 60 2; then
+            log_err "等待第三方音乐源 ${PLUGIN_SOURCE} 就绪超时"
+            diagnose_sources_container "${CONTAINER_NAME}"
+            return 1
+        fi
+    fi
     if [ "${ENABLE_MUSICBOX}" -eq 1 ]; then
         waited=1
         if wait_http "http://127.0.0.1:8770/healthz" 60 2; then
@@ -1835,6 +1850,14 @@ install_sources_native() {
     fi
     # 按所选音源等待 healthz（entrypoint 只拉起所选程序，其余端口无人监听是预期行为）
     local waited=0
+    if [ -n "${PLUGIN_SOURCE:-}" ]; then
+        waited=1
+        if ! wait_http "http://127.0.0.1:8776/healthz" 60 2; then
+            log_err "等待第三方音乐源 ${PLUGIN_SOURCE} 就绪超时"
+            diagnose_native
+            return 1
+        fi
+    fi
     if [ "${ENABLE_MUSICBOX}" -eq 1 ]; then
         waited=1
         if wait_http "http://127.0.0.1:8770/healthz" 60 2; then
@@ -2006,7 +2029,7 @@ if [ "${ENABLE_LX}" -eq 1 ] && [ -n "${LX_SOURCE_URLS}" ]; then
 fi
 
 takeover preflight --base "${BASE_DIR}"
-for script in extend.sh restore.sh proxy/run_proxy.sh proxy/install_common.sh netease_login.sh ensure_base_image.sh ensure_sources_native.sh; do
+for script in extend.sh restore.sh proxy/run_proxy.sh proxy/install_common.sh netease_login.sh sourcectl.sh ensure_base_image.sh ensure_sources_native.sh; do
     bash -n "${BASE_DIR}/${script}"
 done
 
