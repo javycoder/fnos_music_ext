@@ -786,7 +786,7 @@ async def _search_source(keyword: str, source: str, netease_client, netease_enab
 async def _resolve_online(
     proposals: list[dict], need: int, *, user_guid: str, netease_client, netease_enabled: bool,
     lx_client, lx_enabled: bool, lx_sources: list[str] | None, build_track, verify_playable,
-    allowed, owned: _OwnedSongs, current,
+    allowed, owned: _OwnedSongs, current, source_fingerprint: str,
 ) -> list[dict]:
     """把模型凭自身知识给出的歌，逐首搜成可播的在线 Track。
 
@@ -794,7 +794,7 @@ async def _resolve_online(
       节流是进程级的，多个账号排队构建也不会叠成突发请求。
     - 补够即停；连续 ONLINE_MAX_CONSECUTIVE_MISSES 首搜不到（多半是被限流）即停；
       总时长不超过 ONLINE_RESOLVE_BUDGET_S，尝试次数不超过 online_attempt_cap(need)。
-    - 只搜网易云与洛雪；同一账号 12 小时内搜过的歌复用结果。
+    - 只搜网易云与洛雪；同一账号、同一音源配置下，12 小时内搜过的歌复用结果。
     - 歌名与歌手都要对得上，曲库里已有的歌不补，入列前做可播校验。
     """
     resolved: list[dict] = []
@@ -809,6 +809,9 @@ async def _resolve_online(
     cap = online_attempt_cap(need)
     cache_path = _online_cache_path(user_guid)
     cache = _load_online_cache(cache_path)
+    # 切换音源、洛雪脚本或子平台后，同名歌曲需要用新配置重新搜索。
+    scope = [source_fingerprint, sources, sorted(lx_sources) if lx_sources is not None else None]
+    cache_scope = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
     cache_changed = False
     started = time.monotonic()
     attempted = misses = 0
@@ -825,7 +828,7 @@ async def _resolve_online(
             break
         title = str(proposal.get("title") or "").strip()
         artist = str(proposal.get("artist") or "").strip()
-        key = _cache_key(title, artist)
+        key = f"{cache_scope}:{_cache_key(title, artist)}"
         if not title or key in seen or owned(title, artist):
             continue  # 曲库里已有的歌不补
         seen.add(key)
@@ -1080,7 +1083,7 @@ async def build_llm_bundle(
             selections["online"], online_need, user_guid=user_guid, netease_client=active_netease,
             netease_enabled=netease_enabled, lx_client=lx_client, lx_enabled=lx_enabled,
             lx_sources=lx_sources, build_track=build_track, verify_playable=verify_playable,
-            allowed=allowed, owned=owned, current=current)
+            allowed=allowed, owned=owned, current=current, source_fingerprint=source_at_start)
     except Exception as error:
         logger.warning("[llm] liked_online_failed user=%s exc=%s", user_guid, type(error).__name__)
         online_tracks = []

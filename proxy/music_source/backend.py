@@ -100,7 +100,13 @@ class SourceBackend:
             if fresh is not None:
                 info = {**fresh, "lyric": ""}
         if include_lyric and self.has("lyric"):
-            lyrics = await self.lyric(item)
+            try:
+                lyrics = await self.lyric(info or item)
+            except SourceError:
+                # 取词是附加能力，失败不能丢掉已经拿到的曲目详情。
+                if info is None:
+                    raise
+                return info
             text = str(lyrics.lyric or "").strip() if lyrics is not None else ""
             if text:
                 info = {**(info if info is not None else stub_info(self.id, track_id)), "lyric": text}

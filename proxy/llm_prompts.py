@@ -97,7 +97,7 @@ def custom_prompt(enabled_key: str, text_key: str) -> str | None:
     return text or None
 
 
-def liked_instruction(target: int, online_need: int) -> str:
+def liked_instruction(target: int, online_need: int) -> tuple[str, bool]:
     """返回（猜你喜欢的推荐要求, 是否自定义）。"""
     custom = custom_prompt(LIKED_PROMPT_ENABLED_KEY, LIKED_PROMPT_KEY)
     if custom is None:
@@ -105,7 +105,7 @@ def liked_instruction(target: int, online_need: int) -> str:
     return substitute(custom, target=target, online_need=online_need), True
 
 
-def daily_instruction(count: int) -> str:
+def daily_instruction(count: int) -> tuple[str, bool]:
     """返回（每日推荐的推荐要求, 是否自定义）。"""
     custom = custom_prompt(DAILY_PROMPT_ENABLED_KEY, DAILY_PROMPT_KEY)
     if custom is None:

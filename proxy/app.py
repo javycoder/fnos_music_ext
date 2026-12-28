@@ -7756,8 +7756,12 @@ async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None
             for task in tasks:
                 if task not in done:
                     continue
+                rate_limited = False
                 try:
                     data = task.result()
+                except SourceError as exc:
+                    rate_limited = exc.code == "rate_limited"
+                    data = None
                 except Exception:
                     data = None
                 if entry.get("abandoned") or data is _SUPERSEDED or _user_search_stale(entry, scope):
@@ -7770,7 +7774,7 @@ async def _aggregate_search(request: Request, keyword: str, entry: dict) -> None
                 items = list(data.items) if isinstance(data, SearchPage) else []
                 hard_failure = not isinstance(data, SearchPage) or data.partial
                 partial |= hard_failure
-                if hard_failure:
+                if hard_failure and not rate_limited:
                     failed.append(task_backend[task])
                 fn_diag(logger, "search_source", id=_SEARCH_DIAG_ID.get(),
                         source=task_backend[task].id, count=len(items),
@@ -9589,6 +9593,7 @@ async def _open_online_stream(request: Request, guid: str, range_header: str | N
     if range_header:
         headers["Range"] = range_header
     try:
+        await SOURCE_GATEWAY.ensure_ready(backend)
         opened = await open_stream(backend, StreamRequest(
             request=request, guid=guid, track_id=_backend_track_id(backend, guid), range_header=range_header,
             force_mp3=force_mp3, fresh_url=fresh_url, refresh=refresh,
@@ -12080,6 +12085,7 @@ async def _plugin_transcode_source(request: Request, guid: str, backend) -> "tup
     写盘，调用方回退原始文件。"""
     item, _ = _retained_track(request, guid)
     try:
+        await SOURCE_GATEWAY.ensure_ready(backend)
         prepared = await backend.prepare_stream(StreamRequest(
             request=request, guid=guid, track_id=_backend_track_id(backend, guid),
             info=item, host=_SOURCE_HOST))

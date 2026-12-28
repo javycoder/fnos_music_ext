@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from typing import Any, Mapping
 
 from .spec import STREAM_KINDS
@@ -34,12 +35,12 @@ def _text(value: object, default: str = "") -> str:
 def _number(value: object, default: float = 0.0) -> float:
     if isinstance(value, bool) or value is None:
         return default
-    if isinstance(value, (int, float)):
-        return float(value)
     try:
-        return float(str(value).strip())
-    except (TypeError, ValueError):
+        number = float(value) if isinstance(value, (int, float)) else float(str(value).strip())
+    except (TypeError, ValueError, OverflowError):
         return default
+    # 非有限值不能写入客户端 JSON，不能让单曲的异常时长拖垮整页。
+    return number if isfinite(number) else default
 
 
 def _int(value: object, default: int = 0) -> int:
@@ -47,10 +48,7 @@ def _int(value: object, default: int = 0) -> int:
         return default
     if isinstance(value, int):
         return value
-    try:
-        return int(float(str(value).strip()))
-    except (TypeError, ValueError):
-        return default
+    return int(_number(value, default))
 
 
 def _str_list(value: object) -> list[str]:

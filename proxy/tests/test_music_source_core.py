@@ -177,6 +177,16 @@ def test_item_from_wire_normalizes_and_rejects_structural_garbage():
     assert item_from_wire("junk", "qqmusic") is None
 
 
+@pytest.mark.parametrize("invalid", ["NaN", "1e999", float("-inf"), 10 ** 400])
+def test_invalid_track_numbers_do_not_break_a_search_page(invalid):
+    page = SearchPage.from_wire({"items": [
+        {"id": "one", "title": "a", "duration_s": invalid, "file_size": "1e999"},
+        {"id": "two", "title": "b", "duration_s": 12, "file_size": 42},
+    ], "total": "1e999"}, "qqmusic")
+    assert page.total is None
+    assert [(item["duration_s"], item["file_size"]) for item in page.items] == [(0.0, 0), (12, 42)]
+
+
 def test_track_round_trip_preserves_meta():
     item = {"id": "a", "source": "qqmusic", "title": "t", "meta": {"mid": "m1"}, "file_size": 5}
     wire = track_to_wire(item)

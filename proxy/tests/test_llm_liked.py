@@ -215,6 +215,26 @@ async def test_online_fill_is_serial_paced_cached_and_local_first(setup, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_online_fill_searches_new_source_after_switch(setup, monkeypatch):
+    shrink_library(setup[0], 0)
+    record_history(("H", "X"))
+
+    async def model(client, prompt):
+        return {"online": [proposal(1)]}
+
+    monkeypatch.setattr(rec, "call_llm_json", model)
+    catalog = {"Song 1": [hit(1)]}
+    calls = []
+    stub_search(monkeypatch, catalog, calls)
+    first = await build(setup, netease_enabled=True, verify_playable=lambda track: True)
+    assert [track["guid"] for track in first["tracks"]] == ["online:netease:1"]
+    catalog["Song 1"] = [hit(1, "lx")]
+    second = await build(setup, lx_enabled=True, lx_sources=["kw"], verify_playable=lambda track: True)
+    assert [source for _, source, _ in calls] == ["netease", "lx"]
+    assert [track["guid"] for track in second["tracks"]] == ["online:lx:kw:1"]
+
+
+@pytest.mark.asyncio
 async def test_online_sources_are_asked_one_at_a_time_and_never_musicdl(setup, monkeypatch):
     shrink_library(setup[0], 0)
     record_history(("H", "X"))

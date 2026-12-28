@@ -30,6 +30,7 @@ LEGACY_CONF_KEYS = (
 # 插件槽位身份校验失败的熔断窗口（秒）：避免每个请求都去撞错误进程
 _IDENTITY_TTL_S = 30.0
 _IDENTITY_DOWN_S = 5.0
+_MAX_SEARCH_COOLDOWN_S = 300.0
 
 
 def enabled_ids(conf: Mapping[str, Any], known: Collection[str] | None = None) -> tuple[str, ...]:
@@ -57,6 +58,7 @@ class SourceGateway:
         self._plugins: dict[str, tuple[str, str, HttpSourceBackend]] = {}
         self._verified: dict[str, float] = {}
         self._down: dict[str, float] = {}
+        self._search_retry_at: dict[str, float] = {}
 
     # ---- 登记（应用主体启动时登记内置适配器）-----------------------------
     def register_builtin(self, backend: SourceBackend) -> None:
@@ -195,6 +197,7 @@ class SourceGateway:
         self._plugins.pop(source_id, None)
         self._verified.pop(source_id, None)
         self._down.pop(source_id, None)
+        self._search_retry_at.pop(source_id, None)
 
     def forget_plugins(self) -> None:
         for source_id in list(self._plugins):
@@ -215,8 +218,8 @@ class SourceGateway:
         if not backend.remote:
             return
         now = time.monotonic()
-        verified = self._verified.get(backend.id, 0.0)
-        if now - verified < _IDENTITY_TTL_S:
+        verified = self._verified.get(backend.id)
+        if verified is not None and now - verified < _IDENTITY_TTL_S:
             return
         down_until = self._down.get(backend.id, 0.0)
         if down_until > now:
@@ -242,11 +245,23 @@ class SourceGateway:
         """
         if not backend.has(capability):
             raise UnsupportedCapability(capability, op)
+        # 一个插件共用一个上游账号。遵守它给出的搜索等待时间，但不阻塞详情或播放。
+        plugin_search = backend.remote and capability == "search"
+        if plugin_search and backend.id in self._search_retry_at:
+            remaining = self._search_retry_at[backend.id] - time.monotonic()
+            if remaining > 0:
+                raise SourceError("rate_limited", capability=capability, retry_after=remaining,
+                                  status_code=429)
+            self._search_retry_at.pop(backend.id)
         await self.ensure_ready(backend)
         started = time.monotonic()
         try:
             result = await backend.invoke(capability, op, request, **args)
         except SourceError as exc:
+            if plugin_search and exc.code == "rate_limited" and exc.retry_after:
+                delay = min(exc.retry_after, _MAX_SEARCH_COOLDOWN_S)
+                self._search_retry_at[backend.id] = max(
+                    self._search_retry_at.get(backend.id, 0.0), time.monotonic() + delay)
             self._diag("source_call", backend.id, capability, op, exc.code,
                        ms=int((time.monotonic() - started) * 1000))
             raise

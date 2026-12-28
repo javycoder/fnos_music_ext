@@ -27,6 +27,7 @@ from starlette.requests import Request
 
 import proxy.app as p
 import proxy.music_source.backend as source_backend
+import proxy.music_source.gateway as source_gateway
 import proxy.music_source.stream as source_stream
 from proxy.music_source import SourceRegistry, UnsupportedCapability
 from proxy.music_source import builtin as source_builtin
@@ -101,13 +102,6 @@ def _dispatch(calls):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=REFERENCE.app)) as client:
             return await client.send(request)
     return handler
-
-
-def _direct_to(monkeypatch, calls) -> None:
-    """直链交付走专用客户端：把它也接到参考音乐源上。"""
-    monkeypatch.setattr(source_backend, "direct_client", lambda: httpx.AsyncClient(
-        timeout=source_stream.DIRECT_TIMEOUT, follow_redirects=True,
-        transport=httpx.MockTransport(_dispatch(calls))))
 
 
 def _direct_to(calls):
@@ -398,6 +392,54 @@ async def test_plugin_search_info_and_lyric_flow_through_the_gateway(plugin):
     assert await p._recover_source(request(), guid, entry) is True
     body = next(body for method, path, body in reversed(plugin.calls) if path == "/source/v1/search")
     assert body["query"] == "晴天" and "platforms" not in body
+
+
+@pytest.mark.anyio
+async def test_plugin_rate_limit_is_not_retried_as_an_empty_search(plugin, monkeypatch):
+    attempts = []
+    now = 100.0
+    monkeypatch.setattr(source_gateway, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def limited(*args, **kwargs):
+        attempts.append(1)
+        raise p.SourceError("rate_limited", retry_after=30, status_code=429)
+
+    monkeypatch.setattr(plugin.backend, "cap_search", limited)
+    monkeypatch.setitem(p.CONF, "search_empty_retry", 1)
+    monkeypatch.setitem(p.CONF, "search_empty_retry_delay", 0)
+    for keyword in ("one", "two"):
+        entry = {"items": []}
+        await p._aggregate_search(request(keyword), keyword, entry)
+        assert entry["partial"] and not entry["items"]
+    assert len(attempts) == 1
+    assert await p.SOURCE_GATEWAY.call(plugin.backend, "track", track={"id": "ref-song-1"})
+    now += 30
+    with pytest.raises(p.SourceError, match="rate_limited"):
+        await p.SOURCE_GATEWAY.call(plugin.backend, "search", query="three", limit=5)
+    assert len(attempts) == 2
+
+
+@pytest.mark.anyio
+async def test_plugin_track_survives_optional_lyric_error(plugin, monkeypatch):
+    async def unavailable(*args, **kwargs):
+        raise p.SourceError("upstream_unavailable", capability="lyric")
+
+    monkeypatch.setattr(plugin.backend, "cap_lyric", unavailable)
+    info = await p._fetch_online_info(request(), "online:qqmusic:ref-song-1")
+    assert info and info["title"] and info["lyric"] == ""
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("uptime", [2.0, 100.0])
+async def test_plugin_slot_mismatch_blocks_playback_and_transcoding(plugin, monkeypatch, uptime):
+    monkeypatch.setattr(source_gateway, "time", SimpleNamespace(monotonic=lambda: uptime))
+    monkeypatch.setenv("REFERENCE_ID", "other")
+    guid = "online:qqmusic:ref-relay-1"
+    req = _play(guid)
+    result = await p._plugin_transcode_source(req, guid, plugin.backend)
+    assert result == (None, None)
+    assert await p._open_online_stream(req, guid, None) is None
+    assert [path for _, path, _ in plugin.calls] == ["/source/v1/manifest"]
 
 
 @pytest.mark.anyio
